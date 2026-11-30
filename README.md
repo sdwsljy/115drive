@@ -1,5 +1,10 @@
 # 115drive · 飞牛 fnOS 网盘客户端
 
+[![release](https://img.shields.io/github/v/release/sdwsljy/115drive?include_prereleases&sort=semver&label=release)](https://github.com/sdwsljy/115drive/releases)
+[![license](https://img.shields.io/github/license/sdwsljy/115drive)](LICENSE)
+[![platform](https://img.shields.io/badge/platform-fnOS%20%7C%20NAS-2f6fed)](https://www.fnnas.com/)
+[![node](https://img.shields.io/badge/node-%E9%9B%B6%E4%BE%9D%E8%B5%96-brightgreen)](backend/package.json)
+
 把 115 网盘搬进飞牛 fnOS 的应用中心：扫码 / Cookie 登录、本地目录索引、上传、下载到 NAS、离线下载、分享转存、垃圾清理，全部在飞牛桌面里完成。
 
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
@@ -7,6 +12,23 @@
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
+
+## 界面
+
+| 首页 | 文件浏览 |
+| --- | --- |
+| ![首页](docs/screenshots/home.png) | ![文件](docs/screenshots/files.png) |
+| **下载到 NAS** | **STRM 媒体库** |
+| ![下载](docs/screenshots/downloads.png) | ![STRM](docs/screenshots/strm.png) |
+| **垃圾清理** | **设置** |
+| ![垃圾清理](docs/screenshots/junk.png) | ![设置](docs/screenshots/settings.png) |
+
+## 安装
+
+1. 到 [Releases](https://github.com/sdwsljy/115drive/releases) 下载最新的 `115drive_<version>_all.fpk`；
+2. 飞牛 fnOS → 应用中心 → 手动安装，选择这个 fpk；
+3. 打开应用，粘贴 115 Cookie（`UID/CID/SEID/KID`）或扫码登录；
+4. 入口：`http://<NAS-IP>:8099/`（应用中心卡片的网关地址 `/app/115drive` 也能用）。
 
 ## 功能
 
@@ -399,8 +421,7 @@ STRM 播放失败
 
 - 应用中心里启动失败：点开应用详情，能看到 `$TRIM_TEMP_LOGFILE` 里的原因和最后 20 行日志。
 - 端口/socket 没建出来：看 `115drive.log` 里的 `starting:` 和 `fatal:` 两行。
-- 应用中心提示「启动失败」：先看弹窗里 `fatal:` 那行（脚本会把日志尾部一起贴进弹窗）。0.7.4 起启动时的每一项设置恢复都是独立的，单项配置坏掉只会打一行「恢复失败，已退回默认值」，不会让应用起不来。
-- 应用中心提示「启动失败」：弹窗里会带 `fatal:` 那行和日志尾部。`cmd/main` 有 `set -u`，未赋值的环境变量会让脚本在写日志前就退出——0.7.2 修过 `GATEWAY_ONLY`，打包测试有静态检查守着；0.7.4 起启动时逐项恢复设置，单项配置坏掉只打一行警告不会阻塞启动。
+- 应用中心提示「启动失败」：弹窗会带 `fatal:` 那行和日志尾部。0.7.4 起启动时逐项恢复设置，单项配置坏掉只打一行「恢复失败，已退回默认值」不会阻塞启动；`cmd/main` 有 `set -u`，未赋值的环境变量会让脚本在写日志前就退出（0.7.2 修过 `GATEWAY_ONLY`，打包测试有静态检查守着）。
 - 反向代理打开是空白/404：确认反代指向的是 **8099 端口**（端口模式），而不是 `/app/115drive`；日志里应出现 `listening on http://0.0.0.0:8099`。
 - 端口模式打不开但网关能开：说明 8099 被别的程序占了，日志会打印「端口 8099 监听失败…」，换个端口或先释放占用。
 - 下载失败：任务行「诊断」；或 `GET /app/115drive/api/debug/download/<pickcode>`。
@@ -409,4 +430,6 @@ STRM 播放失败
 
 ## 许可
 
-MIT
+[MIT](LICENSE) © 2026 胖啥胖
+
+本项目与 115 官方、飞牛 fnOS 官方均无关联，只是个人自用的客户端；115 的接口与风控策略随时可能变化，使用前请自行评估账号风险。
