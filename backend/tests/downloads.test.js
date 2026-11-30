@@ -457,3 +457,35 @@ test('整理缓存：已完成任务在缓存里还留着 .part 时，reconcile 
     await fsp.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('同一个文件重复添加会复用队列里的任务，不会下两份', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dl-dup-'));
+  const manager = makeManager(dir, {
+    cookieHeader: '',
+    downloadUrl: async () => ({ url: 'http://127.0.0.1:9/never' }),
+    getFileInfo: async () => [],
+  });
+  // 压住调度器：任务只排队不启动，模拟「文件还在下载队列里（数据在 .part 里，目标文件还不存在）」。
+  manager.concurrency = 0;
+
+  const first = await manager.add({ pickCode: 'pc-dup', name: 'same.bin', total: 5000 });
+  assert.equal(first.status, 'queued');
+  const again = await manager.add({ pickCode: 'pc-dup', name: 'same.bin', total: 5000 });
+  assert.equal(again.id, first.id, '同一个文件已经在队列里，不该再建一个任务');
+  assert.equal(again.target, first.target);
+  assert.equal(manager.list().length, 1);
+
+  // 不同文件照常各建一个任务
+  const other = await manager.add({ pickCode: 'pc-other', name: 'other.bin', total: 10 });
+  assert.notEqual(other.id, first.id);
+  assert.equal(manager.list().length, 2);
+
+  // 已完成的任务不算「在跑」，再次添加要建新任务（正常重下）
+  manager.tasks.get(first.id).status = 'done';
+  const third = await manager.add({ pickCode: 'pc-dup', name: 'same.bin', total: 5000 });
+  assert.notEqual(third.id, first.id);
+
+  await new Promise((r) => setTimeout(r, 80));
+  await manager.save();
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});

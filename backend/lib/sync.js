@@ -275,6 +275,8 @@ function diff({ local, cloud, state = new Map(), settings, cloudScannedAt = 0 })
     conflicts: 0,
     filtered: 0,
     skippedStale: 0,
+    // 网盘上有、本地还没有，但下载队列里已经在下的：跳过即可，不要重复加任务。
+    skippedBusy: 0,
     bytesUp: 0,
     bytesDown: 0,
   };
@@ -667,6 +669,29 @@ class SyncManager {
       settings,
       cloudScannedAt: cloud.source === 'index' ? scannedAt : 0,
     });
+    // 正在下载的文件不要再排一次任务：下载中的数据在缓存目录的 .part 里，目标文件还不存在，
+    // 只对比文件系统会把它当成「新增」重复入队（用户看到的是同一个文件下了两份）。
+    if (this.downloads && typeof this.downloads.findActive === 'function') {
+      const pending = [];
+      for (const action of result.actions) {
+        if (action.type === 'download') {
+          const target = path.join(settings.localDir, ...action.rel.split('/'));
+          const busy = this.downloads.findActive({
+            target,
+            pickCode: action.pickCode,
+            dir: path.dirname(target),
+          });
+          if (busy) {
+            result.stats.skippedBusy += 1;
+            result.stats.downloads = Math.max(0, result.stats.downloads - 1);
+            result.stats.bytesDown = Math.max(0, result.stats.bytesDown - (Number(action.size) || 0));
+            continue;
+          }
+        }
+        pending.push(action);
+      }
+      result.actions = pending;
+    }
     return {
       ...result,
       localFiles: local.files.size,
@@ -752,7 +777,26 @@ class SyncManager {
             if (action.type === 'download') {
               const dirRel = path.posix.dirname(action.rel);
               const targetDir = path.join(settings.localDir, ...(dirRel === '.' ? [] : dirRel.split('/')));
-              const dl = await this.downloads.add({
+              const targetPath = path.join(targetDir, path.basename(action.rel));
+              // 计划阶段已经过滤过一次，这里再兜两次底：
+              // 1) 计划与执行之间又起了新的下载 → 直接等它；
+              // 2) 上次下了一半（interrupted）→ 续传那条任务，而不是再建一份。
+              let running = null;
+              if (typeof this.downloads.findActive === 'function') {
+                running = this.downloads.findActive({ target: targetPath, pickCode: action.pickCode, dir: targetDir });
+                if (!running) {
+                  running = this.downloads.findActive({
+                    target: targetPath,
+                    pickCode: action.pickCode,
+                    dir: targetDir,
+                    statuses: ['interrupted', 'error'],
+                  });
+                  if (running && typeof this.downloads.retry === 'function') {
+                    await this.downloads.retry(running.id);
+                  }
+                }
+              }
+              const dl = running || await this.downloads.add({
                 pickCode: action.pickCode,
                 fileId: action.id,
                 name: path.basename(action.rel),

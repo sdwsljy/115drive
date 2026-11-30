@@ -2896,11 +2896,12 @@ function fmtSize(bytes) {
 
   function renderSyncPlan(plan) {
     const stats = plan.stats || {};
+    const busy = Number(stats.skippedBusy) || 0;
     const bits = [
       `上传 ${Number(stats.uploads) || 0}`,
       `下载 ${Number(stats.downloads) || 0}`,
       `删除 ${Number(stats.deletions) || 0}`,
-      `跳过 ${Number(stats.skipped) || 0}`,
+      `跳过 ${(Number(stats.skipped) || 0) + busy}${busy ? `（其中 ${busy} 个正在下载）` : ''}`,
     ];
     if (Number(stats.conflicts)) bits.push(`冲突 ${stats.conflicts}`);
     return `

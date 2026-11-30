@@ -25,6 +25,15 @@ const { Semaphore } = require('./ratelimit');
 
 const MAX_ATTEMPTS = 3;
 
+/**
+ * 还没结束的任务状态。
+ *
+ * 同一文件命中这些状态时不能再建一个任务：同步每 30 分钟跑一次，正在下载的文件
+ * 在磁盘上还不存在（数据在缓存目录的 .part 里），只按文件系统对比会把它当「网盘
+ * 上有、本地没有」重新排一遍，结果同一个文件下两份（第二份还会变成「名字 (2)」）。
+ */
+const ACTIVE_STATUS = new Set(['queued', 'running']);
+
 /** 任务并发夹到 1–5（对齐 115PRO 的下载并发范围）。 */
 function clampConcurrency(value) {
   const n = toNumber(value, 3) || 3;
@@ -272,6 +281,27 @@ class DownloadManager {
   // ------------------------------------------------------------------ 任务
 
   /**
+   * 找同目录同文件码、还没结束的任务：同一个文件已经在队列里/正在下/可续传时返回它。
+   * @param {{target?: string, pickCode?: string, dir?: string, statuses?: string[]}} query
+   */
+  findActive({ target = '', pickCode = '', dir = '', statuses } = {}) {
+    const wanted = statuses && statuses.length ? new Set(statuses) : ACTIVE_STATUS;
+    const wantedTarget = target ? path.resolve(String(target)) : '';
+    const wantedDir = dir ? path.resolve(String(dir)) : '';
+    const wantedPick = String(pickCode || '');
+    for (const task of this.tasks.values()) {
+      if (!wanted.has(task.status)) continue;
+      if (wantedTarget && task.target && path.resolve(task.target) === wantedTarget) {
+        return this.view(task);
+      }
+      if (wantedPick && task.pickCode === wantedPick && (!wantedDir || path.resolve(task.dir) === wantedDir)) {
+        return this.view(task);
+      }
+    }
+    return null;
+  }
+
+  /**
    * 新建下载任务。
    * @param {{pickCode?: string, fileId?: string, name?: string, total?: number, dir?: string}} input
    */
@@ -293,6 +323,10 @@ class DownloadManager {
     if (!rawDir) throw Object.assign(new Error('未配置下载目录'), { status: 500 });
     const targetDir = confine(rawDir, this.roots);
     await fsp.mkdir(targetDir, { recursive: true });
+
+    // 同一个文件已经在跑（或排队/可续传）就不再建新任务，直接复用。
+    const duplicate = this.findActive({ pickCode: String(pickCode), dir: targetDir });
+    if (duplicate) return duplicate;
 
     const id = `d${Date.now().toString(36)}${(this.seq += 1)}`;
     const target = await uniquePath(targetDir, name || pickCode);
