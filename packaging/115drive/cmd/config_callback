@@ -1,0 +1,3 @@
+#!/bin/bash
+# config_callback: nothing to do for 115drive.
+exit 0

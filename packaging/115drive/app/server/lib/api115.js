@@ -1,0 +1,1193 @@
+'use strict';
+
+/**
+ * 115 web API client (cookie authenticated).
+ *
+ * All endpoints mirror the behaviour of SheltonZhu/115driver, which is known to
+ * work against the current 115 web endpoints. Field names/shape are documented
+ * in backend/docs/api-notes.md.
+ */
+const crypto = require('node:crypto');
+const { request } = require('./http');
+const m115 = require('./crypto-m115');
+const { RateLimiter, TtlCache, backoffDelay, isThrottleError, sleep } = require('./ratelimit');
+
+const BASE = {
+  web: 'https://webapi.115.com',
+  pro: 'https://proapi.115.com',
+  my: 'https://my.115.com',
+  passport: 'https://passportapi.115.com',
+  qrcode: 'https://qrcodeapi.115.com',
+  lixian: 'https://lixian.115.com',
+  share: 'https://115cdn.com/webapi/share',
+  upload: 'https://uplb.115.com',
+};
+
+const UA = {
+  browser: 'Mozilla/5.0 115Browser/27.0.5.7',
+  disk: 'Mozilla/5.0 115disk/30.1.0',
+  // 115 会按 UA 区分「网页端 / 客户端」，并校验版本号：
+  //   * `115Desktop/2.0.3.6` 这类旧桌面 UA 打取链接口会直接 405（实测）
+  //   * `115Browser/<版本>` 才是取链 + 下载的唯一门票，版本过低会 50029
+  // 因此这里用可刷新的客户端 UA，见 refreshClientVersion()。
+  desktop: 'Mozilla/5.0 115Browser/36.0.1',
+  android: 'Mozilla/5.0 115wangpan_android_35.6.0_115wangpan_android_35.6.0',
+};
+
+/**
+ * 下载专用客户端 UA 的版本号兜底值。
+ *
+ * alist 默认的 `27.0.5.7` 早就被 115 判为过低（取链 50029），这里跟 YunX 一样
+ * 以 `36.0.1` 为兜底，并用 refreshClientVersion() 从官方版本接口刷新。
+ */
+const CLIENT_UA_VERSION_FALLBACK = '36.0.1';
+
+/** 免登录可用的客户端版本接口，`data.win.version_code` 即当前 Windows 版 115 浏览器版本。 */
+const APP_VERSION_URL = 'https://appversion.115.com/1/web/1.0/api/chrome';
+
+let clientVersion = CLIENT_UA_VERSION_FALLBACK;
+let clientVersionCheckedAt = 0;
+const CLIENT_VERSION_TTL = 6 * 60 * 60 * 1000;
+
+function clientUa(version) {
+  return `Mozilla/5.0 115Browser/${version}`;
+}
+
+/**
+ * 从版本接口响应里取客户端版本号；非法值（空、非数字、过长）返回空串。
+ * 版本接口偶尔会返回错误结构，这里只做宽松解析，失败就让调用方保留旧值。
+ */
+function parseClientVersion(json) {
+  const win = json && json.data && json.data.win;
+  const value = win ? String(win.version_code || '').trim() : '';
+  if (!value || value.length > 16) return '';
+  if (!/^\d+(\.\d+)*$/.test(value)) return '';
+  return value;
+}
+
+/** 当前使用的客户端 UA（下载直链、CDN 请求必须与取链时的 UA 一致）。 */
+function getClientUA() {
+  return clientUa(clientVersion);
+}
+
+/**
+ * 取链 / 下载请求的公共请求头。
+ *
+ * 115 的取链接口除了 UA/Cookie 还会检查 `X-Requested-With` 与 `Accept`，
+ * Content-Type 也需要带 `charset=utf-8`（与网页端抓包一致）。
+ */
+function downloadHeaders({ cookie = '', ua = '', method = 'POST' } = {}) {
+  const headers = {
+    'User-Agent': ua || getClientUA(),
+    Accept: 'application/json, text/plain, */*',
+    'X-Requested-With': 'XMLHttpRequest',
+    Referer: 'https://115.com/',
+  };
+  if (cookie) headers.Cookie = cookie;
+  if (method === 'POST') headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8';
+  return headers;
+}
+
+/**
+ * 从官方版本接口刷新客户端 UA 版本号（进程级缓存 6 小时）。
+ *
+ * 版本号过低时 115 会把请求判成老客户端（取链 50029 / 直接拒发），
+ * 所以取链前尽量刷新一次；刷新失败保留旧值，不阻塞下载。
+ */
+async function refreshClientVersion(force = false) {
+  if (!force && Date.now() - clientVersionCheckedAt < CLIENT_VERSION_TTL) return clientVersion;
+  clientVersionCheckedAt = Date.now();
+  try {
+    const json = await request(APP_VERSION_URL, {
+      headers: { 'User-Agent': getClientUA(), Accept: 'application/json, text/plain, */*' },
+      timeout: 10000,
+    });
+    const version = parseClientVersion(json.json);
+    if (version && version !== clientVersion) clientVersion = version;
+  } catch {
+    /* 版本接口偶发失败不影响下载，保留旧版本号 */
+  }
+  return clientVersion;
+}
+
+const COOKIE_KEYS = ['UID', 'CID', 'SEID', 'KID'];
+
+class ApiError extends Error {
+  constructor(message, { code = 0, url = '', body = '', status = 0 } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.url = url;
+    this.body = body;
+    this.status = status;
+  }
+}
+
+function toNumber(value, fallback = 0) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toBool(value) {
+  return value === true || value === 1 || value === '1';
+}
+
+function parseCookie(input) {
+  const out = {};
+  if (!input) return out;
+  if (typeof input === 'object') {
+    for (const key of COOKIE_KEYS) {
+      if (input[key]) out[key] = String(input[key]).trim();
+    }
+    return out;
+  }
+  for (const part of String(input).split(/;\s*/)) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (COOKIE_KEYS.includes(key)) out[key] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+/**
+ * 从换链响应的 `Set-Cookie` 里提取 CDN Cookie。
+ *
+ * 115 换链时会下发一个 900 秒、path 绑定到该文件的下载 Cookie；下载直链时必须
+ * 「登录 Cookie + 这个 CDN Cookie」一起带上，否则 CDN 回 403 `no cookie value`。
+ */
+function cookiesFromHeaders(headers) {
+  if (!headers) return '';
+  const raw = headers['set-cookie'];
+  if (!raw) return '';
+  const list = Array.isArray(raw) ? raw : [raw];
+  const pairs = [];
+  for (const line of list) {
+    const match = /^([^=;\s]+)=([^;]*)/.exec(String(line).trim());
+    if (match) pairs.push(`${match[1]}=${match[2]}`);
+  }
+  return [...new Set(pairs)].join('; ');
+}
+
+/** 把登录 Cookie 与换链下发的 CDN Cookie 合并（同名以后者为准）。 */
+function mergeCookies(loginCookie, extraCookie) {
+  const pairs = new Map();
+  for (const chunk of String(loginCookie || '').split(';')) {
+    const idx = chunk.indexOf('=');
+    if (idx > 0) pairs.set(chunk.slice(0, idx).trim(), chunk.slice(idx + 1).trim());
+  }
+  for (const chunk of String(extraCookie || '').split(';')) {
+    const idx = chunk.indexOf('=');
+    if (idx > 0) pairs.set(chunk.slice(0, idx).trim(), chunk.slice(idx + 1).trim());
+  }
+  return [...pairs].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+/**
+ * 换链响应在不同接口里长得不一样：web 接口的 data 可能是对象、也可能是 JSON
+ * 字符串，url 可能是字符串、也可能是 {url, client}；app 接口用 file_name/
+ * file_size，分享接口用 fn/fs。统一成内部结构，缺 url 时报清楚。
+ */
+/**
+ * 解析离线下载配额响应（结构不固定，宽松取值）。
+ * @param {any} json
+ * @returns {{total:number, used:number, remain:number, packages:Array<{name:string,total:number,used:number,remain:number}>}}
+ */
+function normalizeQuota(json) {
+  const data = (json && json.data) || json || {};
+  const pick = (source, ...keys) => {
+    for (const key of keys) {
+      const value = source[key];
+      if (value !== undefined && value !== null && value !== '') return toNumber(value, 0);
+    }
+    return 0;
+  };
+  const packages = Array.isArray(data.package)
+    ? data.package.map((item) => {
+        // expire_info[] 里按套餐到期时间分档，剩余量常放在 surplus 上
+        const expire = Array.isArray(item.expire_info) ? item.expire_info : [];
+        const expireRemain = expire.reduce((sum, e) => sum + toNumber(e && (e.surplus ?? e.count), 0), 0);
+        return {
+          name: item.name || '',
+          total: toNumber(item.count, 0),
+          used: toNumber(item.used, 0),
+          remain: item.surplus !== undefined && item.surplus !== null ? toNumber(item.surplus, 0) : expireRemain,
+        };
+      })
+    : [];
+
+  // 顶层字段优先；150 是 115 常见的「按套餐发放」形式，顶层经常只有 0。
+  let total = pick(data, 'count', 'total', 'total_count');
+  let used = pick(data, 'used', 'used_count');
+  let remain = pick(data, 'surplus', 'remain', 'surplus_count');
+
+  if ((!total || (!used && !remain)) && packages.length) {
+    const sumTotal = packages.reduce((sum, item) => sum + item.total, 0);
+    const sumUsed = packages.reduce((sum, item) => sum + item.used, 0);
+    const sumRemain = packages.reduce((sum, item) => sum + item.remain, 0);
+    if (!total) total = sumTotal;
+    if (!used && !remain) {
+      used = sumUsed;
+      remain = sumRemain;
+    }
+  }
+
+  // total 已知但 used/remain 都是 0，说明这个字段组合拿不到真实用量
+  // （典型：顶级 count=0、package 只给了总额），这时宁可标成不可用，也不要显示 0/3000。
+  const consistent = total > 0 && (used + remain === total || (used > 0 && remain > 0));
+  if (!consistent && !used) used = 0;
+  if (!total) total = used + remain;
+  return { total, used, remain, consistent, packages };
+}
+
+function normalizeDownload(payload, pickCode, ua) {
+  let data = payload;
+  if (typeof data === 'string') {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      throw new ApiError('下载接口返回了无法解析的内容', { body: String(payload).slice(0, 200) });
+    }
+  }
+  if (!data || typeof data !== 'object') {
+    throw new ApiError('下载接口没有返回下载信息', { body: String(payload).slice(0, 200) });
+  }
+  const urlField = data.url;
+  const direct = typeof urlField === 'string' ? urlField : urlField && urlField.url;
+  if (!direct) {
+    throw new ApiError('下载接口没有返回下载地址', { body: JSON.stringify(data).slice(0, 200) });
+  }
+  return {
+    fileName: String(data.file_name || data.fileName || data.fn || ''),
+    size: toNumber(data.file_size ?? data.fileSize ?? data.fs ?? data.size, 0),
+    pickCode: String(data.pick_code || data.pickCode || pickCode || ''),
+    url: String(direct),
+    client: urlField && urlField.client,
+    ua: ua || '',
+  };
+}
+
+/**
+ * 对直链做一次轻量探测：Range 取前 1KB，拿到状态码、关键响应头、失败时的正文片段。
+ * 只用于诊断，不下载完整文件。
+ */
+function probeLink(url, { cookie = '', ua = '', timeoutMs = 20000 } = {}) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      resolve({ status: 0, headers: {}, snippet: '', error: '直链不是合法 URL' });
+      return;
+    }
+    const lib = parsed.protocol === 'http:' ? require('node:http') : require('node:https');
+    const req = lib.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || undefined,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'GET',
+        headers: {
+          'User-Agent': ua || UA.browser,
+          Cookie: cookie || '',
+          Referer: 'https://115.com/',
+          Range: 'bytes=0-1023',
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const keepHeaders = {};
+        for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'server', 'location']) {
+          if (res.headers[key]) keepHeaders[key] = res.headers[key];
+        }
+        let snippet = '';
+        res.on('data', (chunk) => {
+          if (snippet.length < 300 && (res.statusCode || 0) >= 400) {
+            snippet += chunk.toString('utf8');
+          }
+        });
+        res.on('end', () => {
+          resolve({ status: res.statusCode || 0, headers: keepHeaders, snippet: snippet.slice(0, 300) });
+        });
+        res.on('error', (err) => {
+          resolve({ status: res.statusCode || 0, headers: keepHeaders, snippet, error: err.message });
+        });
+      }
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('timeout')));
+    req.on('error', (err) => resolve({ status: 0, headers: {}, snippet: '', error: err.message }));
+    req.end();
+  });
+}
+
+function normalizeFile(raw) {
+  if (!raw) return null;
+  const ico = raw.ico ?? raw.type ?? '';
+  // 115 的判定规则（见 115driver pkg/driver/file.go:44-61）：
+  //   文件：fid 有值，cid 是父目录；文件夹：fid 为空/0，自身 id 在 cid 里。
+  // 不能只看 ico / fc —— 列表里的 ico 不保证恒为 "folder"。
+  const fid = raw.fid ?? raw.file_id ?? '';
+  const cid = raw.cid ?? raw.category_id ?? '';
+  const isDir = !fid
+    || String(fid) === '0'
+    || ico === 'folder'
+    || Number(raw.fc) === 0
+    || raw.file_category === 0;
+  const id = isDir ? (cid || fid) : fid;
+  return {
+    id: String(id ?? ''),
+    parentId: String(raw.pid ?? raw.parent_id ?? ''),
+    name: raw.n ?? raw.file_name ?? '',
+    isDir,
+    size: isDir ? 0 : toNumber(raw.s ?? raw.file_size),
+    sha1: isDir ? '' : (raw.sha ?? raw.sha1 ?? ''),
+    // 文件夹没有文件流，带上 pick_code 会被误当可下载目标。
+    pickCode: isDir ? '' : (raw.pc ?? raw.pick_code ?? ''),
+    starred: toNumber(raw.m) === 1,
+    type: ico,
+    createdAt: toNumber(raw.tp ?? raw.create_time),
+    // `t` 在列表响应里不是时间戳（缩略图标记），不要拿它兜底。
+    updatedAt: toNumber(raw.te ?? raw.user_utime ?? raw.update_time),
+    thumb: isDir ? '' : (raw.u ?? raw.thumb ?? ''),
+  };
+}
+
+class Api115 {
+  /**
+   * @param {object} options
+   * @param {object|string} options.cookie UID/CID/SEID/KID map or raw cookie string
+   * @param {string} [options.userAgent]
+   * @param {object} [options.limits] { concurrency, minIntervalMs, maxPerMinute }
+   */
+  constructor({ cookie, userAgent = UA.browser, limits } = {}) {
+    this.cookie = parseCookie(cookie);
+    this.userAgent = userAgent;
+    this.userId = 0;
+    this.userKey = '';
+    this.limiter = new RateLimiter(limits || {});
+    this.cache = new TtlCache(400);
+    this.inflight = new Map();
+  }
+
+  get loggedIn() {
+    return Boolean(this.cookie.UID && this.cookie.SEID);
+  }
+
+  get cookieHeader() {
+    return COOKIE_KEYS.filter((k) => this.cookie[k])
+      .map((k) => `${k}=${this.cookie[k]}`)
+      .join('; ');
+  }
+
+  setCookie(cookie) {
+    this.cookie = parseCookie(cookie);
+    // uid/userkey 属于上一个账号，必须一起清掉，否则换号后离线任务会用旧 uid。
+    this.userId = 0;
+    this.userKey = '';
+    this.cache.clear();
+    this.inflight.clear();
+    this.cacheEpoch = (this.cacheEpoch || 0) + 1;
+    return this;
+  }
+
+  headers(extra = {}) {
+    const headers = { 'User-Agent': this.userAgent, ...extra };
+    if (this.cookieHeader) headers.Cookie = this.cookieHeader;
+    return headers;
+  }
+
+  /**
+   * 所有 115 请求的统一入口：排队限流 → 执行 → 识别限流错误后指数退避重试。
+   *
+   * @param {object} [opts]
+   * @param {boolean} [opts.serial] 写操作：独占执行，避免并发写引发风控
+   * @param {number} [opts.ttl] 只读请求的缓存时长（毫秒），配合 `cacheKey`
+   * @param {string} [opts.cacheKey]
+   */
+  async call(url, opts = {}) {
+    const { serial = false, ttl = 0, cacheKey, ...rest } = opts;
+    const runOnce = () => this.limiter.run(() => this.send(url, rest), { serial });
+    if (ttl > 0 && cacheKey) return this.cached(cacheKey, ttl, () => this.withRetry(runOnce));
+    return this.withRetry(runOnce);
+  }
+
+  async withRetry(runOnce) {
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await runOnce();
+      } catch (err) {
+        if (!isThrottleError(err) || attempt >= 3) throw err;
+        attempt += 1;
+        this.limiter.stats.retries += 1;
+        await sleep(this.limiter.penalize(backoffDelay(attempt), err.message));
+      }
+    }
+  }
+
+  /** 短时缓存 + 单飞：同一 key 的并发请求只打一次接口。 */
+  async cached(key, ttlMs, fn) {
+    const hit = this.cache.get(key);
+    if (hit !== undefined) {
+      this.limiter.stats.cacheHits += 1;
+      return hit;
+    }
+    const pending = this.inflight.get(key);
+    if (pending) return pending;
+    // 记住发起时的 epoch：期间若有写操作 invalidate，返回后不能再把旧值写回缓存。
+    const epoch = this.cacheEpoch || 0;
+    const promise = fn()
+      .then((value) => {
+        if ((this.cacheEpoch || 0) === epoch) this.cache.set(key, value, ttlMs);
+        return value;
+      })
+      .finally(() => {
+        this.inflight.delete(key);
+      });
+    this.inflight.set(key, promise);
+    return promise;
+  }
+
+  /** 写操作后让相关缓存失效（默认全清，列表/空间/直链都会变）。 */
+  invalidate(prefixes = ['files:', 'dir:', 'file:', 'search:', 'space:', 'offline:', 'share:', 'link:']) {
+    this.cacheEpoch = (this.cacheEpoch || 0) + 1;
+    for (const prefix of prefixes) this.cache.deletePrefix(prefix);
+  }
+
+  configureLimits(limits) {
+    return this.limiter.configure(limits);
+  }
+
+  /** 底层单次请求：把 `state: false` 转成 ApiError。
+   *
+   * `wantHeaders: true` 时返回 `{ json, headers }`——换链接口会通过 `Set-Cookie`
+   * 下发一个 900 秒、绑定该文件的 CDN Cookie，漏掉它 CDN 会回 403 `no cookie value`。
+   */
+  async send(url, opts = {}) {
+    const { wantHeaders = false, ...rest } = opts;
+    let res;
+    try {
+      res = await request(url, { ...rest, headers: this.headers(rest.headers) });
+    } catch (err) {
+      if (err && err.status) {
+        throw new ApiError(err.message, { status: err.status, url, body: err.body || '' });
+      }
+      throw err;
+    }
+    let json = res.json;
+    if (!json) {
+      // Some endpoints answer text/plain; try once more before failing.
+      try {
+        json = JSON.parse(res.text);
+      } catch {
+        throw new ApiError(`unexpected response from ${new URL(url).pathname}`, {
+          url,
+          status: res.statusCode,
+          body: res.text.slice(0, 200),
+        });
+      }
+    }
+    if (json.state === false || json.state === 0) {
+      const code = toNumber(json.errno ?? json.errNo ?? json.code);
+      const msg = json.message || json.error || json.msg || `request failed (${code || 'unknown'})`;
+      throw new ApiError(msg, { code, url, status: res.statusCode, body: res.text.slice(0, 300) });
+    }
+    return wantHeaders ? { json, headers: res.headers } : json;
+  }
+
+  // ---------------------------------------------------------------- account
+
+  async checkLogin() {
+    try {
+      const json = await this.call(`${BASE.my}/?ct=guide&ac=status`, {
+        query: { _: Date.now() },
+      });
+      return Boolean(json.state);
+    } catch (err) {
+      // 未登录时 115 直接回 state:false，send() 会把它抛成 ApiError；这里统一视为未登录。
+      // 限流/网络错误仍然向上抛，避免把“被限流”误报成“没登录”。
+      if (err instanceof ApiError && !isThrottleError(err)) return false;
+      throw err;
+    }
+  }
+
+  async getUser() {
+    const json = await this.call(`${BASE.my}/?ct=ajax&ac=nav`, {
+      query: { _: Date.now() },
+      ttl: 60000,
+      cacheKey: 'user',
+    });
+    const data = json.data || {};
+    this.userId = toNumber(data.user_id);
+    return {
+      userId: this.userId,
+      userName: data.user_name || '',
+      face: data.face || '',
+      vip: toNumber(data.vip),
+    };
+  }
+
+  async getSpace() {
+    const json = await this.call(`${BASE.web}/files/index_info`, {
+      query: { _: Date.now() },
+      ttl: 30000,
+      cacheKey: 'space',
+    });
+    const space = (json.data && json.data.space_info) || {};
+    const num = (v) => toNumber(v && v.size);
+    return {
+      total: num(space.all_total),
+      remain: num(space.all_remain),
+      used: num(space.all_use),
+      totalText: (space.all_total && space.all_total.size_format) || '',
+      remainText: (space.all_remain && space.all_remain.size_format) || '',
+      usedText: (space.all_use && space.all_use.size_format) || '',
+    };
+  }
+
+  /**
+   * 离线下载配额：`GET /lixian/?ct=lixian&ac=get_quota_info`
+   *
+   * 115 这个接口不同版本返回的结构不完全一致（顶层 / data 下 / package 数组），
+   * 这里做宽松解析，拿不到就返回 0，让首页状态栏显示「—」而不是整块报错。
+   */
+  /**
+   * 离线下载配额。
+   *
+   * 两个数据源：
+   * - `/lixian/?ct=lixian&ac=get_quota_info`：115 的套餐配额，字段在不同版本/账号下不一致；
+   * - `/lixian/?ct=lixian&ac=task_lists`：返回的 `quota` 是「还能再加几个任务」，最可靠。
+   *
+   * 优先用 quota_info 里自洽的数据；拿不到自洽结果时用任务列表的 quota 作为剩余量，
+   * 并标记 consistent=false，让前端只显示能确定的部分（避免出现 0/3000 这种误导）。
+   */
+  async getOfflineQuota() {
+    let info = null;
+    let raw = null;
+    try {
+      raw = await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=get_quota_info`, {
+        query: { _: Date.now() },
+        ttl: 60000,
+        cacheKey: 'offline:quota',
+      });
+      info = normalizeQuota(raw);
+    } catch (err) {
+      if (!(err instanceof ApiError) || isThrottleError(err)) throw err;
+    }
+
+    let tasks = null;
+    try {
+      tasks = await this.listOffline(1);
+    } catch (err) {
+      if (!(err instanceof ApiError) || isThrottleError(err)) throw err;
+    }
+
+    const taskQuota = tasks ? toNumber(tasks.quota, 0) : 0;
+    const taskQuotaTotal = tasks ? toNumber(tasks.quotaTotal, 0) : 0;
+    const total = (info && info.total) || taskQuotaTotal;
+    const remain = info && info.consistent ? info.remain : taskQuota;
+    // 已知总量与剩余时，已用可以直接反推（115 的 get_quota_info 常常只给 0）
+    const derivedUsed = total > 0 && remain >= 0 && remain <= total ? total - remain : 0;
+    const used = info && info.consistent ? info.used : derivedUsed;
+    const consistent = total > 0 && used + remain === total;
+
+    return {
+      total,
+      used,
+      remain,
+      consistent,
+      taskRemain: taskQuota,
+      taskCount: tasks ? toNumber(tasks.count, 0) : 0,
+      packages: (info && info.packages) || [],
+      unavailable: !info && !tasks ? '配额接口不可用' : '',
+      raw: null,
+    };
+  }
+
+
+  /**
+   * 调试用：把离线配额相关接口的原始返回原样吐出来。
+   * 115 的配额结构在不同账号/版本下差异很大，遇到显示不准时先看这里。
+   */
+  async debugOfflineQuota() {
+    const out = { quotaInfo: null, quotaInfoError: '', taskList: null, taskListError: '', parsed: null };
+    try {
+      out.quotaInfo = await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=get_quota_info`, {
+        query: { _: Date.now() },
+      });
+    } catch (err) {
+      out.quotaInfoError = err.message;
+    }
+    try {
+      out.taskList = await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=task_lists`, {
+        query: { page: 1, _: Date.now() },
+      });
+    } catch (err) {
+      out.taskListError = err.message;
+    }
+    try {
+      out.parsed = await this.getOfflineQuota();
+    } catch (err) {
+      out.parsedError = err.message;
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ files
+
+  /**
+   * @param {string} cid folder id ("0" for root)
+   * @param {object} [opts]
+   */
+  async listDir(cid = '0', opts = {}) {
+    const limit = Math.min(opts.limit || 100, 1150);
+    const order = opts.order || 'user_ptime';
+    const offset = opts.offset || 0;
+    const key = `files:${cid}:${order}:${opts.asc ? 1 : 0}:${offset}:${limit}`;
+    return this.cached(key, 5000, async () => {
+      const json = await this.call(`${BASE.web}/files`, {
+        query: {
+          aid: 1,
+          cid,
+          o: order,
+          asc: opts.asc ? 1 : 0,
+          offset,
+          limit,
+          show_dir: 1,
+          snap: 0,
+          natsort: 0,
+          record_open_time: 1,
+          format: 'json',
+          fc_mix: 0,
+          _: Date.now(),
+        },
+      });
+      const files = (json.data || []).map(normalizeFile).filter(Boolean);
+      return {
+        cid: String(json.cid ?? cid),
+        total: toNumber(json.count, files.length),
+        offset: toNumber(json.offset),
+        limit: toNumber(json.limit, files.length),
+        files,
+      };
+    });
+  }
+
+  async listAll(cid = '0', opts = {}) {
+    const out = [];
+    let offset = 0;
+    const limit = 1150;
+    for (;;) {
+      const page = await this.listDir(cid, { ...opts, offset, limit });
+      out.push(...page.files);
+      offset += page.files.length;
+      if (page.files.length === 0 || offset >= page.total) break;
+    }
+    return out;
+  }
+
+  async getDirInfo(cid) {
+    return this.cached(`dir:${cid}`, 30000, async () => {
+      const json = await this.call(`${BASE.web}/category/get`, { query: { cid, _: Date.now() } });
+      return {
+        id: String(json.cid ?? cid),
+        name: json.file_name || '',
+        size: toNumber(json.size),
+        count: toNumber(json.count),
+        pickCode: json.pick_code || '',
+        sha1: json.sha1 || '',
+        isDir: toNumber(json.file_category) === 0,
+        paths: Array.isArray(json.paths)
+          ? json.paths.map((p) => ({ id: String(p.file_id), name: p.file_name }))
+          : [],
+      };
+    });
+  }
+
+  async getFileInfo(fileId) {
+    return this.cached(`file:${fileId}`, 15000, async () => {
+      const json = await this.call(`${BASE.web}/files/get_info`, {
+        query: { file_id: fileId, _: Date.now() },
+      });
+      const list = Array.isArray(json.data) ? json.data : [];
+      return list.map(normalizeFile).filter(Boolean);
+    });
+  }
+
+  /**
+   * 按文件 id 换下载地址（STRM 播放用）。
+   *
+   * 换链接口只认 pickCode，所以先查一次文件详情拿 pickCode，再走 downloadUrl
+   * （它会带上电脑端 UA 与 CDN Cookie）。文件详情有 15s 缓存，同一个视频被
+   * 播放器反复请求时不至于每次都打 115。
+   */
+  async downloadUrlByFileId(fileId) {
+    const list = await this.getFileInfo(fileId);
+    const file = Array.isArray(list) ? list[0] : null;
+    if (!file) throw new ApiError('文件不存在或已删除', { code: 404, status: 404 });
+    if (file.isDir) throw new ApiError('这是文件夹，不能播放', { code: 400, status: 400 });
+    if (!file.pickCode) throw new ApiError('该文件缺少下载码，请刷新目录后重试', { code: 409, status: 409 });
+    const info = await this.downloadUrl(file.pickCode);
+    return {
+      ...info,
+      fileId: String(file.id || fileId),
+      fileName: file.name || info.fileName,
+      size: Number(file.size) || Number(info.size) || 0,
+    };
+  }
+
+  /**
+   * 逐接口尝试换链，并把每一步的错误留着。
+   *
+   * 115 对同一个文件不同接口的判定不一样（电脑端可能 403「文件已删除或封禁」，
+   * 网页端对大文件 50028），所以播放失败时要把三条路径的结果都摊开，
+   * 才能判断是文件真没了、还是接口挑错了。
+   */
+  async explainLink(fileId) {
+    const list = await this.getFileInfo(fileId);
+    const file = Array.isArray(list) ? list[0] : null;
+    if (!file) return { ok: false, attempts: [], error: '文件不存在或已删除' };
+    if (file.isDir) return { ok: false, attempts: [], error: '这是文件夹，不能播放' };
+    if (!file.pickCode) return { ok: false, attempts: [], error: '该文件缺少下载码，请刷新目录后重试' };
+
+    const pick = file.pickCode;
+    const attempts = [];
+    const runOne = async (name, fn) => {
+      try {
+        const info = await fn();
+        attempts.push({ name, ok: true, ua: info.ua || '', url: info.url });
+        return info;
+      } catch (err) {
+        attempts.push({
+          name,
+          ok: false,
+          status: (err && err.status) || 0,
+          message: (err && err.message) || String(err),
+        });
+        return null;
+      }
+    };
+
+    let info = await runOne('电脑端', () => this.appDownloadUrl(pick));
+    if (!info) {
+      await refreshClientVersion(true);
+      info = await runOne('电脑端(刷新版本)', () => this.appDownloadUrl(pick));
+    }
+    if (!info) info = await runOne('网页端', () => this.webDownloadUrl(pick));
+
+    const base = { file: { id: String(file.id || fileId), name: file.name, size: Number(file.size) || 0, pickCode: pick } };
+    if (!info) return { ok: false, ...base, attempts };
+    return {
+      ok: true,
+      ...base,
+      info: { ...info, cookie: mergeCookies(this.cookieHeader, info.cdnCookie || '') },
+      attempts,
+    };
+  }
+
+  async search(keyword, opts = {}) {
+    const limit = Math.min(opts.limit || 100, 1150);
+    const offset = opts.offset || 0;
+    const key = `search:${keyword}:${opts.cid || 0}:${offset}:${limit}`;
+    return this.cached(key, 5000, async () => {
+      const json = await this.call(`${BASE.web}/files/search`, {
+        query: {
+          aid: 1,
+          cid: opts.cid || 0,
+          search_value: keyword,
+          offset,
+          limit,
+          type: opts.type || '',
+          suffix: opts.suffix || '',
+          gte_day: opts.gteDay || '',
+          lte_day: opts.lteDay || '',
+          _: Date.now(),
+        },
+      });
+      const files = (json.data || []).map(normalizeFile).filter(Boolean);
+      return { total: toNumber(json.count, files.length), files };
+    });
+  }
+
+  async mkdir(parentId, name) {
+    const json = await this.call(`${BASE.web}/files/add`, {
+      form: { pid: parentId, cname: name },
+      serial: true,
+    });
+    this.invalidate();
+    return { id: String(json.cid ?? json.file_id ?? ''), name: json.cname ?? json.file_name ?? name };
+  }
+
+  async rename(fileId, name) {
+    await this.call(`${BASE.web}/files/batch_rename`, {
+      form: {
+        fid: fileId,
+        file_name: name,
+        [`files_new_name[${fileId}]`]: name,
+      },
+      serial: true,
+    });
+    this.invalidate();
+  }
+
+  async remove(fileIds) {
+    const form = {};
+    fileIds.forEach((id, i) => {
+      form[`fid[${i}]`] = id;
+    });
+    await this.call(`${BASE.web}/rb/delete`, { form, serial: true });
+    this.invalidate();
+  }
+
+  async move(fileIds, parentId) {
+    const form = { pid: parentId };
+    fileIds.forEach((id, i) => {
+      form[`fid[${i}]`] = id;
+    });
+    await this.call(`${BASE.web}/files/move`, { form, serial: true });
+    this.invalidate();
+  }
+
+  async copy(fileIds, parentId) {
+    const form = { pid: parentId };
+    fileIds.forEach((id, i) => {
+      form[`fid[${i}]`] = id;
+    });
+    await this.call(`${BASE.web}/files/copy`, { form, serial: true });
+    this.invalidate();
+  }
+
+  async setStar(fileId, starred) {
+    await this.call(`${BASE.web}/files/star`, {
+      form: { file_id: fileId, star: starred ? 1 : 0 },
+      serial: true,
+    });
+    this.invalidate(['files:', 'file:', 'space:']);
+  }
+
+  // --------------------------------------------------------------- download
+
+  /**
+   * Resolve a pick_code into a direct download url.
+   *
+   * 顺序很重要：**电脑端接口优先**。网页端 `files/download` 对超过约 1GB 的文件
+   * 会回 `50028 文件大小超出限制，请使用115电脑端下载`（换 UA 也没用），只有
+   * `proapi/app/chrome/downurl`（m115 加密）能拿到大文件直链；小文件两者都行，
+   * 所以先试电脑端、失败再退回网页端。
+   *
+   * 两个接口都会在 `Set-Cookie` 里下发 900 秒的 CDN Cookie，必须并进下载请求的
+   * Cookie，否则 CDN 回 403 `no cookie value`。
+   */
+  async downloadUrl(pickCode) {
+    return this.cached(`link:${pickCode}`, 120000, async () => {
+      const attempts = [
+        ['电脑端', () => this.appDownloadUrl(pickCode)],
+        [
+          '电脑端(刷新版本)',
+          async () => {
+            await refreshClientVersion(true);
+            return this.appDownloadUrl(pickCode);
+          },
+        ],
+        ['网页端', () => this.webDownloadUrl(pickCode)],
+      ];
+      const errors = [];
+      let lastStatus = 0;
+      for (const [label, attempt] of attempts) {
+        try {
+          const info = await attempt();
+          return { ...info, cookie: mergeCookies(this.cookieHeader, info.cdnCookie || '') };
+        } catch (err) {
+          lastStatus = (err && err.status) || 0;
+          errors.push(`${label}：${(err && err.message) || String(err)}`);
+          // 未登录时换哪个接口都一样，直接抛。
+          if (err && (err.status === 401 || err.code === 401)) throw err;
+        }
+      }
+      throw new ApiError(`无法获取下载地址（${errors.join('；')}）`, {
+        status: lastStatus === 403 ? 403 : 502,
+        code: 'LINK_FAILED',
+      });
+    });
+  }
+
+  /** 网页端换链：GET webapi/files/download?pickcode=…，返回 data 里带 url。 */
+  async webDownloadUrl(pickCode) {
+    await refreshClientVersion();
+    const ua = getClientUA();
+    const { json, headers } = await this.call(
+      `${BASE.web}/files/download?pickcode=${encodeURIComponent(pickCode)}`,
+      {
+        headers: downloadHeaders({ ua, method: 'GET' }),
+        timeout: 30000,
+        wantHeaders: true,
+      }
+    );
+    const info = normalizeDownload(json.data, pickCode, ua);
+    return { ...info, cdnCookie: cookiesFromHeaders(headers) };
+  }
+
+  /** 旧 app 客户端换链（m115 加密）：大文件只能走它。 */
+  async appDownloadUrl(pickCode) {
+    await refreshClientVersion();
+    const ua = getClientUA();
+    const key = m115.generateKey();
+    const payload = JSON.stringify({ pickcode: pickCode });
+    const encoded = m115.encode(Buffer.from(payload, 'utf8'), key);
+    const { json, headers } = await this.call(
+      `${BASE.pro}/app/chrome/downurl?t=${Math.floor(Date.now() / 1000)}`,
+      {
+        form: { data: encoded },
+        headers: downloadHeaders({ ua }),
+        timeout: 60000,
+        wantHeaders: true,
+      }
+    );
+    const decoded = m115.decode(String(json.data || ''), key).toString('utf8');
+    let parsed;
+    try {
+      parsed = JSON.parse(decoded);
+    } catch {
+      throw new ApiError('cannot decode download url payload', { body: decoded.slice(0, 200) });
+    }
+    const info = normalizeDownload(parsed[pickCode] || Object.values(parsed)[0], pickCode, ua);
+    return { ...info, cdnCookie: cookiesFromHeaders(headers) };
+  }
+
+  // ---------------------------------------------------------------- offline
+
+  async listOffline(page = 1) {
+    return this.cached(`offline:${page}`, 4000, async () => {
+      const json = await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=task_lists`, {
+        query: { page },
+        form: {},
+      });
+      const tasks = (json.tasks || []).map((t) => ({
+        infoHash: t.info_hash,
+        name: t.name || '',
+        size: toNumber(t.size),
+        url: t.url || '',
+        createdAt: toNumber(t.add_time),
+        status: toNumber(t.status),
+        percent: toNumber(t.percentDone),
+        rate: toNumber(t.rateDownload),
+        peers: toNumber(t.peers),
+        fileId: String(t.file_id || ''),
+        dirId: String(t.wp_path_id || ''),
+      }));
+      // 注意 115 的字段语义：task_lists 里的 total 是「本月离线配额总量」（如 3000），
+      // 不是任务数；count 才是任务数，quota 是「还能再加多少个任务」。
+      const quotaTotal = toNumber(json.total, 0);
+      const count = toNumber(json.count, tasks.length);
+      return {
+        total: count,
+        count,
+        quotaTotal,
+        page: toNumber(json.page, page),
+        pageCount: toNumber(json.page_count, 1),
+        quota: toNumber(json.quota),
+        tasks,
+      };
+    });
+  }
+
+  /**
+   * @param {string[]} urls http / magnet / ed2k
+   * @param {string} dirId target folder id
+   */
+  async addOfflineUrls(urls, dirId = '0') {
+    const key = m115.generateKey();
+    if (!this.userId) await this.getUser();
+    const payload = {
+      ac: 'add_task_urls',
+      wp_path_id: String(dirId),
+      app_ver: '27.0.5.7',
+      uid: String(this.userId),
+    };
+    urls.forEach((url, i) => {
+      payload[`url[${i}]`] = url;
+    });
+    const encoded = m115.encode(Buffer.from(JSON.stringify(payload), 'utf8'), key);
+    const json = await this.call(`${BASE.lixian}/lixianssp/?ac=add_task_urls&t=${Math.floor(Date.now() / 1000)}`, {
+      form: { data: encoded },
+      serial: true,
+    });
+    this.invalidate(['offline:', 'files:', 'dir:']);
+    const decoded = m115.decode(String(json.data || ''), key).toString('utf8');
+    let parsed = {};
+    try {
+      parsed = JSON.parse(decoded);
+    } catch {
+      /* tolerate */
+    }
+    const result = Array.isArray(parsed.result) ? parsed.result : [];
+    if (parsed.state === false) {
+      throw new ApiError(parsed.error || parsed.message || 'offline task rejected');
+    }
+    return result.map((r) => ({ infoHash: r.info_hash || '', url: r.url || '' }));
+  }
+
+  async deleteOffline(hashes, deleteFiles = false) {
+    const form = { flag: deleteFiles ? 1 : 0 };
+    hashes.forEach((h) => {
+      if (!form.hash) form.hash = [];
+      form.hash.push(h);
+    });
+    await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=task_del`, { form, serial: true });
+    this.invalidate(['offline:', 'files:', 'dir:']);
+  }
+
+  async clearOffline(flag) {
+    await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=task_clear`, { form: { flag }, serial: true });
+    this.invalidate(['offline:', 'files:', 'dir:']);
+  }
+
+  // ------------------------------------------------------------------ share
+
+  async shareSnap({ shareCode, receiveCode = '', cid = '', offset = 0, limit = 100 }) {
+    const cacheKey = `share:${shareCode}:${receiveCode}:${cid}:${offset}:${limit}`;
+    return this.cached(cacheKey, 10000, async () => {
+      const query = {
+        share_code: shareCode,
+        receive_code: receiveCode,
+        cid,
+        limit,
+        asc: 0,
+        offset,
+        format: 'json',
+      };
+      const referer = `https://115cdn.com/s/${shareCode}${receiveCode ? `?password=${receiveCode}&` : '?'}`;
+      const json = await this.call(`${BASE.share}/snap`, {
+        query,
+        headers: { Referer: referer, 'User-Agent': UA.browser },
+      });
+      const data = json.data || {};
+      const files = (data.list || []).map(normalizeFile).filter(Boolean);
+      return {
+        userinfo: data.userinfo || {},
+        shareinfo: data.shareinfo || {},
+        files,
+      };
+    });
+  }
+
+  /**
+   * 诊断用：换一次直链，再对直链做一次 1KB 的 Range 探测。
+   * 返回结构直接给界面显示，帮助判断是「换链失败」还是「CDN 拒绝」。
+   */
+  async probeDownload(pickCode) {
+    const result = {
+      pickCode,
+      linkOk: false,
+      via: '',
+      linkError: '',
+      appLinkError: '',
+      status: 0,
+      headers: {},
+      snippet: '',
+    };
+
+    let info = null;
+    try {
+      info = await this.webDownloadUrl(pickCode);
+      result.linkOk = true;
+      result.via = 'webapi';
+    } catch (err) {
+      result.linkError = (err && err.message) || String(err);
+    }
+    if (!info) {
+      try {
+        info = await this.appDownloadUrl(pickCode);
+        result.linkOk = true;
+        result.via = 'proapi';
+      } catch (err) {
+        result.appLinkError = (err && err.message) || String(err);
+      }
+    }
+    if (!info) return result;
+
+    // 直链可能很长，只保留域名和路径，界面上够看了。
+    try {
+      const u = new URL(info.url);
+      result.host = u.host;
+      result.path = u.pathname;
+    } catch {
+      result.host = 'invalid-url';
+    }
+    result.ua = info.ua || '';
+
+    const probe = await probeLink(info.url, { cookie: this.cookieHeader, ua: info.ua || getClientUA() });
+    return { ...result, ...probe };
+  }
+
+  async shareDownloadUrl({ shareCode, receiveCode = '', fileId }) {
+    const key = m115.generateKey();
+    const payload = JSON.stringify({
+      share_code: shareCode,
+      receive_code: receiveCode,
+      file_id: String(fileId),
+    });
+    const encoded = m115.encode(Buffer.from(payload, 'utf8'), key);
+    try {
+      const { json, headers } = await this.call(
+        `${BASE.pro}/app/share/downurl?t=${Math.floor(Date.now() / 1000)}`,
+        {
+          form: { data: encoded },
+          headers: downloadHeaders({ ua: getClientUA() }),
+          timeout: 60000,
+          wantHeaders: true,
+        }
+      );
+      const decoded = m115.decode(String(json.data || ''), key).toString('utf8');
+      const parsed = JSON.parse(decoded);
+      const info = normalizeDownload(parsed, String(fileId), getClientUA());
+      return {
+        ...info,
+        sha1: parsed.sha1 || '',
+        cookie: mergeCookies(this.cookieHeader, cookiesFromHeaders(headers)),
+      };
+    } catch (err) {
+      // 旧网页接口：GET webapi/share/downurl?share_code=&receive_code=&file_id=
+      const { json, headers } = await this.call(
+        `${BASE.web}/share/downurl?share_code=${encodeURIComponent(shareCode)}&receive_code=${encodeURIComponent(
+          receiveCode
+        )}&file_id=${encodeURIComponent(String(fileId))}`,
+        {
+          headers: downloadHeaders({ ua: getClientUA(), method: 'GET' }),
+          timeout: 30000,
+          wantHeaders: true,
+        }
+      );
+      const data = json.data || {};
+      const info = normalizeDownload(data, String(fileId), getClientUA());
+      return {
+        ...info,
+        sha1: data.sha1 || '',
+        cookie: mergeCookies(this.cookieHeader, cookiesFromHeaders(headers)),
+      };
+    }
+  }
+}
+
+module.exports = {
+  Api115,
+  ApiError,
+  parseCookie,
+  normalizeFile,
+  normalizeDownload,
+  normalizeQuota,
+  cookiesFromHeaders,
+  mergeCookies,
+  probeLink,
+  UA,
+  BASE,
+  COOKIE_KEYS,
+  toNumber,
+  clientUa,
+  getClientUA,
+  parseClientVersion,
+  downloadHeaders,
+  refreshClientVersion,
+};
