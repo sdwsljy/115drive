@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "115drive.main": {
+      "title": "115网盘",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/115drive",
+      "gatewaySocket": "app.sock",
+      "url": "/app/115drive",
+      "allUsers": true
+    }
+  }
+}

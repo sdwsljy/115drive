@@ -1,0 +1,12 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "115drive"
+      }
+    ]
+  },
+  "api-scope": [
+    "trim.file.userAccess"
+  ]
+}

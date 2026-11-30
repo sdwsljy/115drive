@@ -1,0 +1,3 @@
+#!/bin/bash
+# install_callback: nothing to do for 115drive.
+exit 0

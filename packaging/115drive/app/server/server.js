@@ -1,0 +1,884 @@
+'use strict';
+
+/**
+ * Entry point of the 115 drive backend.
+ *
+ * In fnOS this process is started by cmd/main and listens on a unix socket
+ * inside the package directory; the system gateway forwards /app/115drive/* to
+ * it after authenticating the NAS user. For local development it can listen on
+ * a TCP port instead (PORT env).
+ */
+const http = require('node:http');
+const net = require('node:net');
+const crypto = require('node:crypto');
+const path = require('node:path');
+const fsp = require('node:fs/promises');
+const { Store } = require('./lib/store');
+const { Api115 } = require('./lib/api115');
+const { Uploader } = require('./lib/upload');
+const { DriveIndex } = require('./lib/index');
+const { DownloadManager } = require('./lib/downloads');
+const { StrmLibrary, normalizeBase } = require('./lib/strm');
+const { TransferStats } = require('./lib/stats');
+const { SyncManager } = require('./lib/sync');
+const fnos = require('./lib/fnos');
+const { makeRouter, createHandler } = require('./lib/routes');
+
+const APP_NAME = process.env.TRIM_APPNAME || '115drive';
+const dataDir = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+
+/** 风控保护默认值：保守但可用。设置页可改，改完立即生效。 */
+const DEFAULT_LIMITS = Object.freeze({
+  concurrency: 2,
+  minIntervalMs: 400,
+  maxPerMinute: 60,
+  downloadConcurrency: 2,
+  // 本地索引扫描单独一套更慢的节奏：长任务不该吃光用户的请求预算。
+  indexConcurrency: 4,
+  indexIntervalMs: 0,
+  indexPerMinute: 120,
+});
+
+const config = {
+  version: '0.9.14',
+  prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
+  dataDir,
+  webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
+  tmpDir: path.join(dataDir, 'tmp'),
+  socketPath: process.env.SOCKET_PATH || '',
+  port: Number(process.env.PORT || process.env.TRIM_SERVICE_PORT || 8099),
+  // NAS 下载的默认落地目录（可在设置页改）。空表示按数据共享盘/数据目录推导。
+  downloadDir: process.env.DOWNLOAD_DIR || '',
+  limits: { ...DEFAULT_LIMITS },
+};
+
+const store = new Store(path.join(dataDir, 'config.json'));
+
+/**
+ * 能放数据的存储空间。
+ * fnOS 上应用的安装位置由安装向导决定（TRIM_APPDEST_VOL），数据默认在 TRIM_PKGVAR；
+ * 运行期想换盘就只能在 /volN 之间挑，所以这里直接扫 /vol* 并用 statfs 报剩余空间。
+ */
+/**
+ * 列出可用的存储空间。
+ *
+ * 只认 /proc/mounts 里的真实挂载点；取不到时退回旧逻辑，但只接受 /vol1、/vol2…
+ * （排除 /vol0、/vol00 这类非数据盘的占位目录——之前就是把它识别成了存储空间）。
+ */
+async function listVolumes() {
+  if (process.platform === 'win32') return [];
+  const found = new Set();
+
+  try {
+    const mounts = await fsp.readFile('/proc/mounts', 'utf8');
+    for (const line of mounts.split('\n')) {
+      const raw = line.split(' ')[1] || '';
+      if (!raw) continue;
+      const mountPoint = raw.replace(/\\040/g, ' ').replace(/\\011/g, '\t');
+      if (/^\/vol[1-9]\d*$/.test(mountPoint)) found.add(mountPoint);
+    }
+  } catch {
+    // 某些精简系统没有 /proc/mounts，走下面的兜底
+  }
+
+  if (!found.size) {
+    const names = await fsp.readdir('/').catch(() => []);
+    for (const name of names) {
+      if (!/^vol[1-9]\d*$/.test(name)) continue;
+      const dir = `/${name}`;
+      const st = await fsp.lstat(dir).catch(() => null);
+      if (!st || !st.isDirectory()) continue;
+      found.add(dir);
+    }
+  }
+
+  const out = [];
+  for (const dir of [...found].sort((a, b) => Number(a.replace(/\D/g, '')) - Number(b.replace(/\D/g, '')))) {
+    try {
+      const st = await fsp.statfs(dir);
+      out.push({ path: dir, free: st.bsize * st.bavail, total: st.bsize * st.blocks });
+    } catch {
+      out.push({ path: dir, free: 0, total: 0 });
+    }
+  }
+  return out;
+}
+
+/** 目录能不能写：真正建一次再删掉，避免只看权限位。 */
+async function canWriteDir(dir) {
+  try {
+    await fsp.mkdir(dir, { recursive: true });
+    const probe = path.join(dir, '.115drive-write-test');
+    await fsp.writeFile(probe, 'ok');
+    await fsp.unlink(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 迁移目标候选：/volN 根目录一般只有 root 能写，应用（package 用户）直接
+ * mkdir /vol1/115drive 会 EACCES。所以按「共享盘 → 应用数据目录 → 应用共享目录」
+ * 的顺序挑第一个真的能写的。
+ */
+function storageTargets(volume, what) {
+  const leaf = what === 'cache' ? 'cache' : 'index';
+  const roots = [];
+  const shares = String(process.env.TRIM_DATA_SHARE_PATHS || '')
+    .split(':')
+    .filter(Boolean);
+  for (const share of shares) {
+    if (share === volume || share.startsWith(volume + path.sep)) roots.push(share);
+  }
+  roots.push(path.join(volume, '@appdata', APP_NAME));
+  roots.push(path.join(volume, APP_NAME));
+  roots.push(path.join(volume, '115drive'));
+  return [...new Set(roots.map((root) => path.join(root, leaf)))];
+}
+
+/** 把目录整体搬到另一个盘：cp 完再删源，失败就保留源。 */
+async function moveDir(from, to) {
+  const src = path.resolve(from);
+  const dst = path.resolve(to);
+  if (src === dst) return dst;
+  if (dst.startsWith(src + path.sep)) {
+    throw Object.assign(new Error('目标目录不能放在源目录里面'), { status: 400 });
+  }
+  await fsp.mkdir(dst, { recursive: true });
+  await fsp.cp(src, dst, { recursive: true, force: true });
+  await fsp.rm(src, { recursive: true, force: true });
+  return dst;
+}
+
+let api = null;
+function getApi() {
+  if (!api) {
+    api = new Api115({ cookie: store.get('cookie') || {}, limits: config.limits });
+  }
+  return api;
+}
+
+/** 应用设置里的限流参数（store 里的值覆盖默认值）。 */
+async function applyLimits(patch = {}, { persist = false } = {}) {
+  const next = { ...config.limits, ...patch };
+  // 和前端/限流器保持同一套边界，避免 UI 显示值与实际生效值不一致。
+  const ranges = {
+    concurrency: [1, 8],
+    minIntervalMs: [0, 10000],
+    maxPerMinute: [6, 3000],
+    downloadConcurrency: [1, 6],
+    indexConcurrency: [1, 8],
+    indexIntervalMs: [0, 5000],
+    indexPerMinute: [6, 600],
+  };
+  for (const [key, [min, max]] of Object.entries(ranges)) {
+    const n = Number(next[key]);
+    if (Number.isFinite(n)) config.limits[key] = Math.min(max, Math.max(min, Math.round(n)));
+  }
+  getApi().configureLimits(config.limits);
+  // 下载并发只认这里（风控保护 → 同时下载），不再由「下载到 NAS」单独设置。
+  downloads.setConcurrency(config.limits.downloadConcurrency);
+  // 索引扫描限流独立生效（只有扫描/单目录刷新走它）。
+  index.setScanLimits({
+    concurrency: config.limits.indexConcurrency,
+    minIntervalMs: config.limits.indexIntervalMs,
+    maxPerMinute: config.limits.indexPerMinute,
+  });
+  if (persist) await store.set({ limits: { ...config.limits } });
+  return { ...config.limits };
+}
+
+// 注意：Uploader 必须在 store.load() 之后创建，否则 getApi() 会用一个
+// 还没有 cookie 的 Api115 实例并把它缓存下来（重启后登录态“消失”就是这个原因）。
+let uploader = null;
+function getUploader() {
+  if (!uploader) uploader = new Uploader(getApi(), { onTransfer: (kind, bytes) => stats.add(kind, bytes) });
+  return uploader;
+}
+
+// 传输量统计：首页展示「今日/累计下载、今日/累计上传」（单位 GB）。
+const stats = new TransferStats({
+  file: path.join(dataDir, 'stats.json'),
+  onError: (err) => console.error(`[115drive] stats: ${err.message}`),
+});
+
+// 本地索引：浏览/搜索默认走它，只有主动刷新或写操作才回源 115。
+const index = new DriveIndex({
+  dir: path.join(dataDir, 'index'),
+  getApi,
+  onError: (err) => console.error(`[115drive] index: ${err.message}`),
+});
+
+// NAS 端下载：把 115 上的文件真正落到 NAS 的目录里，浏览器只负责发起和看进度。
+const downloads = new DownloadManager({
+  dir: config.downloadDir,
+  stateFile: path.join(dataDir, 'downloads.json'),
+  getApi,
+  concurrency: 2,
+  roots: allowedDownloadRoots(config.downloadDir),
+  onTransfer: (kind, bytes) => stats.add(kind, bytes),
+  onLog: (entry) => console.log(`[115drive] downloads: ${entry.message}`),
+  onError: (err) => console.error(`[115drive] downloads: ${err.message}`),
+});
+
+/**
+ * STRM 媒体库：把索引里的视频写成 .strm，播放交给 /p/<fileId> 现场换链。
+ * 目录、过滤规则、播放模式都在设置页里配（见 applyStrmSettings）。
+ */
+const strm = new StrmLibrary({
+  stateFile: path.join(dataDir, 'strm', 'state.json'),
+  index,
+  getSettings: () => config.strm,
+  onError: (err) => console.error(`[115drive] strm: ${err.message}`),
+});
+
+const DEFAULT_STRM_SETTINGS = Object.freeze({
+  dir: '',
+  baseUrl: '',
+  // 默认 302：把 115 直链交给外部播放器；播不动可以在设置里切回代理。
+  // auto：先探测 CDN 是否允许匿名取，能匿名就 302（省带宽），否则代理（稳）。
+  mode: 'auto',
+  concurrency: 3,
+  minSizeMB: 100,
+  extensions: [],
+  excludes: [],
+  cids: [],
+  secret: '',
+  // 自动同步：每 30 分钟扫一次增量，每 24 小时做一次全量
+  enabled: true,
+  intervalMinutes: 30,
+  fullIntervalHours: 24,
+});
+
+// 先用默认值占位：任何人在 applyStrmSettings 之前读 config.strm.dir 都不会炸。
+config.strm = { ...DEFAULT_STRM_SETTINGS };
+
+/** STRM 输出目录允许的根：和下载一致（共享盘 + 已授权目录 + 应用数据目录）。 */
+function allowedStrmRoots(dir) {
+  const current = String(dir || (config.strm && config.strm.dir) || '');
+  return [...new Set([...allowedDownloadRoots(current), path.join(dataDir, 'strm')])];
+}
+
+/** STRM 设置落盘并立即生效。 */
+async function applyStrmSettings(patch = {}, { persist = false } = {}) {
+  const current = { ...DEFAULT_STRM_SETTINGS, ...(store.get('strmSettings') || {}), ...config.strm };
+  const next = { ...current, ...patch };
+  const mode = ['auto', 'proxy', 'redirect'].includes(next.mode) ? next.mode : 'auto';
+  const concurrency = Math.min(8, Math.max(1, Math.round(Number(next.concurrency) || 3)));
+  const minSizeMB = Math.min(1024 * 100, Math.max(0, Math.round(Number(next.minSizeMB) || 0)));
+  const extensions = Array.isArray(next.extensions)
+    ? next.extensions
+        .map((ext) => String(ext || '').toLowerCase().replace(/^\./, '').trim())
+        .filter(Boolean)
+    : String(next.extensions || '')
+        .split(/[,，\s]+/)
+        .map((ext) => ext.toLowerCase().replace(/^\./, '').trim())
+        .filter(Boolean);
+  const excludes = Array.isArray(next.excludes)
+    ? next.excludes.map((item) => String(item || '').trim()).filter(Boolean)
+    : String(next.excludes || '')
+        .split(/[,，\s]+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+
+  let dir = String(next.dir || '').trim();
+  if (dir) {
+    dir = path.resolve(dir);
+    if (!fnos.isInside(allowedStrmRoots(), dir)) {
+      const err = Object.assign(new Error('STRM 输出目录必须在数据共享盘或已授权的目录里'), { status: 403, code: 'OUT_OF_SCOPE' });
+      throw err;
+    }
+  }
+  // 密钥用于给 /p/<fileId> 生成签名；没有就生成一个，并且只在“轮换”时才覆盖。
+  const secret = String(next.secret || '') || crypto.randomBytes(24).toString('hex');
+  const enabled = next.enabled !== false;
+  const intervalMinutes = Math.min(1440, Math.max(5, Math.round(Number(next.intervalMinutes) || 30)));
+  const fullIntervalHours = Math.min(168, Math.max(1, Math.round(Number(next.fullIntervalHours) || 24)));
+  config.strm = {
+    dir,
+    // 允许只填本机 IP：自动补 http:// 与 :8099，播放端直接访问应用端口。
+    baseUrl: normalizeBase(next.baseUrl),
+    mode,
+    concurrency,
+    minSizeMB,
+    extensions,
+    excludes,
+    cids: Array.isArray(next.cids) ? next.cids.map(String) : [],
+    secret,
+    enabled,
+    intervalMinutes,
+    fullIntervalHours,
+  };
+  strm.setSchedule({ enabled, intervalMinutes, fullIntervalHours });
+  if (persist) {
+    await store.set({
+      strmSettings: {
+        dir: config.strm.dir,
+        baseUrl: config.strm.baseUrl,
+        mode: config.strm.mode,
+        concurrency: config.strm.concurrency,
+        minSizeMB: config.strm.minSizeMB,
+        extensions: config.strm.extensions,
+        excludes: config.strm.excludes,
+        cids: config.strm.cids,
+        secret: config.strm.secret,
+        enabled: config.strm.enabled,
+        intervalMinutes: config.strm.intervalMinutes,
+        fullIntervalHours: config.strm.fullIntervalHours,
+      },
+    });
+  }
+  return { ...config.strm, secret: undefined, hasSecret: Boolean(config.strm.secret) };
+}
+
+/**
+ * 本地目录 ↔ 115 目录双向同步：支持多个任务。
+ * 每个任务的同步基线存在 `sync/<id>.state.json`，任务清单在 `sync/tasks.json`。
+ * 删除策略、方向等规则见 lib/sync.js 里的 diff()。
+ */
+const sync = new SyncManager({
+  dir: path.join(dataDir, 'sync'),
+  getApi,
+  getUploader,
+  downloads,
+  // 只认「真实挂载的数据盘 + 共享盘 + 应用数据」，避免 /vol0、/vol00 这类占位目录被当成同步根
+  roots: () => allowedSyncRoots(''),
+  // 网盘侧对比优先读本机索引，只有没被完整列举的目录才回源 115
+  getIndex: () => index,
+  // 同步的下载并发同样跟随全局（风控保护 → 同时下载）
+  getConcurrency: () => config.limits.downloadConcurrency,
+  onError: (err) => console.error(`[115drive] sync: ${err.message}`),
+});
+
+/** 同步允许的本地根：数据盘、共享盘、已授权目录、应用数据目录。 */
+function allowedSyncRoots(current) {
+  const dir = String(current || '');
+  const roots = new Set([...allowedDownloadRoots(dir), path.join(dataDir, 'sync')]);
+
+  // 数据盘根：优先用 listVolumes 的结果（读挂载表），再退一步从路径里提取 /volN。
+  for (const item of config.volumes || []) roots.add(String(item && item.path ? item.path : item));
+
+  const candidates = [dir, ...(store.get('grantedDownloadDirs') || []), ...(config.shares || [])];
+  const sharePaths = String(process.env.TRIM_DATA_SHARE_PATHS || '').split(path.delimiter);
+  for (const candidate of [...candidates, ...sharePaths, dataDir]) {
+    const match = /^(\/vol[1-9]\d*)/.exec(String(candidate || ''));
+    if (match) roots.add(match[1]);
+  }
+
+  return [...roots].filter(Boolean);
+}
+
+/** 早期版本把同步设置存在 store.syncSettings 里：启动时迁移成第一个任务。 */
+async function migrateSyncSettings() {
+  const old = store.get('syncSettings');
+  if (!old || !old.localDir) return null;
+  if (sync.tasks.size) return null;
+  try {
+    const created = sync.create({
+      name: '默认同步',
+      localDir: old.localDir,
+      cloudCid: old.cloudCid,
+      direction: old.direction,
+      deletePolicy: old.deletePolicy,
+      intervalMinutes: old.intervalMinutes,
+      concurrency: old.concurrency,
+      maxFileMB: old.maxFileMB,
+      excludes: old.excludes,
+      enabled: old.enabled,
+    });
+    await sync.persist(sync.get(created.id));
+    console.log(`[115drive] sync: 已把旧的单目录设置迁移为任务 ${created.id}`);
+    return created;
+  } catch (err) {
+    console.error(`[115drive] sync: 迁移旧设置失败：${err.message}`);
+    return null;
+  }
+}
+
+/** 下载设置默认值：默认落在数据共享盘里（fnOS 的 TRIM_DATA_SHARE_PATHS 是冒号分隔的路径）。 */const DEFAULT_DOWNLOAD_SETTINGS = Object.freeze({
+  dir: '',
+  cacheDir: '',
+  concurrency: 3,
+  // 115 单文件直链只稳定支持 2 条连接，再多会被服务器在第 3 条连接上掐断。
+  segments: 2,
+  segmentMinMB: 256,
+  // 全局连接预算：同时下载 N 个任务时每个任务分到 floor(connBudget / N) 条连接。
+  connBudget: 4,
+  nightStart: '',
+});
+
+/** 缓存目录默认放在应用数据目录里：先下到这里，下完再移动到下载目录。 */
+function defaultCacheDir() {
+  return path.join(dataDir, 'cache');
+}
+
+function defaultDownloadDir() {
+  const shares = (process.env.TRIM_DATA_SHARE_PATHS || '').split(':').filter(Boolean);
+  if (shares.length) return path.join(shares[0], '115drive', 'downloads');
+  return path.join(dataDir, 'downloads');
+}
+
+/**
+ * 应用允许读写的目录根。
+ *
+ * 飞牛手册要求应用自己限制文件访问范围；下载目标目录来自前端输入，
+ * 所以只允许数据共享盘、显式配置的下载目录和应用自己的下载目录。
+ * 注意不含 dataDir 本身：里面是 config.json（Cookie），不能出现在目录浏览里。
+ */
+function allowedDownloadRoots(currentDir) {
+  const roots = (process.env.TRIM_DATA_SHARE_PATHS || '')
+    .split(':')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (config.downloadDir) roots.push(config.downloadDir);
+  if (currentDir) roots.push(currentDir);
+  // 用户在系统选择器（JS SDK pickUserFile）里授权的目录。
+  roots.push(...grantedDownloadDirs());
+  roots.push(path.join(dataDir, 'downloads'));
+  return [...new Set(roots.map((item) => path.resolve(item)))];
+}
+
+/** 通过飞牛目录选择器授权过的目录（跨重启保留）。 */
+function grantedDownloadDirs() {
+  const list = store.get('grantedDownloadDirs');
+  return Array.isArray(list) ? list.map((item) => String(item || '')).filter(Boolean) : [];
+}
+
+/**
+ * 记住一个用户授权的目录，并立刻把它加进允许写入的根目录。
+ * 系统选择器已经让用户明确选过一次，这里只负责持久化，不重复询问。
+ */
+async function addGrantedDownloadDir(target) {
+  const dir = path.resolve(String(target || ''));
+  if (!dir || dir === path.parse(dir).root) {
+    throw Object.assign(new Error('目录不合法'), { status: 400 });
+  }
+  const list = grantedDownloadDirs();
+  if (!list.includes(dir)) {
+    list.push(dir);
+    // 授权目录只是“曾经用过”，保留最近 20 个足够，避免配置无限增长。
+    while (list.length > 20) list.shift();
+    await store.set({ grantedDownloadDirs: list });
+    await store.save();
+  }
+  downloads.setRoots(allowedDownloadRoots(downloads.dir));
+  return dir;
+}
+
+/** 下载设置（目录 + 并发）落盘并立即生效。 */
+async function applyDownloads(patch = {}, { persist = false } = {}) {
+  const current = { ...DEFAULT_DOWNLOAD_SETTINGS, ...(store.get('downloadSettings') || {}) };
+  const next = { ...current, ...patch };
+  const wanted = String(next.dir || '').trim() || config.downloadDir || defaultDownloadDir();
+  // 缓存目录：留空 = 应用数据目录下的 cache；只允许应用数据目录或已授权的目录范围。
+  const wantCache = String(next.cacheDir || '').trim();
+  const cacheWanted = wantCache ? path.resolve(wantCache) : defaultCacheDir();
+  // 并发统一由「风控保护 → 同时下载」决定（limits.downloadConcurrency），这里只为兼容旧配置保留字段。
+  const concurrency = config.limits.downloadConcurrency;
+  // 目录可能来自旧配置/被删掉的授权目录：越界时退回默认目录，绝不让启动失败。
+  // 注意不能把候选目录塞进白名单，否则白名单就形同虚设。
+  let dir = wanted;
+  // 先按「共享盘 + 已授权目录 + 应用下载目录」算白名单，再校验要恢复的目录：
+  // 否则模块加载期算出的旧白名单里没有授权目录，重启后会把用户设置的目录误判成越界。
+  const rootsForRestore = allowedDownloadRoots();
+  try {
+    downloads.setDir(dir, rootsForRestore);
+  } catch (err) {
+    const fallback = path.join(dataDir, 'downloads');
+    console.error(`[115drive] download dir ${wanted} rejected (${err.message}), fallback to ${fallback}`);
+    dir = fallback;
+    downloads.setDir(dir, rootsForRestore);
+  }
+  downloads.setRoots(allowedDownloadRoots(downloads.dir));
+
+  const cacheRoots = [dataDir, ...rootsForRestore];
+  let cacheDir = cacheWanted;
+  if (!fnos.isInside(cacheRoots, cacheDir)) {
+    // 用户主动改设置时报错说清楚；启动恢复（persist=false）才静默回退，避免起不来。
+    if (persist && wantCache) {
+      throw Object.assign(
+        new Error(
+          `缓存目录必须在应用数据目录或已授权的共享目录里。` +
+            `建议先到「保存目录」用「选择目录…」选中目标文件夹，再把缓存放在它的子目录里，例如 <下载目录>/cache。` +
+            `当前允许的根目录：${cacheRoots.join('、')}`,
+        ),
+        { status: 400, code: 'CACHE_OUT_OF_SCOPE', roots: cacheRoots },
+      );
+    }
+    console.error(`[115drive] cache dir ${cacheWanted} rejected (只能放在应用数据目录或已授权的目录里), fallback to ${defaultCacheDir()}`);
+    cacheDir = defaultCacheDir();
+  }
+  await downloads.setCacheDir(cacheDir);
+  downloads.setConcurrency(config.limits.downloadConcurrency);
+  const segments = downloads.setSegments(next.segments);
+  const connBudget = downloads.setConnBudget(next.connBudget);
+  const segmentMinMB = Math.max(0, Math.min(102400, Math.round(Number(next.segmentMinMB) || 0)));
+  downloads.setSegmentThreshold(segmentMinMB * 1024 * 1024);
+  // 夜间时段：设置后在此时段之外只排队、到点再启动新任务。
+  const nightStart = downloads.setNightStart(next.nightStart);
+  if (persist) {
+    await store.set({
+      downloadSettings: {
+        dir: downloads.dir,
+        cacheDir: downloads.cacheDir,
+        concurrency: downloads.concurrency,
+        nightStart,
+        segments,
+        segmentMinMB,
+        connBudget,
+      },
+    });
+  }
+  return {
+    dir: downloads.dir,
+    cacheDir: downloads.cacheDir,
+    concurrency: downloads.concurrency,
+    nightStart,
+    segments,
+    segmentMinMB,
+    connBudget,
+  };
+}
+
+async function saveCookie(cookie) {
+  // 先落盘再切内存态：写失败时抛给调用方，避免“提示登录成功但重启就丢”。
+  await store.set({ cookie });
+  await store.save();
+  getApi().setCookie(cookie);
+  index.bindAccount(cookie);
+  await index.load();
+  await stats.load();
+  console.log(`[115drive] stats: download total=${stats.snapshot().download.total} upload total=${stats.snapshot().upload.total}`);
+}
+
+async function clearCookie() {
+  await store.set({ cookie: {} });
+  await store.save();
+  getApi().setCookie({});
+  index.bindAccount({});
+}
+
+/** 索引设置默认值：默认每天 03:00 增量更新一次，只索引前 20 层（对齐 115PRO 的采集设置）。 */
+const DEFAULT_INDEX_SETTINGS = Object.freeze({
+  enabled: true,
+  mode: 'daily',
+  time: '03:00',
+  hours: 24,
+  maxDepth: 20,
+});
+
+/** 索引设置（深度 + 定时更新）落盘并立即生效。 */
+async function applyIndexSettings(patch = {}, { persist = false } = {}) {
+  const current = { ...DEFAULT_INDEX_SETTINGS, ...(store.get('index') || {}) };
+  const next = { ...current, ...patch };
+  index.setOptions({ maxDepth: next.maxDepth });
+  index.setSchedule(next);
+  if (persist) {
+    const snap = index.scheduleStatus();
+    await store.set({
+      index: {
+        enabled: snap.enabled,
+        mode: snap.mode,
+        time: snap.time,
+        hours: snap.hours,
+        maxDepth: snap.maxDepth,
+      },
+    });
+  }
+  return index.scheduleStatus();
+}
+
+/** 探测 unix socket 上是否已有进程在 listen。 */
+function canConnect(socketPath) {
+  return new Promise((resolve) => {
+    const socket = net.connect(socketPath);
+    const done = (ok) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+    socket.setTimeout(1000, () => done(false));
+  });
+}
+
+/** 把索引或缓存目录迁到指定存储空间，成功后写进配置（重启也记得）。 */
+async function moveStorage(what, target) {
+  const kind = what === 'cache' ? 'cache' : 'index';
+  const volume = path.resolve(String(target || ''));
+  if (process.platform !== 'win32' && !/^\/vol[1-9]\d*$/.test(volume)) {
+    throw Object.assign(new Error('只能迁到 /volN 存储空间（N 从 1 开始）'), { status: 400 });
+  }
+
+  // 迁移会整目录搬走，跑到一半搬会把半截文件也搬过去，所以先要求停下手上的活。
+  if (kind === 'index' && index.status().state === 'scanning') {
+    throw Object.assign(new Error('索引正在扫描，等它结束或先取消再迁移'), {
+      status: 409,
+      code: 'INDEX_BUSY',
+    });
+  }
+  if (kind === 'cache') {
+    const busy = downloads.status();
+    if (busy.running > 0 || busy.queued > 0) {
+      throw Object.assign(new Error('还有下载任务在进行，全部暂停或完成后再迁移缓存目录'), {
+        status: 409,
+        code: 'DOWNLOADS_BUSY',
+      });
+    }
+  }
+
+  const candidates = process.platform === 'win32' ? [] : storageTargets(volume, kind);
+  let dest = '';
+  const tried = [];
+  for (const candidate of candidates) {
+    if (await canWriteDir(candidate)) {
+      dest = candidate;
+      break;
+    }
+    tried.push(candidate);
+  }
+  if (!dest) {
+    throw Object.assign(
+      new Error(
+        `没有可写的目标目录（已尝试：${tried.join('、') || volume}）。` +
+          '请在飞牛里给该存储空间建一个共享文件夹，或先把「保存目录」设到该盘上的共享目录再迁移。',
+      ),
+      { status: 403, code: 'NO_WRITABLE_TARGET', tried },
+    );
+  }
+
+  const prefs = { ...(store.get('storage') || {}) };
+  if (kind === 'index') {
+    const from = index.dir;
+    if (path.resolve(from) !== path.resolve(dest)) {
+      await moveDir(from, dest);
+      await index.setDir(dest);
+    }
+    prefs.indexDir = dest;
+    await store.set({ storage: prefs });
+    return { ok: true, what: kind, dir: dest, files: index.nodes.size, tried };
+  }
+
+  const from = downloads.status().cacheDir || path.join(dataDir, 'cache');
+  if (path.resolve(from) !== path.resolve(dest)) {
+    await moveDir(from, dest);
+    await downloads.setCacheDir(dest);
+  }
+  prefs.cacheDir = dest;
+  await store.set({ storage: prefs });
+  return { ok: true, what: kind, dir: dest, tried };
+}
+
+const ctx = {
+  config,
+  store,
+  getApi,
+  getUploader,
+  index,
+  downloads,
+  strm,
+  sync,
+  stats,
+  saveCookie,
+  clearCookie,
+  hasCookie: () => Boolean(getApi().cookie && getApi().cookie.UID),
+  applyLimits,
+  applyIndexSettings,
+  applyDownloads,
+  applyStrmSettings,
+  allowedSyncDirs: () => allowedSyncRoots(''),
+  addGrantedDownloadDir,
+  grantedDownloadDirs,
+  fnos,
+  listVolumes,
+  moveStorage,
+  onError(err) {
+    const line = `[${new Date().toISOString()}] ${err.name || 'Error'}: ${err.message}`;
+    console.error(line);
+  },
+};
+
+ctx.router = makeRouter(ctx);
+const handler = createHandler(ctx);
+
+/**
+ * 启动时恢复设置：任何一项失败都只记日志并继续，不能让应用起不来
+ * （历史教训：一个空的 STRM 目录配置曾让整个进程在 main 里直接退出）。
+ */
+async function safeRestore(label, fn, fallback) {
+  try {
+    return await fn();
+  } catch (err) {
+    console.error(`[115drive] ${label} 恢复失败（${err.message}），已退回默认值`);
+    try {
+      return await fallback();
+    } catch (err2) {
+      console.error(`[115drive] ${label} 默认值也应用失败：${err2.message}`);
+      return null;
+    }
+  }
+}
+
+async function main() {
+  await fsp.mkdir(config.dataDir, { recursive: true });
+  await fsp.mkdir(config.tmpDir, { recursive: true });
+  await store.load();
+  // store 里的 cookie 必须回填给 Api115：模块加载期还没读到配置。
+  getApi().setCookie(store.get('cookie') || {});
+  index.bindAccount(store.get('cookie') || {});
+  await index.load();
+  // 上次在设置页把索引/缓存挪到别的盘，这里按保存的路径恢复。
+  const storagePrefs = store.get('storage') || {};
+  if (storagePrefs.indexDir) {
+    try {
+      await index.setDir(storagePrefs.indexDir);
+    } catch (err) {
+      console.error(`[115drive] index dir ${storagePrefs.indexDir} rejected (${err.message}), fallback to ${index.dir}`);
+    }
+  }
+  if (storagePrefs.cacheDir) {
+    try {
+      await downloads.setCacheDir(storagePrefs.cacheDir);
+    } catch (err) {
+      console.error(`[115drive] cache dir ${storagePrefs.cacheDir} rejected (${err.message})`);
+    }
+  }
+  await safeRestore('限流设置', () => applyLimits(store.get('limits') || {}), () => applyLimits({}));
+  // 恢复上次保存的索引设置，并开始计算下一次定时更新。
+  const schedule = await safeRestore(
+    '索引设置',
+    () => applyIndexSettings(store.get('index') || {}, { persist: false }),
+    () => applyIndexSettings({}, { persist: false }),
+  );
+  console.log(`[115drive] index: depth=${schedule ? schedule.maxDepth : '-'} schedule=${schedule ? schedule.description : '-'}`);
+
+  // 恢复下载设置与未完成的任务（重启后中断的任务会显示为“已中断”，可点继续续传）。
+  const dl = await safeRestore(
+    '下载设置',
+    () => applyDownloads(store.get('downloadSettings') || {}, { persist: false }),
+    () => applyDownloads({}, { persist: false }),
+  );
+  await downloads.load();
+  console.log(`[115drive] downloads: dir=${dl ? dl.dir : '-'} cache=${(dl && dl.cacheDir) || '-'} concurrency=${dl ? dl.concurrency : '-'}`);
+
+  // STRM 媒体库：恢复设置和已生成的清单（不自动开始生成）。
+  const st = await safeRestore(
+    'STRM 设置',
+    () => applyStrmSettings(store.get('strmSettings') || {}, { persist: false }),
+    () => applyStrmSettings({}, { persist: false }),
+  );
+  await strm.load();
+  // 启动后按保存的设置排第一次自动同步（默认 30 分钟增量 / 24 小时全量）。
+  strm.setSchedule({ ...config.strm, ...(store.get('strmSettings') || {}) });
+  const strmSchedule = strm.scheduleStatus();
+  console.log(
+    `[115drive] strm: dir=${(st && st.dir) || '-'} mode=${st ? st.mode : '-'} files=${strm.entries.size} ` +
+      `auto=${strmSchedule.enabled ? `每 ${strmSchedule.intervalMinutes} 分钟增量 / 每 ${strmSchedule.fullIntervalHours} 小时全量` : 'off'}`,
+  );
+  // 同步：先拿到数据盘列表（作为可选根），再加载任务与基线。
+  try {
+    config.volumes = await listVolumes();
+  } catch (err) {
+    config.volumes = [];
+    console.error(`[115drive] sync: 读取数据盘失败：${err.message}`);
+  }
+  await sync.load();
+  await migrateSyncSettings();
+  const syncTasks = [...sync.tasks.values()];
+  console.log(
+    `[115drive] sync: tasks=${syncTasks.length} running=${sync.runningCount} ` +
+      `dirs=${(config.volumes || []).length} auto=${syncTasks.some((t) => t.settings.enabled) ? 'on' : 'off'}`,
+  );
+  console.log(`[115drive] fnos system api: ${fnos.available() ? 'available' : 'unavailable'}`);
+
+  // 同一个处理函数挂两个监听：
+  //   · 端口模式：反向代理直接把 http://nas:<port>/ 转进来（不需要 /app/115drive 前缀）
+  //   · 网关模式：飞牛把 /app/115drive/* 转到 unix socket
+  // 两者可以同时开，入口在 app/ui/config 里分别是「端口入口」和「网关入口」。
+  const onRequest = (req, res) => {
+    handler(req, res).catch((err) => {
+      ctx.onError(err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+      }
+      res.end(JSON.stringify({ error: err.message }));
+    });
+  };
+
+  const makeServer = () => {
+    const srv = http.createServer(onRequest);
+    srv.on('clientError', (err, socket) => {
+      if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    });
+    return srv;
+  };
+
+  const servers = [];
+
+  const listenTcp = (port, { fatal }) =>
+    new Promise((resolve) => {
+      const srv = makeServer();
+      srv.once('error', (err) => {
+        if (fatal) {
+          console.error(`[115drive] listen failed on :${port}: ${err.message}`);
+          process.exit(1);
+        }
+        console.error(`[115drive] 端口 ${port} 监听失败（${err.message}），HTTP 端口模式不可用，统一网关仍可用`);
+        resolve(null);
+      });
+      srv.listen(port, '0.0.0.0', () => {
+        console.log(`[115drive] listening on http://0.0.0.0:${port}（端口模式，反向代理直连这个地址）`);
+        servers.push(srv);
+        resolve(srv);
+      });
+    });
+
+  const listenSocket = (sockPath) =>
+    new Promise((resolve, reject) => {
+      const srv = makeServer();
+      srv.once('error', (err) => reject(err));
+      srv.listen(sockPath, () => {
+        console.log(`[115drive] listening on unix socket ${sockPath}（网关模式 ${config.prefix || '/app/115drive'}）`);
+        fsp.chmod(sockPath, 0o660).catch(() => {});
+        servers.push(srv);
+        resolve(srv);
+      });
+    });
+
+  if (config.socketPath) {
+    await fsp.mkdir(path.dirname(config.socketPath), { recursive: true });
+    // 先探测：如果已经有实例在 listen，删掉 socket 会把正在服务的进程“踢下线”。
+    if (await canConnect(config.socketPath)) {
+      throw new Error(`socket ${config.socketPath} is in use by another instance`);
+    }
+    await fsp.unlink(config.socketPath).catch(() => {});
+    try {
+      await listenSocket(config.socketPath);
+      // 有 socket 时端口只是额外入口，被占用也不该让应用启不来。
+      if (config.port) await listenTcp(config.port, { fatal: false });
+    } catch (err) {
+      // 有的平台不支持 AF_UNIX（或在容器里被禁）：退回纯端口模式，应用仍然可用。
+      console.error(`[115drive] socket 监听失败（${err.message}）`);
+      if (!config.port) throw err;
+      console.error('[115drive] 退回端口模式，统一网关不可用（端口模式不受影响）');
+      await listenTcp(config.port, { fatal: true });
+    }
+  } else if (config.port) {
+    await listenTcp(config.port, { fatal: true });
+  }
+
+  const shutdown = (signal) => {
+    console.log(`[115drive] ${signal} received, shutting down`);
+    for (const srv of servers) srv.close();
+    setTimeout(() => process.exit(0), 300).unref();
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+main().catch((err) => {
+  console.error('[115drive] fatal:', err);
+  process.exit(1);
+});

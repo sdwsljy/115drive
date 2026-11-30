@@ -1,0 +1,1626 @@
+'use strict';
+
+/**
+ * HTTP routing for the 115 drive app. Mounted under the fnOS gateway prefix
+ * (e.g. /app/115drive) and also directly for local development.
+ */
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { LinkProbe, probeAnonymous } = require('./linkprobe');
+const { mimeFor } = require('./util');
+const { pipeline } = require('node:stream/promises');
+const { ApiError, UA } = require('./api115');
+const login = require('./login');
+const { request } = require('./http');
+const { Semaphore } = require('./ratelimit');
+const junk = require('./junk');
+const { verify, normalizeBase, PLAY_PORT } = require('./strm');
+
+const MAX_JSON_BODY = 2 * 1024 * 1024;
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json',
+};
+
+function sendJson(res, status, payload) {
+  // 长轮询（扫码状态）在客户端断开后仍可能走到这里，写头会抛 WRITE_AFTER_END。
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    res.destroy();
+    return;
+  }
+  const body = Buffer.from(JSON.stringify(payload));
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function sendError(res, err) {
+  // 响应已经发出去了（例如下载代理已开始 pipe、客户端又中途断开）时再写头会
+  // 抛 ERR_STREAM_WRITE_AFTER_END；这里直接断开，避免把进程日志刷满。
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    res.destroy();
+    return;
+  }
+  // 上游的 429/5xx 要原样透出：前端据此区分“被限流/115 故障”与普通业务错误。
+  const upstream = Number(err.status) >= 400 ? Number(err.status) : 0;
+  const status = upstream || (err instanceof ApiError ? (err.code === 401 ? 401 : 400) : 500);
+  // 下载是在 iframe/新标签里直接导航的，回 JSON 用户只会看到一坨文本：
+  // 这类请求回一个能看懂的错误页（带返回按钮）。
+  if (res.__wantsHtml) {
+    const message = escapeHtml(err.message || 'internal error');
+    const body = `<!doctype html><meta charset="utf-8"><title>下载失败</title>
+<style>body{font:15px/1.7 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:48px;background:#f6f7fb;color:#1f2430}
+.box{max-width:560px;margin:0 auto;background:#fff;border-radius:14px;padding:28px 32px;box-shadow:0 8px 30px rgba(20,30,60,.08)}
+h1{font-size:18px;margin:0 0 12px}p{color:#4a5266}a{display:inline-block;margin-top:16px;color:#2f6fed;text-decoration:none}</style>
+<div class="box"><h1>下载失败</h1><p>${message}</p><a href="javascript:history.back()">返回</a></div>`;
+    res.writeHead(status, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
+    });
+    res.end(body);
+    return;
+  }
+  sendJson(res, status, {
+    error: err.message || 'internal error',
+    code: err.code || 0,
+    needLogin: Boolean(err.needLogin),
+  });
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    req.on('data', (chunk) => {
+      if (failed) return;
+      size += chunk.length;
+      if (size > MAX_JSON_BODY) {
+        failed = true;
+        reject(Object.assign(new Error('request body too large'), { status: 413 }));
+        // 不能 destroy：连接一炸客户端只会看到 ECONNRESET，收不到 413。
+        // 排空剩余 body 后由响应正常结束。
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (failed) return;
+      if (!chunks.length) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(Object.assign(new Error('invalid json body'), { status: 400 }));
+      }
+    });
+    req.on('error', (err) => {
+      if (!failed) reject(err);
+    });
+  });
+}
+
+function idList(value) {
+  if (!value) return [];
+  return (Array.isArray(value) ? value : [value]).map((v) => String(v)).filter(Boolean);
+}
+
+function contentDisposition(name, inline) {
+  const fallback = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(name);
+  return `${inline ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
+/** Streams a remote 115 url to the client as a file download. */
+async function proxyStream(req, res, url, { fileName = '', cookie = '', ua = '' } = {}) {
+  const headers = {
+    'User-Agent': ua || UA.desktop,
+    Referer: 'https://115.com/',
+  };
+  // 115 的下载 CDN 会用签发直链时的登录态校验，缺 Cookie 时偶发 403。
+  if (cookie) headers.Cookie = cookie;
+  // 透传 Range：浏览器/下载器续传、部分播放器都靠它，丢掉就只能整文件重下。
+  if (req.headers.range) headers.Range = req.headers.range;
+
+  const upstream = await new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const transport = target.protocol === 'http:' ? require('node:http') : require('node:https');
+    const r = transport.request(
+      target,
+      { method: 'GET', headers, timeout: 60000 },
+      (response) => resolve(response)
+    );
+    r.on('timeout', () => r.destroy(new Error('upstream timeout')));
+    r.on('error', reject);
+    r.end();
+  });
+
+  const passthrough = ['content-type', 'content-length', 'last-modified', 'etag', 'content-range', 'accept-ranges'];
+  const outHeaders = {};
+  for (const key of passthrough) {
+    if (upstream.headers[key]) outHeaders[key] = upstream.headers[key];
+  }
+  if (fileName) outHeaders['Content-Disposition'] = contentDisposition(fileName, false);
+  outHeaders['Cache-Control'] = 'private, max-age=0';
+  if (!outHeaders['accept-ranges']) outHeaders['accept-ranges'] = 'bytes';
+
+  if (upstream.statusCode >= 400) {
+    // 把上游的原因带给上层，方便前端提示“直链过期/无权限”，而不是空白页
+    res.writeHead(upstream.statusCode, { 'Content-Type': 'text/plain; charset=utf-8' });
+    upstream.resume();
+    res.end(`upstream error ${upstream.statusCode}`);
+    return;
+  }
+  res.writeHead(upstream.statusCode === 206 ? 206 : 200, outHeaders);
+  try {
+    await pipeline(upstream, res);
+  } catch (err) {
+    if (!res.headersSent) res.writeHead(502);
+    res.destroy(err);
+  }
+}
+
+/** 115 的缩略图/CDN 域名白名单（含子域）。
+ *  不收 aliyuncs.com / qbox.me / qiniucdn.com 这种“对象存储公共域”：任何人的
+ *  bucket 都在里面，等于把代理开放给任意 URL。 */
+const TRUSTED_THUMB_DOMAINS = [
+  '115.com',
+  '115cdn.com',
+  '115cloud.net',
+  '115vod.com',
+  '115img.com',
+  '115zip.com',
+];
+
+function isTrustedHost(host) {
+  if (!host) return false;
+  const lower = host.toLowerCase();
+  return TRUSTED_THUMB_DOMAINS.some((domain) => lower === domain || lower.endsWith(`.${domain}`));
+}
+
+function makeRouter(ctx) {
+  const {
+    config,
+    store,
+    listVolumes,
+    moveStorage,
+    getApi,
+    getUploader,
+    saveCookie,
+    clearCookie,
+    applyLimits,
+    applyIndexSettings,
+    index,
+    downloads,
+    applyDownloads,
+    strm,
+    applyStrmSettings,
+    sync,
+    stats,
+    allowedSyncDirs,
+    addGrantedDownloadDir,
+    grantedDownloadDirs,
+    fnos,
+  } = ctx;
+
+  // 同时进行的下载代理数量：NAS 出口带宽有限，115 CDN 也讨厌并发拉流
+  const downloadSlots = new Semaphore((config.limits && config.limits.downloadConcurrency) || 2);
+  // 缩略图与上传各自限并发：缩略图走 CDN 但一次一屏可能有几十张，上传初始化接口更敏感
+  const thumbSlots = new Semaphore(4);
+  const uploadSlots = new Semaphore(2);
+
+  const routes = [];
+  const add = (method, pattern, handler) => routes.push({ method, pattern, handler });
+
+  // ---------------------------------------------------------------- session
+
+  add('GET', /^\/api\/status$/, async (req, res) => {
+    const api = getApi();
+    if (!api.loggedIn) {
+      sendJson(res, 200, { loggedIn: false, version: config.version, transfer: stats ? stats.snapshot() : null });
+      return;
+    }
+    try {
+      const user = await api.getUser();
+      const space = await api.getSpace().catch(() => null);
+      sendJson(res, 200, { loggedIn: true, user, space, version: config.version });
+    } catch (err) {
+      if (isAuthError(err)) {
+        sendJson(res, 200, { loggedIn: false, version: config.version, reason: err.message });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  // ---------------------------------------------------------------- 首页状态栏
+
+  add('GET', /^\/api\/overview$/, async (req, res) => {
+    const api = getApi();
+    if (!api.loggedIn) {
+      sendJson(res, 200, { loggedIn: false, version: config.version });
+      return;
+    }
+    // 三个请求互相独立：离线配额失败不应该让账号/空间也一起空白。
+    const [userR, spaceR, quotaR] = await Promise.allSettled([
+      api.getUser(),
+      api.getSpace(),
+      api.getOfflineQuota(),
+    ]);
+    const user = userR.status === 'fulfilled' ? userR.value : null;
+    const space = spaceR.status === 'fulfilled' ? spaceR.value : null;
+    const offline = quotaR.status === 'fulfilled' ? quotaR.value : null;
+    sendJson(res, 200, {
+      loggedIn: true,
+      version: config.version,
+      user,
+      space,
+      offline,
+      downloads: downloads ? downloads.status() : null,
+      index: index ? index.status() : null,
+      transfer: stats ? stats.snapshot() : null,
+    });
+  });
+
+  add('GET', /^\/api\/debug\/quota$/, async (req, res) => {
+    const api = getApi();
+    if (!api.loggedIn) {
+      sendJson(res, 401, { error: '未登录', needLogin: true });
+      return;
+    }
+    sendJson(res, 200, await api.debugOfflineQuota());
+  });
+
+  add('POST', /^\/api\/login\/cookie$/, async (req, res) => {
+    const body = await readJson(req);
+    const raw = body.cookie || body;
+    const api = getApi();
+    api.setCookie(raw);
+    const ok = await api.checkLogin().catch(() => false);
+    if (!ok) {
+      api.setCookie({});
+      const err = new ApiError('Cookie 无效或已过期', { code: 401 });
+      err.needLogin = true;
+      throw err;
+    }
+    await saveCookie(api.cookie);
+    const user = await api.getUser();
+    sendJson(res, 200, { loggedIn: true, user });
+  });
+
+  add('GET', /^\/api\/login\/qrcode$/, async (req, res) => {
+    const data = await login.token();
+    sendJson(res, 200, data);
+  });
+
+  add('GET', /^\/api\/login\/qrcode\/status$/, async (req, res, url) => {
+    const { uid, time, sign } = Object.fromEntries(url.searchParams);
+    const data = await login.status(uid, time, sign);
+    if (data.state === 2) {
+      const cookie = await login.confirm(uid);
+      getApi().setCookie(cookie);
+      await saveCookie(cookie);
+      const user = await getApi().getUser();
+      sendJson(res, 200, { ...data, loggedIn: true, user });
+      return;
+    }
+    sendJson(res, 200, data);
+  });
+
+  add('GET', /^\/api\/login\/qrcode\/image$/, async (req, res, url) => {
+    const uid = url.searchParams.get('uid') || '';
+    const img = await login.image(uid);
+    res.writeHead(200, { 'Content-Type': img.contentType, 'Cache-Control': 'no-store' });
+    res.end(img.body);
+  });
+
+  add('POST', /^\/api\/logout$/, async (req, res) => {
+    await clearCookie();
+    getApi().setCookie({});
+    sendJson(res, 200, { ok: true });
+  });
+
+  add('GET', /^\/api\/space$/, async (req, res) => {
+    sendJson(res, 200, await getApi().getSpace());
+  });
+
+  // -------------------------------------------------------- 风控保护/限流
+
+  add('GET', /^\/api\/limits$/, async (req, res) => {
+    const api = getApi();
+    // 启动时 store 里的 limits 可能在 routes 之后才加载，这里顺手对齐一次。
+    downloadSlots.setLimit(config.limits.downloadConcurrency);
+    sendJson(res, 200, {
+      limits: { ...config.limits },
+      usage: api.limiter.snapshot(),
+      cacheSize: api.cache.size,
+      downloadConcurrency: downloadSlots.limit,
+      // 下载管理器实际生效的并发（风控保护 → 同时下载），排查「第三个任务 0 速」时看这个
+      downloadsConcurrency: downloads ? downloads.status().concurrency : 0,
+      downloadsRunning: downloads ? downloads.status().running : 0,
+      indexUsage: index.scanUsage(),
+    });
+  });
+
+  add('POST', /^\/api\/limits$/, async (req, res) => {
+    const body = await readJson(req);
+    const limits = await applyLimits(body, { persist: true });
+    downloadSlots.setLimit(limits.downloadConcurrency);
+    sendJson(res, 200, { ok: true, limits, usage: getApi().limiter.snapshot(), indexUsage: index.scanUsage() });
+  });
+
+  // -------------------------------------------------------------- 本地索引
+
+  add('GET', /^\/api\/index$/, async (req, res) => {
+    sendJson(res, 200, { ...index.status(), uid: getApi().cookie.UID || '' });
+  });
+
+  add('POST', /^\/api\/index\/scan$/, async (req, res) => {
+    const body = await readJson(req).catch(() => ({}));
+    if (!getApi().loggedIn) throw Object.assign(new Error('请先登录'), { code: 401, needLogin: true });
+    const status = index.status();
+    if (status.state === 'scanning') {
+      sendJson(res, 200, { ok: true, already: true, ...index.status() });
+      return;
+    }
+    index.scan({ start: body.cid ? String(body.cid) : '0' });
+    sendJson(res, 200, { ok: true, ...index.status() });
+  });
+
+  add('POST', /^\/api\/index\/cancel$/, async (req, res) => {
+    sendJson(res, 200, { ok: true, ...index.cancel(), ...index.status() });
+  });
+
+  add('DELETE', /^\/api\/index$/, async (req, res) => {
+    await index.clear();
+    sendJson(res, 200, { ok: true, ...index.status() });
+  });
+
+  /** 索引设置：深度 + 定时更新（扫描节奏本身仍由 /api/limits 的 index* 控制）。 */
+  add('POST', /^\/api\/index\/settings$/, async (req, res) => {
+    const body = await readJson(req);
+    const patch = {};
+    for (const key of ['enabled', 'mode', 'time', 'hours', 'maxDepth']) {
+      if (body[key] !== undefined && body[key] !== '') patch[key] = body[key];
+    }
+    if (patch.enabled !== undefined) patch.enabled = Boolean(patch.enabled);
+    const schedule = await applyIndexSettings(patch, { persist: true });
+    sendJson(res, 200, { ok: true, schedule, ...index.status() });
+  });
+
+  /** 目录树：索引就绪且该目录已收录时走本地，否则回源一次。 */
+  add('GET', /^\/api\/index\/tree$/, async (req, res, url) => {
+    const cid = url.searchParams.get('cid') || '0';
+    const offset = Number(url.searchParams.get('offset') || 0);
+    const limit = Number(url.searchParams.get('limit') || 100);
+    const order = url.searchParams.get('order') || '';
+    const asc = url.searchParams.get('asc') === '1';
+    // 只有“完整列举过”的目录才能直接读本地：深度限制/刚安装时未展开的目录
+    // 在索引里没有子项，直接返回会被误当成空文件夹。
+    if (index.ready && index.isExpanded(cid)) {
+      const files = index.childrenOf(cid, { offset, limit, order, asc }).map((n) => index.toFileView(n));
+      const total = index.childCount(cid);
+      sendJson(res, 200, {
+        source: 'index',
+        cid: String(cid),
+        total,
+        offset,
+        files,
+        path: index.pathOf(cid),
+      });
+      return;
+    }
+    const page = await getApi().listDir(cid, { offset, limit, order: order || undefined, asc });
+    // 顺手把这个目录补进索引（后台进行，不阻塞本次浏览）。
+    if (index.ready) index.refreshDir(cid).catch(() => {});
+    sendJson(res, 200, { ...page, source: 'live', path: [] });
+  });
+
+  /** 主动刷新一个目录（少量回源，供“刷新”按钮/索引增量更新用）。 */
+  add('POST', /^\/api\/index\/refresh$/, async (req, res) => {
+    const { cid = '0' } = await readJson(req);
+    await index.refreshDir(String(cid));
+    sendJson(res, 200, { ok: true, ...index.status() });
+  });
+
+  /** 搜索：本地索引就绪时即时返回，否则回源 115 搜索。 */
+  add('GET', /^\/api\/index\/search$/, async (req, res, url) => {
+    const q = (url.searchParams.get('q') || '').trim();
+    const limit = Number(url.searchParams.get('limit') || 200);
+    const kind = url.searchParams.get('kind') || '';
+    if (!q) {
+      sendJson(res, 200, { source: 'index', total: 0, files: [] });
+      return;
+    }
+    if (index.ready) {
+      const nodes = index.search(q, { limit, kind });
+      sendJson(res, 200, {
+        source: 'index',
+        total: nodes.length,
+        files: nodes.map((n) => {
+          const view = index.toFileView(n);
+          view.path = index.pathOf(n.pid);
+          return view;
+        }),
+      });
+      return;
+    }
+    const result = await getApi().search(q, { limit });
+    sendJson(res, 200, { ...result, source: 'live' });
+  });
+
+  add('GET', /^\/api\/index\/path$/, async (req, res, url) => {
+    const cid = url.searchParams.get('cid') || '0';
+    sendJson(res, 200, { path: index.pathOf(cid) });
+  });
+
+  // ------------------------------------------------------------------ files
+
+  add('GET', /^\/api\/files$/, async (req, res, url) => {
+    const cid = url.searchParams.get('cid') || '0';
+    const page = await getApi().listDir(cid, {
+      offset: Number(url.searchParams.get('offset') || 0),
+      limit: Number(url.searchParams.get('limit') || 100),
+      order: url.searchParams.get('order') || undefined,
+      asc: url.searchParams.get('asc') === '1',
+    });
+    sendJson(res, 200, page);
+  });
+
+  add('GET', /^\/api\/dir\/([^/]+)$/, async (req, res, _url, m) => {
+    sendJson(res, 200, await getApi().getDirInfo(m[1]));
+  });
+
+  add('GET', /^\/api\/file\/([^/]+)$/, async (req, res, _url, m) => {
+    sendJson(res, 200, { files: await getApi().getFileInfo(m[1]) });
+  });
+
+  add('GET', /^\/api\/search$/, async (req, res, url) => {
+    const q = url.searchParams.get('q') || '';
+    if (!q.trim()) {
+      sendJson(res, 200, { total: 0, files: [] });
+      return;
+    }
+    sendJson(res, 200, await getApi().search(q, { limit: Number(url.searchParams.get('limit') || 100) }));
+  });
+
+  add('POST', /^\/api\/mkdir$/, async (req, res) => {
+    const { pid = '0', name } = await readJson(req);
+    if (!name) throw Object.assign(new Error('缺少名称'), { status: 400 });
+    const created = await getApi().mkdir(String(pid), String(name));
+    // 本地索引直接插入，省一次目录回源。
+    if (created.id) index.insertDir({ id: created.id, name: created.name || String(name), pid: String(pid) });
+    sendJson(res, 200, created);
+  });
+
+  add('POST', /^\/api\/rename$/, async (req, res) => {
+    const { id, name } = await readJson(req);
+    if (!id || !name) throw Object.assign(new Error('参数不完整'), { status: 400 });
+    await getApi().rename(String(id), String(name));
+    index.renameNode(id, name);
+    sendJson(res, 200, { ok: true });
+  });
+
+  add('POST', /^\/api\/remove$/, async (req, res) => {
+    const { ids } = await readJson(req);
+    const list = idList(ids);
+    if (!list.length) throw Object.assign(new Error('没有要删除的文件'), { status: 400 });
+    await getApi().remove(list);
+    index.removeNodes(list);
+    sendJson(res, 200, { ok: true, count: list.length });
+  });
+
+  add('POST', /^\/api\/move$/, async (req, res) => {
+    const { ids, pid } = await readJson(req);
+    const list = idList(ids);
+    await getApi().move(list, String(pid ?? '0'));
+    index.moveNodes(list, String(pid ?? '0'));
+    sendJson(res, 200, { ok: true });
+  });
+
+  add('POST', /^\/api\/copy$/, async (req, res) => {
+    const { ids, pid } = await readJson(req);
+    const list = idList(ids);
+    await getApi().copy(list, String(pid ?? '0'));
+    index.refreshDir(String(pid ?? '0')).catch(() => {});
+    sendJson(res, 200, { ok: true });
+  });
+
+  add('POST', /^\/api\/star$/, async (req, res) => {
+    const { id, star } = await readJson(req);
+    await getApi().setStar(String(id), Boolean(star));
+    sendJson(res, 200, { ok: true });
+  });
+
+  // --------------------------------------------------------------- download
+
+  async function resolveDownload(pickCode) {
+    return getApi().downloadUrl(pickCode);
+  }
+
+  /** 把直链直接回给浏览器（302）或经 NAS 代理（受下载并发闸保护）。 */
+  async function sendDownload(req, res, url, info) {
+    if (!info || !info.url) throw Object.assign(new Error('取不到下载地址'), { status: 502 });
+    // 默认走 NAS 代理：115 直链会校验签发时的 UA/Cookie，浏览器直接 302 过去
+    // 经常拿到 403（用户看到的就是“下载不了”）。需要直链时加 ?direct=1。
+    if (url.searchParams.get('direct') !== '1') {
+      await downloadSlots.run(() =>
+        proxyStream(req, res, info.url, { fileName: info.fileName, cookie: info.cookie || getApi().cookieHeader, ua: info.ua })
+      );
+      return;
+    }
+    res.writeHead(302, {
+      Location: info.url,
+      'Content-Disposition': contentDisposition(info.fileName || 'download', false),
+      'Cache-Control': 'no-store',
+    });
+    res.end();
+  }
+
+  /**
+   * 按文件 id 下载：本地索引不保存 pickCode，索引里的条目走这里按需换链。
+   * 换链本身受风控限流，且 get_file_info 有 15s 缓存，连点不会重复打接口。
+   */
+  add('GET', /^\/api\/download\/id\/([^/]+)$/, async (req, res, url, m) => {
+    let fileId = m[1];
+    try {
+      fileId = decodeURIComponent(fileId);
+    } catch {
+      /* 非法转义就按原样用 */
+    }
+    if (!fileId || fileId === '0') {
+      throw Object.assign(new Error('缺少文件 id（文件夹不能直接下载，请进入文件夹选择文件）'), { status: 400 });
+    }
+    const files = await getApi().getFileInfo(fileId);
+    const file = (files || []).find((f) => String(f.id) === String(fileId)) || (files || [])[0];
+    if (!file) throw Object.assign(new Error('文件不存在或已删除'), { status: 404 });
+    if (file.isDir) throw Object.assign(new Error('文件夹不能直接下载，请进入文件夹选择文件'), { status: 400 });
+    if (!file.pickCode) throw Object.assign(new Error('该文件缺少下载码，请刷新目录后重试'), { status: 409 });
+    const info = await resolveDownload(file.pickCode);
+    // 换链响应里的文件名可能是转义过的旧名，优先用刚查到的最新文件名。
+    await sendDownload(req, res, url, { ...info, fileName: file.name || info.fileName });
+  });
+
+  add('GET', /^\/api\/download\/([^/]+)$/, async (req, res, url, m) => {
+    await sendDownload(req, res, url, await resolveDownload(m[1]));
+  });
+
+  // ------------------------------------------------------ NAS 下载（落盘）
+
+  /**
+   * 把「下载文件夹」展开成文件清单。
+   *
+   * 索引里已经列举过的目录直接读本地（一次接口都不发）；没列举过的目录回源
+   * 翻页列一次，并且顺手不写索引（下载不该改索引，索引有自己的扫描/刷新逻辑）。
+   * 返回 [{ id, name, size, pickCode, rel: ['子目录', ...] }]。
+   */
+  /**
+   * 计算 dirId 相对于 cwd 的子路径（只用于「保留网盘原结构」）。
+   * 返回 null 表示两者没有祖孙关系，调用方应按平铺处理。
+   */
+  function relBelow(cwd, dirId) {
+    if (!index || !index.ready || !cwd || !dirId) return null;
+    try {
+      const from = index.pathOf(String(cwd)) || [];
+      const to = index.pathOf(String(dirId)) || [];
+      if (from.length > to.length) return null;
+      for (let i = 0; i < from.length; i += 1) {
+        if (String(from[i].id) !== String(to[i].id)) return null;
+      }
+      // 目录名里可能有 `/`、`:` 之类字符，落盘前先清洗成安全名字。
+      return to.slice(from.length).map((n) => String(n.name || n.id).replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_"));
+    } catch {
+      return null;
+    }
+  }
+
+  async function collectFolderFiles(cid, { maxFiles = 500, maxDirs = 2000 } = {}) {
+    const out = [];
+    const visited = new Set();
+    let dirs = 0;
+
+    const listChildren = async (id) => {
+      const known = index && index.ready && index.isExpanded(id);
+      if (known) {
+        const nodes = index.childrenOf(id, { offset: 0, limit: 200000, order: 'user_ptime', asc: false });
+        if (nodes.length) return nodes.map((n) => ({ id: n.id, name: n.name, size: n.size, isDir: n.isDir, pickCode: '' }));
+      }
+      const files = [];
+      let offset = 0;
+      for (;;) {
+        const page = await getApi().listDir(id, { offset, limit: 1150 });
+        files.push(...(page.files || []));
+        offset += (page.files || []).length;
+        if (!page.files || page.files.length === 0) break;
+        if (page.total && offset >= page.total) break;
+        if (offset >= 200000) break;
+      }
+      return files;
+    };
+
+    const walk = async (id, rel) => {
+      if (dirs >= maxDirs) return;
+      if (visited.has(id)) return; // 防御异常数据里的环
+      visited.add(id);
+      dirs += 1;
+      const children = await listChildren(id);
+      for (const child of children) {
+        if (out.length >= maxFiles) return;
+        if (child.isDir) {
+          await walk(String(child.id), rel.concat(String(child.name || child.id)));
+          if (out.length >= maxFiles) return;
+          continue;
+        }
+        out.push({
+          id: String(child.id),
+          name: String(child.name || ''),
+          size: Number(child.size) || 0,
+          pickCode: String(child.pickCode || ''),
+          rel,
+        });
+      }
+    };
+
+    await walk(String(cid), []);
+    return { files: out, truncated: out.length >= maxFiles };
+  }
+
+  /**
+   * NAS 端下载：把文件真正下载到 NAS 的目录里（可断点续传、可看进度）。
+   * 和上面的 /api/download/* 不同，这条链路不把文件流给浏览器。
+   *
+   * 传文件夹 id 时自动展开：每个文件落在「所选目录/文件夹名/相对子目录」下，
+   * 目录结构保持和网盘一致。
+   */
+  add('POST', /^\/api\/nas\/download$/, async (req, res) => {
+    const body = await readJson(req);
+    if (!downloads) throw Object.assign(new Error('下载管理器未启用'), { status: 500 });
+    if (!getApi().loggedIn) throw Object.assign(new Error('请先登录'), { code: 401, needLogin: true });
+
+    const fileId = body.id ? String(body.id) : '';
+    let isFolder = Boolean(fileId && index && index.node(fileId) && index.node(fileId).isDir);
+    if (fileId && !isFolder && !body.pickCode) {
+      // 索引里没有这个节点（云端列表、或索引未建）：直接问 115 这个 id 是不是目录。
+      try {
+        const info = await getApi().getFileInfo(fileId);
+        const hit = (info || []).find((f) => String(f.id) === fileId) || (info || [])[0];
+        if (hit && hit.isDir) isFolder = true;
+      } catch {
+        /* 查不到就按文件处理，走原来的错误提示 */
+      }
+    }
+    const cwd = String(body.cwd || '').trim();
+
+    if (!isFolder) {
+      let fileDir = String(body.dir || '').trim();
+      // 批量下载时按网盘原结构落盘：从当前目录到文件所在目录的那几层都保留下来，
+      // 这样不同子目录里的同名文件不会互相覆盖，也不会把目录拍平。
+      if (body.keepPath && fileDir && cwd) {
+        const node = index && index.ready ? index.node(fileId) : null;
+        const rel = node ? relBelow(cwd, node.pid) : null;
+        if (rel && rel.length) fileDir = path.join(fileDir, ...rel);
+      }
+      const task = await downloads.add({
+        pickCode: body.pickCode ? String(body.pickCode) : '',
+        fileId,
+        name: body.name ? String(body.name) : '',
+        total: Number(body.size) || 0,
+        dir: fileDir,
+      });
+      return sendJson(res, 200, { ok: true, task, status: downloads.status() });
+    }
+
+    // 文件夹：展开成文件清单，逐个入队。
+    const baseDir = String(body.dir || '').trim() || downloads.status().dir;
+    if (!baseDir) throw Object.assign(new Error('未配置下载目录'), { status: 500 });
+    const folderName = String(body.name || '').trim() || String(index.node(fileId).name || fileId);
+    const { files, truncated } = await collectFolderFiles(fileId);
+    if (!files.length) {
+      throw Object.assign(new Error('这个文件夹里没有可下载的文件'), { status: 400, code: 'EMPTY_FOLDER' });
+    }
+
+    // 文件夹本身也按「相对当前目录」的路径落盘：在根目录下载「电影」得到 电影/…，
+    // 在「电影」里下载「2024」得到 2024/…，与网盘里看到的结构一致。
+    const folderRel = relBelow(cwd, fileId);
+    const rootSegs = folderRel && folderRel.length ? folderRel : [folderName.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")];
+    const root = path.join(baseDir, ...rootSegs);
+    let added = 0;
+    for (const file of files) {
+      try {
+        await downloads.add({
+          pickCode: file.pickCode,
+          fileId: file.id,
+          name: file.name,
+          total: file.size,
+          dir: file.rel.length ? path.join(root, ...file.rel) : root,
+        });
+        added += 1;
+      } catch (err) {
+        // 单个文件失败（例如已被删除）不该让整个文件夹失败
+        if (added === 0) throw err;
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      folder: folderName,
+      added,
+      truncated,
+      dir: root,
+      status: downloads.status(),
+    });
+  });
+
+  // ------------------------------------------------------------- 垃圾清理
+  // 规则与指纹都放在 store 的 junkRules 里：{ rules, signature, scannedAt }
+  function junkSaved() {
+    const stored = store.get('junkRules') || {};
+    return {
+      rules: Array.isArray(stored.rules) && stored.rules.length ? junk.normalizeRules(stored.rules) : junk.defaultRules(),
+      signature: typeof stored.signature === 'string' ? stored.signature : '',
+      scannedAt: Number(stored.scannedAt) || 0,
+    };
+  }
+
+  add('GET', /^\/api\/junk\/rules$/, async (req, res) => {
+    const saved = junkSaved();
+    sendJson(res, 200, {
+      rules: saved.rules,
+      signature: junk.rulesSignature(saved.rules),
+      scannedSignature: saved.signature,
+      scannedAt: saved.scannedAt,
+      indexed: index.status(),
+    });
+  });
+
+  // 恢复内置规则：只返回默认值，前端拿到后仍走 POST /api/junk/rules 保存，
+  // 这样「恢复」和「编辑」是同一条写路径，持久化逻辑只有一份。
+  add('GET', /^\/api\/junk\/rules\/defaults$/, async (req, res) => {
+    const rules = junk.defaultRules();
+    sendJson(res, 200, { rules, signature: junk.rulesSignature(rules) });
+  });
+
+  // 保存整份规则（前端编辑后点确定就整体覆盖，逻辑简单、不会残留旧规则）
+  add('POST', /^\/api\/junk\/rules$/, async (req, res) => {
+    const body = await readJson(req);
+    if (!Array.isArray(body.rules)) {
+      throw Object.assign(new Error('rules 必须是数组'), { status: 400, code: 'BAD_RULES' });
+    }
+    const rules = junk.normalizeRules(body.rules);
+    if (!rules.length) {
+      throw Object.assign(new Error('至少要保留一条规则，否则没法扫描'), { status: 400, code: 'EMPTY_RULES' });
+    }
+    const saved = junkSaved();
+    // 规则变了就清掉旧的扫描时间：界面据此提示“需要重新扫描”
+    await store.set({
+      junkRules: { rules, signature: saved.signature, scannedAt: saved.scannedAt },
+    });
+    await store.save();
+    sendJson(res, 200, { ok: true, rules, signature: junk.rulesSignature(rules) });
+  });
+
+  add('POST', /^\/api\/junk\/scan$/, async (req, res) => {
+    const body = await readJson(req);
+    if (!index.ready) {
+      throw Object.assign(new Error('本地索引还没建立，先到「设置 → 本地索引」点「建立索引」'), {
+        status: 409,
+        code: 'INDEX_NOT_READY',
+      });
+    }
+    const saved = junkSaved();
+    // 允许带着规则扫描（编辑器里刚改完还没保存也能试），扫描一并保存
+    const rules = Array.isArray(body.rules) && body.rules.length ? junk.normalizeRules(body.rules) : saved.rules;
+    const cids = Array.isArray(body.cids) ? body.cids.map(String).filter(Boolean).slice(0, 50) : [];
+    const limit = body.limit;
+
+    const files = index.collectFiles({ cids: cids.length ? cids : undefined });
+    const result = junk.findCandidates(files, { rules, limit });
+    const signature = junk.rulesSignature(rules);
+    const scannedAt = Date.now();
+
+    await store.set({ junkRules: { rules, signature, scannedAt } });
+    await store.save();
+
+    sendJson(res, 200, {
+      scope: cids.length ? 'folders' : 'all',
+      cids,
+      candidates: result.candidates,
+      total: result.total,
+      byRule: result.byRule,
+      truncated: result.truncated,
+      wastedBytes: result.wastedBytes,
+      scannedFiles: files.length,
+      signature,
+      scannedAt,
+    });
+  });
+
+  add('POST', /^\/api\/junk\/delete$/, async (req, res) => {
+    const body = await readJson(req);
+    const ids = (Array.isArray(body.ids) ? body.ids : []).map(String).filter(Boolean).slice(0, 2000);
+    if (!ids.length) {
+      throw Object.assign(new Error('没有选择要清理的文件'), { status: 400, code: 'EMPTY_SELECTION' });
+    }
+
+    const api = getApi();
+    const deleted = [];
+    const failed = [];
+    // 115 的删除接口一次可以带多个 fid；按 100 一批，便于定位是哪个失败
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100);
+      try {
+        await api.remove(chunk);
+        deleted.push(...chunk);
+      } catch (err) {
+        for (const id of chunk) failed.push({ id, error: err.message });
+      }
+    }
+
+    if (deleted.length) {
+      index.removeNodes(deleted);
+      index.scheduleSave(200);
+    }
+
+    sendJson(res, 200, {
+      ok: failed.length === 0,
+      deleted: deleted.length,
+      failed,
+      message: failed.length
+        ? `清理 ${deleted.length} 个，失败 ${failed.length} 个`
+        : `已把 ${deleted.length} 个文件移入回收站`,
+    });
+  });
+
+  add('GET', /^\/api\/nas\/downloads$/, async (req, res) => {
+    sendJson(res, 200, { tasks: downloads.list(), status: downloads.status() });
+  });
+
+  /**
+   * 整理缓存：把「已完成但临时文件还在缓存目录」的任务补搬到下载目录。
+   * 正常流程下每个任务下载完就立即搬走，这里只是兜底（升级前留下的、手动挪过文件的）。
+   */
+  add('POST', /^\/api\/nas\/downloads\/reconcile$/, async (req, res) => {
+    const result = await downloads.reconcile();
+    sendJson(res, 200, { ok: true, ...result, tasks: downloads.list(), status: downloads.status() });
+  });
+
+  /**
+   * 下载诊断：换一次直链，再对直链发一个 1KB 的 Range 请求。
+   * 用来区分「换链失败（登录态/风控）」和「CDN 拒绝（链接过期/UA 不匹配）」。
+   */
+  add('GET', /^\/api\/debug\/download\/([^/]+)$/, async (req, res, params) => {
+    const pickCode = decodeURIComponent(params[0] || '');
+    if (!pickCode) throw Object.assign(new Error('缺少 pickCode'), { status: 400 });
+    if (!getApi().loggedIn) throw Object.assign(new Error('请先登录'), { code: 401, needLogin: true });
+    const result = await getApi().probeDownload(pickCode);
+    sendJson(res, 200, { ok: result.linkOk && result.status >= 200 && result.status < 400, ...result });
+  });
+
+  add('GET', /^\/api\/nas\/settings$/, async (req, res) => {
+    sendJson(res, 200, {
+      ...downloads.status(),
+      defaultDir: config.downloadDir || '',
+      // 前端据此决定用飞牛自带的目录选择器，还是退回到内置目录浏览。
+      hostPicker: Boolean(fnos && fnos.available && fnos.available()),
+    });
+  });
+
+  add('POST', /^\/api\/nas\/settings$/, async (req, res) => {
+    const body = await readJson(req).catch(() => ({}));
+    const patch = {};
+    if (body.dir !== undefined) patch.dir = String(body.dir || '').trim();
+    if (body.cacheDir !== undefined) patch.cacheDir = String(body.cacheDir || '').trim();
+    // concurrency 已统一到「风控保护 → 同时下载」（limits.downloadConcurrency），
+    // 这里的旧字段忽略，避免两处设置打架导致任务排队。
+    if (body.nightStart !== undefined) patch.nightStart = String(body.nightStart || '').trim();
+    if (body.segments !== undefined) patch.segments = Number(body.segments);
+    if (body.segmentMinMB !== undefined) patch.segmentMinMB = Number(body.segmentMinMB);
+    // 全局连接预算：同时下载 N 个任务时每个任务分到 floor(预算/N) 条连接。
+    if (body.connBudget !== undefined) patch.connBudget = Number(body.connBudget);
+    const settings = await applyDownloads(patch, { persist: true });
+    sendJson(res, 200, { ok: true, ...settings, status: downloads.status() });
+  });
+
+  /**
+   * 用户在飞牛自带的目录选择器里选了目录之后，把结果交给后端校验并记住。
+   *
+   * 选择器（JS SDK pickUserFile）已经完成系统级授权，但目录路径是前端传回来的，
+   * 所以这里再用后端开放接口 trim.file.getUserAccessibleFolders 复核一次：
+   * 只有确实出现在「当前用户授权目录」里的路径才允许作为下载目标。
+   */
+  add('POST', /^\/api\/nas\/grant$/, async (req, res) => {
+    const body = await readJson(req);
+    const target = String(body.path || '').trim();
+    if (!target) throw Object.assign(new Error('缺少目录路径'), { status: 400 });
+    if (!path.isAbsolute(target)) {
+      throw Object.assign(new Error('目录必须是绝对路径'), { status: 400 });
+    }
+    if (!fnos || !fnos.available()) {
+      throw Object.assign(new Error('飞牛系统接口不可用，无法授权目录'), {
+        status: 503,
+        code: 'SYSTEM_API_UNAVAILABLE',
+      });
+    }
+    // 统一网关会注入当前登录用户，按这个 uid 校验授权关系。
+    const uid = Number(req.headers['x-trim-userid'] || 0);
+    const authorized = await fnos.getUserAccessibleFolders(uid);
+    if (!fnos.isInside(authorized, target)) {
+      throw Object.assign(new Error('该目录未获得授权，请在应用内重新选择'), {
+        status: 403,
+        code: 'NOT_AUTHORIZED',
+      });
+    }
+    const dir = await addGrantedDownloadDir(target);
+    sendJson(res, 200, { ok: true, dir, granted: grantedDownloadDirs() });
+  });
+
+  /** 浏览 NAS 目录：下载前选保存位置用（只看目录）。 */
+  add('GET', /^\/api\/nas\/dirs$/, async (req, res, url) => {
+    const target = url.searchParams.get('path') || downloads.status().dir || '';
+    const listing = await downloads.listDirs(target);
+    sendJson(res, 200, { ...listing, defaultDir: downloads.status().dir });
+  });
+
+  /** 在选择器里新建子目录。 */
+  add('POST', /^\/api\/nas\/dirs$/, async (req, res) => {
+    const body = await readJson(req).catch(() => ({}));
+    const created = await downloads.createDir(String(body.parent || ''), String(body.name || ''));
+    sendJson(res, 200, { ok: true, ...created });
+  });
+
+  add('POST', /^\/api\/nas\/downloads\/clear$/, async (req, res) => {
+    const removed = downloads.clearFinished();
+    sendJson(res, 200, { ok: true, removed, status: downloads.status() });
+  });
+
+  add('POST', /^\/api\/nas\/downloads\/([^/]+)\/(cancel|retry)$/, async (req, res, url, m) => {
+    const id = m[1];
+    const action = m[2];
+    const task = action === 'cancel' ? await downloads.cancel(id) : downloads.retry(id);
+    if (!task) throw Object.assign(new Error('任务不存在'), { status: 404 });
+    sendJson(res, 200, { ok: true, task, status: downloads.status() });
+  });
+
+  add('DELETE', /^\/api\/nas\/downloads\/([^/]+)$/, async (req, res, url, m) => {
+    const removed = await downloads.remove(m[1], { file: url.searchParams.get('file') === '1' });
+    sendJson(res, 200, { ok: true, removed, status: downloads.status() });
+  });
+
+  // ---------------------------------------------------------------- 存储空间
+  add('GET', /^\/api\/storage$/, async (req, res) => {
+    const st = downloads.status();
+    const prefs = store.get('storage') || {};
+    sendJson(res, 200, {
+      dataDir: config.dataDir,
+      indexDir: index.dir,
+      indexFile: index.file,
+      cacheDir: st.cacheDir || '',
+      downloadDir: st.dir || '',
+      prefs,
+      volumes: await listVolumes(),
+      movable: process.platform !== 'win32',
+    });
+  });
+
+  add('POST', /^\/api\/storage\/move$/, async (req, res) => {
+    const body = await readJson(req);
+    const what = body.what === 'cache' ? 'cache' : 'index';
+    const moved = await moveStorage(what, body.path);
+    sendJson(res, 200, {
+      ...moved,
+      storage: { indexDir: index.dir, cacheDir: downloads.status().cacheDir || '' },
+    });
+  });
+
+  // ---------------------------------------------------------------- offline
+
+  add('GET', /^\/api\/offline$/, async (req, res, url) => {
+    sendJson(res, 200, await getApi().listOffline(Number(url.searchParams.get('page') || 1)));
+  });
+
+  add('POST', /^\/api\/offline$/, async (req, res) => {
+    const { urls, dirId = '0' } = await readJson(req);
+    const list = (Array.isArray(urls) ? urls : String(urls || '').split('\n'))
+      .map((u) => String(u).trim())
+      .filter(Boolean);
+    if (!list.length) throw Object.assign(new Error('没有有效的链接'), { status: 400 });
+    sendJson(res, 200, { tasks: await getApi().addOfflineUrls(list, String(dirId)) });
+  });
+
+  add('POST', /^\/api\/offline\/delete$/, async (req, res) => {
+    const { hashes, delFiles } = await readJson(req);
+    await getApi().deleteOffline(idList(hashes), Boolean(delFiles));
+    sendJson(res, 200, { ok: true });
+  });
+
+  add('POST', /^\/api\/offline\/clear$/, async (req, res) => {
+    const { flag = 0 } = await readJson(req);
+    await getApi().clearOffline(Number(flag));
+    sendJson(res, 200, { ok: true });
+  });
+
+  // ------------------------------------------------------------------ share
+
+  add('GET', /^\/api\/share$/, async (req, res, url) => {
+    const code = url.searchParams.get('code') || '';
+    const password = url.searchParams.get('password') || '';
+    if (!code) throw Object.assign(new Error('缺少分享码'), { status: 400 });
+    sendJson(res, 200, await getApi().shareSnap({ shareCode: code, receiveCode: password, cid: url.searchParams.get('cid') || '' }));
+  });
+
+  add('GET', /^\/api\/share\/download$/, async (req, res, url) => {
+    const info = await getApi().shareDownloadUrl({
+      shareCode: url.searchParams.get('code') || '',
+      receiveCode: url.searchParams.get('password') || '',
+      fileId: url.searchParams.get('fileId') || '',
+    });
+    if (url.searchParams.get('proxy') === '1') {
+      await downloadSlots.run(() =>
+        proxyStream(req, res, info.url, { fileName: info.fileName, cookie: info.cookie || getApi().cookieHeader, ua: info.ua })
+      );
+      return;
+    }
+    res.writeHead(302, { Location: info.url, 'Cache-Control': 'no-store' });
+    res.end();
+  });
+
+  // ----------------------------------------------------------------- upload
+
+  add('PUT', /^\/api\/upload$/, async (req, res, url) => {
+    const name = url.searchParams.get('name') || 'unnamed';
+    const dirId = url.searchParams.get('dirId') || '0';
+    const tmpDir = config.tmpDir;
+    await fsp.mkdir(tmpDir, { recursive: true });
+    const tmpPath = path.join(tmpDir, `upload-${crypto.randomBytes(8).toString('hex')}`);
+    // 先把并发槽拿到手再读 body：否则 20 个文件同时上传时，磁盘/带宽早已被写满，
+    // 限流只保护了后面的 115 调用，起不到保护作用。
+    const release = await uploadSlots.acquire();
+    try {
+      await pipeline(req, fs.createWriteStream(tmpPath));
+      const stat = await fsp.stat(tmpPath);
+      if (!stat.size) throw Object.assign(new Error('空文件'), { status: 400 });
+      const result = await getUploader().uploadFile({ path: tmpPath, dirId, name });
+      // 上传返回的是 pickCode 不是 cid，无法本地拼节点；让索引增量刷新该目录。
+      index.refreshDir(String(dirId)).catch(() => {});
+      sendJson(res, 200, { ok: true, ...result });
+    } finally {
+      release();
+      fsp.unlink(tmpPath).catch(() => {});
+    }
+  });
+
+  /** Browser preview of a remote thumbnail (avoids mixed-content/CORS issues). */
+  add('GET', /^\/api\/thumb$/, async (req, res, url) => {
+    const target = url.searchParams.get('u') || '';
+    // 只代理 115 的图片域名，避免这个接口被当成任意地址的出口（SSRF）。
+    let host = '';
+    try {
+      host = new URL(target).hostname;
+    } catch {
+      host = '';
+    }
+    if (!/^https?:\/\//i.test(target) || !isTrustedHost(host)) {
+      throw Object.assign(new Error('bad url'), { status: 400 });
+    }
+    // 缩略图 CDN 会校验 Referer（115PRO 也是带 referer 拉的），顺手带上 115 的 UA。
+    let upstream;
+    try {
+      upstream = await thumbSlots.run(() =>
+        request(target, {
+          parseJson: false,
+          timeout: 15000,
+          headers: {
+            Referer: 'https://115.com/',
+            'User-Agent': 'Mozilla/5.0 115Browser/27.0.5.7',
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          },
+        }),
+      );
+    } catch (err) {
+      // 单张缩略图失败不该让页面报错：回 502，前端 onerror 会回退成图标。
+      throw Object.assign(new Error(`thumb failed: ${err.message}`), { status: 502 });
+    }
+    if (!upstream.raw || !upstream.raw.length) {
+      throw Object.assign(new Error('thumb empty'), { status: 502 });
+    }
+    res.writeHead(200, {
+      'Content-Type': upstream.headers['content-type'] || 'image/jpeg',
+      'Content-Length': upstream.raw.length,
+      'Cache-Control': 'public, max-age=86400',
+    });
+    res.end(upstream.raw);
+  });
+
+  // ------------------------------------------------------------ STRM 媒体库
+
+  // 播放时同时换链的并发：115 CDN 对同一出口的并发拉流敏感，压一下更稳。
+  const strmSlots = new Semaphore((config.strm && config.strm.concurrency) || 3);
+
+  /**
+   * 默认播放地址：用请求里的主机名 + 应用端口 8099。
+   * 这样用户什么都不填，strm 里写的就是 http://<本机IP>:8099/p/<文件id>?sig=...
+   * （即使当前是从网关地址 /app/115drive 打开的也一样，播放器直连 8099 更省事。）
+   */
+  function playBaseFromRequest(req) {
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+    if (!host) return '';
+    const hostname = host.replace(/:\d+$/, '');
+    if (!hostname) return '';
+    return `http://${hostname}:${PLAY_PORT}`;
+  }
+
+  /** 请求自己的对外地址：生成 strm 时如果没配 access 地址，就用它兜底。 */
+  function requestBaseUrl(req) {
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+    const prefix = config.prefix || '';
+    return host ? `${proto}://${host}${prefix}` : '';
+  }
+
+  function publicStrmSettings() {
+    const s = config.strm || {};
+    return {
+      dir: s.dir || '',
+      baseUrl: s.baseUrl || '',
+      mode: s.mode === 'redirect' ? 'redirect' : 'proxy',
+      concurrency: Number(s.concurrency) || 3,
+      minSizeMB: Number(s.minSizeMB) || 0,
+      extensions: Array.isArray(s.extensions) ? s.extensions : [],
+      excludes: Array.isArray(s.excludes) ? s.excludes : [],
+      hasSecret: Boolean(s.secret),
+    };
+  }
+
+  add('GET', /^\/api\/strm$/, async (req, res) => {
+    // 播放地址前缀：优先用户配的（含 8099 默认），没配就用请求主机名兜底。
+    const playBase = normalizeBase((config.strm && config.strm.baseUrl) || playBaseFromRequest(req));
+    sendJson(res, 200, {
+      ...strm.status(),
+      settings: publicStrmSettings(),
+      playUrl: playBase ? `${playBase}/p` : `${config.prefix}/p`,
+      // 播放走的是 302 还是代理，以及自动模式里有多少次“直链不能匿名访问”的降级。
+      playMode: (config.strm && config.strm.mode) || 'auto',
+      playStats: { ...playStats },
+    });
+  });
+
+  add('POST', /^\/api\/strm\/settings$/, async (req, res) => {
+    const body = await readJson(req);
+    const before = publicStrmSettings();
+    const settings = await applyStrmSettings(
+      {
+        dir: body.dir,
+        baseUrl: body.baseUrl,
+        mode: body.mode,
+        concurrency: body.concurrency,
+        minSizeMB: body.minSizeMB,
+        extensions: body.extensions,
+        excludes: body.excludes,
+      },
+      { persist: true },
+    );
+    // 访问地址变了：已生成的 strm 里写的是旧地址，必须按新地址重写一遍，
+    // 否则播放器打开的还是老链接（用户看到的现象就是「改了地址，strm 没更新」）。
+    const baseChanged = String(before.baseUrl || '') !== String(settings.baseUrl || '');
+    let regenerating = false;
+    if (baseChanged && settings.dir && strm.status().state !== 'building') {
+      const baseUrl = normalizeBase(settings.baseUrl || playBaseFromRequest(req) || requestBaseUrl(req));
+      strm.scan({ baseUrl, mode: 'incremental' }).catch((err) => {
+        console.error('[115drive] 播放地址变更后重写 STRM 失败：', err.message);
+      });
+      regenerating = true;
+    }
+    sendJson(res, 200, { ok: true, settings, status: strm.status(), baseChanged, regenerating });
+  });
+
+  // 预览：只算不写盘，前端用它展示"会创建多少/删除多少"，避免手滑。
+  add('POST', /^\/api\/strm\/preview$/, async (req, res) => {
+    const body = await readJson(req);
+    const baseUrl = normalizeBase(body.baseUrl || (config.strm && config.strm.baseUrl) || playBaseFromRequest(req) || requestBaseUrl(req));
+    const plan = await strm.plan(baseUrl);
+    sendJson(res, 200, {
+      ...plan,
+      baseUrl,
+      items: [...plan.created, ...plan.updated].slice(0, 200),
+    });
+  });
+
+  add('POST', /^\/api\/strm\/scan$/, async (req, res) => {
+    const body = await readJson(req);
+    const baseUrl = normalizeBase(body.baseUrl || (config.strm && config.strm.baseUrl) || playBaseFromRequest(req) || requestBaseUrl(req));
+    if (strm.status().state === 'building') {
+      throw Object.assign(new Error('正在生成中，先取消或等它跑完'), { status: 409, code: 'ALREADY_RUNNING' });
+    }
+    // 不 await：生成可能要几分钟，接口立刻返回，进度走 GET /api/strm 轮询。
+    strm.scan({ dryRun: Boolean(body.dryRun), baseUrl, mode: body.mode === 'full' ? 'full' : body.mode === 'incremental' ? 'incremental' : 'auto' }).catch((err) => {
+      if (ctx.onError) ctx.onError(err);
+    });
+    sendJson(res, 200, { ok: true, baseUrl, status: strm.status() });
+  });
+
+  add('POST', /^\/api\/strm\/cancel$/, async (req, res) => {
+    sendJson(res, 200, { ok: true, cancelled: strm.cancel() });
+  });
+
+  add('POST', /^\/api\/strm\/rebuild$/, async (req, res) => {
+    if (strm.status().state === 'building') {
+      throw Object.assign(new Error('正在生成中，先取消再重建'), { status: 409, code: 'ALREADY_RUNNING' });
+    }
+    strm.reset();
+    const baseUrl = normalizeBase(playBaseFromRequest(req) || requestBaseUrl(req) || (config.strm && config.strm.baseUrl));
+    strm.scan({ mode: 'full', baseUrl }).catch((err) => {
+      if (ctx.onError) ctx.onError(err);
+    });
+    sendJson(res, 200, { ok: true, status: strm.status() });
+  });
+
+  // 换密钥：老的播放地址立即失效，用户需要重新生成 strm。
+  add('GET', /^\/api\/debug\/link\/([^/]+)$/, async (req, res, m) => {
+    const fileId = decodeURIComponent(m[1]);
+    const result = await getApi().explainLink(fileId);
+    sendJson(res, 200, result);
+  });
+
+  add('POST', /^\/api\/strm\/rotate$/, async (req, res) => {
+    const secret = crypto.randomBytes(24).toString('hex');
+    await applyStrmSettings({ secret }, { persist: true });
+    sendJson(res, 200, { ok: true, rotated: true });
+  });
+
+  // ---------------------------------------------------------------- sync
+  // 本地目录 ↔ 115 目录双向同步：支持多个任务，每个任务独立基线。
+
+  const syncTaskView = (id) => {
+    const task = sync.get(id);
+    if (!task) throw Object.assign(new Error('同步任务不存在'), { status: 404, code: 'TASK_NOT_FOUND' });
+    return task;
+  };
+
+  add('GET', /^\/api\/sync$/, async (req, res) => {
+    sendJson(res, 200, {
+      tasks: sync.list(),
+      running: sync.runningCount,
+      dirs: allowedSyncDirs(),
+    });
+  });
+
+  add('POST', /^\/api\/sync\/tasks$/, async (req, res) => {
+    const body = await readJson(req);
+    const task = sync.create({
+      name: body.name,
+      localDir: body.localDir,
+      cloudCid: body.cloudCid,
+      cloudPath: body.cloudPath,
+      direction: body.direction,
+      deletePolicy: body.deletePolicy,
+      intervalMinutes: body.intervalMinutes,
+      concurrency: body.concurrency,
+      maxFileMB: body.maxFileMB,
+      excludes: body.excludes,
+      enabled: body.enabled,
+    });
+    await sync.persist(sync.get(task.id));
+    console.log(`[115drive] sync task created id=${task.id} local=${task.settings.localDir} cloud=${task.settings.cloudPath || task.settings.cloudCid}`);
+    sendJson(res, 200, { ok: true, task, tasks: sync.list() });
+  });
+
+  add('PATCH', /^\/api\/sync\/tasks\/([^/]+)$/, async (req, res, _url, m) => {
+    const body = await readJson(req);
+    syncTaskView(m[1]);
+    const task = sync.update(m[1], body);
+    console.log(`[115drive] sync task updated id=${task.id} local=${task.settings.localDir}`);
+    sendJson(res, 200, { ok: true, task, tasks: sync.list() });
+  });
+
+  add('DELETE', /^\/api\/sync\/tasks\/([^/]+)$/, async (req, res, _url, m) => {
+    syncTaskView(m[1]);
+    await sync.remove(m[1]);
+    sendJson(res, 200, { ok: true, tasks: sync.list() });
+  });
+
+  // preview / run / cancel / reset 都挂在具体任务下
+  add('POST', /^\/api\/sync\/tasks\/([^/]+)\/(preview|run|cancel|pause|resume|reset)$/, async (req, res, url, m) => {
+    const task = syncTaskView(m[1]);
+    const action = m[2];
+    if (action === 'preview') {
+      await readJson(req);
+      const plan = await sync.plan(task.id);
+      sendJson(res, 200, {
+        ok: true,
+        taskId: task.id,
+        settings: plan.settings,
+        stats: plan.stats,
+        total: plan.actions.length,
+        localFiles: plan.localFiles,
+        cloudFiles: plan.cloudFiles,
+        localTruncated: plan.localTruncated,
+        cloudTruncated: plan.cloudTruncated,
+        actions: plan.actions.slice(0, 200).map((item) => ({
+          type: item.type,
+          rel: item.rel,
+          size: item.size || 0,
+          reason: item.reason || '',
+          conflict: Boolean(item.conflict),
+        })),
+      });
+      return;
+    }
+    if (action === 'run') {
+      const body = await readJson(req);
+      if (task.status === 'running') {
+        throw Object.assign(new Error('这个任务正在同步中'), { status: 409, code: 'ALREADY_RUNNING' });
+      }
+      // 不 await：大目录可能要跑很久，接口立即返回，进度走 GET /api/sync 轮询。
+      sync.run(task.id, { dryRun: Boolean(body.dryRun) }).catch((err) => {
+        if (ctx.onError) ctx.onError(err);
+      });
+      sendJson(res, 200, { ok: true, dryRun: Boolean(body.dryRun), task: sync.view(task) });
+      return;
+    }
+    if (action === 'cancel') {
+      sendJson(res, 200, { ok: true, cancelled: sync.cancel(task.id) });
+      return;
+    }
+    if (action === 'pause') {
+      sendJson(res, 200, { ok: true, task: await sync.pause(task.id) });
+      return;
+    }
+    if (action === 'resume') {
+      sendJson(res, 200, { ok: true, task: await sync.resume(task.id) });
+      return;
+    }
+    // reset
+    if (task.status === 'running') {
+      throw Object.assign(new Error('同步进行中，先取消再清空记录'), { status: 409, code: 'ALREADY_RUNNING' });
+    }
+    await sync.reset(task.id);
+    sendJson(res, 200, { ok: true, tasks: sync.list() });
+  });
+
+  // 播放端点：/app/115drive/p/<fileId>?sig=...&v=1
+  // 只信任自己签出来的 sig（不过期），换链接口按需调用，不做任何缓存落盘。
+  const PLAY_RE = /^\/p\/([^/]+)$/;
+  // 直链可用性探测（302 能不能用），按文件缓存 5 分钟。
+  const playProbe = new LinkProbe({ ttlMs: 5 * 60 * 1000 });
+  // 播放方式统计，给「STRM 媒体库」状态卡展示，也方便排查 Emby 那边到底走的是哪种。
+  const playStats = { redirect: 0, proxy: 0, fallback: 0 };
+
+  async function playStrm(req, res, url, match) {
+    let fileId;
+    try {
+      fileId = decodeURIComponent(match[1]);
+    } catch {
+      throw Object.assign(new Error('文件 id 不合法'), { status: 400, code: 'BAD_ID' });
+    }
+    const sig = String(url.searchParams.get('sig') || '');
+    const secret = config.strm && config.strm.secret;
+    if (!secret || !verify(secret, fileId, sig)) {
+      throw Object.assign(new Error('播放地址无效或已失效，请重新生成 STRM'), { status: 403, code: 'BAD_SIGNATURE' });
+    }
+    // 播放失败时要把三条换链路径的原始错误带给用户，而不是一句 403。
+    const resolved = await getApi().explainLink(fileId);
+    if (!resolved.ok) {
+      const why = (resolved.attempts || [])
+        .map((it) => `${it.name}：${it.message || '失败'}`)
+        .join('；');
+      const message = resolved.error || `无法为这个文件换取播放地址（${why}）`;
+      console.error(`[115drive] STRM 播放失败：${fileId} ${message}`);
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(`STRM 播放失败\n\n${message}\n\n如果文件确实还在网盘里，请到「STRM 媒体库」点「重建全部」再试；文件被删除或封禁时只能重新下一次。`);
+      return;
+    }
+    const info = resolved.info;
+    // 上游不一定给 content-type：用文件名猜一个，播放器识别更快。
+    if (!info.contentType && typeof mimeFor === 'function') {
+      try { info.contentType = mimeFor(info.fileName || (resolved.file && resolved.file.name) || ''); } catch {}
+    }
+    if (req.method === 'HEAD') {
+      // Emby/Jellyfin 会先 HEAD 拿长度再决定能不能拖进度：长度必须给真实的文件大小。
+      // 注意不能盲信上游的 content-length —— 探测失败时那是 403 错误页的长度（如 77 字节），
+      // 播放器会以为整个视频只有 77 字节。只有探测成功（2xx）时才用上游的值。
+      const head = await probeAnonymous(info.url, { timeoutMs: 6000 }).catch(() => null);
+      const h = (head && head.headers) || {};
+      const upstreamLen = head && head.ok ? Number(h['content-length']) : 0;
+      const knownLen = Number(info.size) || Number(resolved.file && resolved.file.size) || 0;
+      const size = upstreamLen > 0 ? upstreamLen : knownLen;
+      res.writeHead(200, {
+        'Content-Type': info.contentType || h['content-type'] || 'application/octet-stream',
+        ...(size > 0 ? { 'Content-Length': String(size) } : {}),
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+    const mode = (config.strm && config.strm.mode) || 'auto';
+    let useRedirect = mode === 'redirect';
+    if (mode === 'auto') {
+      // 只有 CDN 允许匿名取（播放器没有我们的 Cookie/Referer）时才敢 302，
+      // 否则 302 出去 Emby 那边就是 403 —— 自动退回代理。
+      const probe =
+        typeof ctx.probePlayLink === 'function'
+          ? await ctx.probePlayLink(fileId, info.url)
+          : await playProbe.inspect(fileId, info.url);
+      useRedirect = Boolean(probe && probe.ok);
+      if (!useRedirect) {
+        playStats.fallback += 1;
+        console.log(`[115drive] STRM 自动模式：${fileId} 直链不允许匿名访问（HTTP ${probe && probe.status}），改用代理`);
+      }
+    }
+    if (useRedirect) {
+      playStats.redirect += 1;
+      // 顺手把 http 升到 https：部分播放器/Emby 对混合内容更挑剔。
+      const location = String(info.url).replace(/^http:\/\//i, 'https://');
+      res.writeHead(302, {
+        Location: location,
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+    playStats.proxy += 1;
+    await strmSlots.run(() =>
+      proxyStream(req, res, info.url, {
+        fileName: info.fileName,
+        cookie: info.cookie,
+        ua: info.ua,
+      }),
+    );
+  }
+
+  add('GET', PLAY_RE, playStrm);
+  add('HEAD', PLAY_RE, playStrm);
+
+  return { routes };
+}
+
+function isAuthError(err) {
+  return err instanceof ApiError && (err.code === 401 || /登录|token|cookie|未登录/i.test(err.message));
+}
+
+function wrap(handler, ctx) {
+  return async (req, res, url, match) => {
+    // 浏览器直接导航到下载地址（iframe/新标签）时，失败提示用 HTML 更像人会看的东西。
+    if (url.pathname.startsWith('/api/download/') && /text\/html/i.test(req.headers.accept || '')) {
+      res.__wantsHtml = true;
+    }
+    try {
+      await handler(req, res, url, match);
+    } catch (err) {
+      if (isAuthError(err)) err.needLogin = true;
+      if (ctx.onError) ctx.onError(err);
+      sendError(res, err);
+    }
+  };
+}
+
+function createHandler(ctx) {
+  const { routes } = ctx.router;
+  const { config } = ctx;
+  const prefix = config.prefix;
+
+  return async function handle(req, res) {
+    const url = new URL(req.url, 'http://localhost');
+    // The fnOS gateway may open "/app/115drive" without a trailing slash; the
+    // page uses relative asset URLs, so redirect once to the canonical form.
+    if (prefix && url.pathname === prefix && (req.method === 'GET' || req.method === 'HEAD')) {
+      res.writeHead(302, { Location: `${prefix}/${url.search}` });
+      res.end();
+      return;
+    }
+    let pathname;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      sendJson(res, 400, { error: '非法的请求路径' });
+      return;
+    }
+    if (prefix && pathname.startsWith(prefix)) {
+      pathname = pathname.slice(prefix.length) || '/';
+      if (!pathname.startsWith('/')) pathname = `/${pathname}`;
+    }
+
+    // 没登录就直接打 115 会拿到 405，这里提前拦成 401，前端好跳登录页。
+    const LOGIN_FREE = /^\/api\/(status|login(\/|$)|limits$)/;
+    if (pathname.startsWith('/api/') && !LOGIN_FREE.test(pathname) && ctx.hasCookie && !ctx.hasCookie()) {
+      // 浏览器直接导航下载时给可读页面，否则就是 {"error":"未登录"}。
+      if (pathname.startsWith('/api/download/') && /text\/html/i.test(req.headers.accept || '')) {
+        const body = `<!doctype html><meta charset="utf-8"><title>未登录</title>
+<style>body{font:15px/1.7 system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:48px;background:#f6f7fb;color:#1f2430}
+.box{max-width:560px;margin:0 auto;background:#fff;border-radius:14px;padding:28px 32px;box-shadow:0 8px 30px rgba(20,30,60,.08)}
+h1{font-size:18px;margin:0 0 12px}p{color:#4a5266}a{display:inline-block;margin-top:16px;color:#2f6fed;text-decoration:none}</style>
+<div class="box"><h1>未登录</h1><p>请先在 115 网盘应用里登录，再回来点下载。</p><a href="/">返回应用</a></div>`;
+        res.writeHead(401, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+        return;
+      }
+      sendJson(res, 401, { error: '未登录', needLogin: true });
+      return;
+    }
+
+    for (const route of routes) {
+      if (route.method !== req.method) continue;
+      const match = route.pattern.exec(pathname);
+      if (!match) continue;
+      await wrap(route.handler, ctx)(req, res, url, match);
+      return;
+    }
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      // 未匹配的 /api/* 不应落到 SPA 兜底页面，否则前端会把 HTML 当 JSON 解析
+      if (pathname.startsWith('/api/')) {
+        sendJson(res, 404, { error: '接口不存在', code: 'NO_ROUTE' });
+        return;
+      }
+      await serveStatic(req, res, pathname, config.webDir);
+      return;
+    }
+    sendJson(res, 404, { error: 'not found' });
+  };
+}
+
+async function serveStatic(req, res, pathname, webDir) {
+  const root = path.resolve(webDir);
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const resolved = path.resolve(root, rel);
+  // 用 path.relative 判断越界：前缀比较会让 web2/ 这类同级目录漏过去。
+  const inside = path.relative(root, resolved);
+  if (inside.startsWith('..') || path.isAbsolute(inside)) {
+    res.writeHead(403).end('forbidden');
+    return;
+  }
+  let file = resolved;
+  try {
+    const stat = await fsp.stat(file);
+    if (stat.isDirectory()) file = path.join(file, 'index.html');
+  } catch {
+    file = path.join(root, 'index.html');
+  }
+  try {
+    const stat = await fsp.stat(file);
+    const ext = path.extname(file).toLowerCase();
+    const headers = {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+    };
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    await pipeline(fs.createReadStream(file), res);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('not found');
+  }
+}
+
+module.exports = { makeRouter, createHandler, sendJson, sendError };

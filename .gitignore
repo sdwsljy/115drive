@@ -1,0 +1,20 @@
+# 依赖与本地数据（不入库）
+node_modules/
+.devdata/
+.devdata-stats/
+
+# 打包产物（体积大，放 Release 或本地留档）
+dist/
+
+# 参考资料（第三方源码/截图，不入库）
+.ref/
+
+# 第三方二进制与草稿
+tools/fnpack.exe
+tools/snippet-dl-tabs.txt
+tools/sync-ui-block.txt
+
+# 临时脚本与日志
+tools/tmp-*.js
+*.log
+.DS_Store

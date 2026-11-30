@@ -1,0 +1,16 @@
+{
+  "name": "115drive-server",
+  "version": "0.9.14",
+  "private": true,
+  "description": "115 Drive client for fnOS - backend server",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node tests/unit.test.js && node --test --test-force-exit tests/index.test.js tests/routes.test.js tests/schedule.test.js tests/downloads.test.js tests/downloads-resume.test.js tests/files.test.js tests/packaging.test.js tests/fnos.test.js tests/junk.test.js tests/strm.test.js tests/strm-schedule.test.js tests/startup.test.js tests/downloads-segment.test.js tests/linkprobe.test.js tests/sync.test.js"
+  },
+  "license": "MIT"
+}

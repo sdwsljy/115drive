@@ -1,0 +1,15 @@
+{
+  "name": "115drive-server",
+  "version": "0.9.14",
+  "private": true,
+  "description": "115 Drive client for fnOS - backend server",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "MIT"
+}

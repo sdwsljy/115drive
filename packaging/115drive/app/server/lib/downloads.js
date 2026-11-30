@@ -1,0 +1,1168 @@
+'use strict';
+
+/**
+ * NAS 端下载管理器：把 115 上的文件真正落盘到 NAS 的目录里。
+ *
+ * 设计：
+ * - 任务只存元数据（pickCode / fileId、目标目录、进度），文件内容直接流式写盘，
+ *   不在内存里攒整份文件。
+ * - 先写 `<name>.part`，完成后 rename 成正式文件名；同名文件自动加「 (1)」后缀。
+ * - 支持断点续传：重启后 `.part` 还在，就从已下载的字节数发 Range 继续。
+ * - 直链有效期有限，传输中断时重新换一次直链再续传（最多 3 次）。
+ * - 并发默认 2，排队任务显示为 queued，不占用风控预算（下载不打 115 的 API，
+ *   只有换链那一次走 Api115 的限流）。
+ */
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const http = require('node:http');
+const https = require('node:https');
+const crypto = require('node:crypto');
+
+const { UA } = require('./api115');
+const { Semaphore } = require('./ratelimit');
+
+const MAX_ATTEMPTS = 3;
+
+/** 任务并发夹到 1–5（对齐 115PRO 的下载并发范围）。 */
+function clampConcurrency(value) {
+  const n = toNumber(value, 3) || 3;
+  return Math.max(1, Math.min(5, n));
+}
+
+function sanitizeName(name) {
+  const base = String(name || 'download')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+  return base.slice(0, 180) || 'download';
+}
+
+/** 目标目录下挑一个不冲突的文件名。 */
+async function uniquePath(dir, name) {
+  const safe = sanitizeName(name);
+  const ext = path.extname(safe);
+  const stem = ext ? safe.slice(0, -ext.length) : safe;
+  for (let i = 0; i < 500; i += 1) {
+    const candidate = path.join(dir, i ? `${stem} (${i})${ext}` : safe);
+    try {
+      await fsp.access(candidate);
+    } catch {
+      return candidate;
+    }
+  }
+  return path.join(dir, `${stem}-${Date.now()}${ext}`);
+}
+
+function toNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 把路径限制在应用可访问的根目录内。
+ *
+ * 飞牛手册要求应用自己校验路径：只从预期目录提供文件、拒绝 `..` 目录穿越。
+ * 下载目标目录来自前端输入，必须白名单化，否则等于把整个 NAS 目录树暴露出去。
+ */
+function confine(target, roots) {
+  const resolved = path.resolve(String(target || '.'));
+  const allowed = (roots || []).map((root) => path.resolve(String(root))).filter(Boolean);
+  if (!allowed.length) return resolved;
+  const inside = allowed.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+  if (!inside) {
+    throw Object.assign(new Error('只能访问应用授权的目录（数据共享盘或下载目录）'), {
+      status: 403,
+      code: 'OUT_OF_SCOPE',
+    });
+  }
+  return resolved;
+}
+
+/**
+ * 列出某个目录下的子目录（下载目标选择器用）。
+ * 只看目录、不看文件；隐藏目录跳过，避免界面里一堆点不开的东西。
+ */
+async function listDirs(target, roots) {
+  const dir = confine(target || '.', roots);
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      // 默认下载目录允许还没建：顺手建出来，省得用户先去 NAS 里手动创建。
+      try {
+        await fsp.mkdir(dir, { recursive: true });
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch (mkErr) {
+        throw Object.assign(new Error(`目录不存在：${dir}`), {
+          status: mkErr.code === 'EACCES' || mkErr.code === 'EPERM' ? 403 : 404,
+        });
+      }
+    } else if (err.code === 'EACCES' || err.code === 'EPERM') {
+      throw Object.assign(new Error(`没有权限访问：${dir}`), { status: 403 });
+    } else {
+      throw err;
+    }
+  }
+  const dirs = entries
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => ({ name: entry.name, path: path.join(dir, entry.name) }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { numeric: true }));
+  const parent = path.dirname(dir);
+  return { path: dir, parent: parent === dir ? null : parent, dirs };
+}
+
+/** 在 parent 下新建一个子目录；已存在时直接返回它。 */
+async function createDir(parent, name, roots) {
+  const base = confine(parent || '.', roots);
+  if (!String(name || '').trim()) {
+    throw Object.assign(new Error('文件夹名称不能为空'), { status: 400 });
+  }
+  const safe = sanitizeName(name);
+  const full = path.join(base, safe);
+  await fsp.mkdir(full, { recursive: true });
+  return { name: safe, path: full };
+}
+
+class DownloadManager {
+  /**
+   * @param {object} opts
+   * @param {string} opts.dir        默认下载目录
+   * @param {string} [opts.stateFile] 任务持久化文件
+   * @param {() => object} opts.getApi
+   * @param {number} [opts.concurrency]
+   * @param {(err) => void} [opts.onError]
+   */
+  constructor({ dir, cacheDir, stateFile, getApi, concurrency = 3, onError, roots, onTransfer, onLog } = {}) {
+    this.onLog = typeof onLog === 'function' ? onLog : null;
+    this.onTransfer = typeof onTransfer === 'function' ? onTransfer : null;
+    this.dir = dir || '';
+    // 缓存目录：下载过程先写在这里，下完再移动到下载目录（避免用户看到半截文件）。
+    this.cacheDir = cacheDir ? path.resolve(String(cacheDir)) : '';
+    this.stateFile = stateFile || '';
+    this.getApi = getApi || (() => null);
+    this.concurrency = clampConcurrency(concurrency);
+    // 夜间时段（如 "02:00"）：设置后任务只在此时段之后开始跑。
+    this.nightStart = '';
+    // 115 对单文件直链只稳定支持 2 条连接（第 3 条开始会被服务器掐断），
+    // 所以默认 2 段；全局连接预算再按「同时运行的任务数」均分（见 run()）。
+    this.segments = 2;
+    this.segmentMinBytes = 256 * 1024 * 1024;
+    // 全局连接预算：3 个任务 + 预算 6 → 每个任务 2 段；预算 4 → 每个任务 1 条。
+    this.connBudget = 4;
+    this.connLimit = new Semaphore(this.connBudget);
+    this.nightTimer = null;
+    this.onError = onError || ((err) => console.error('[downloads]', err && err.message));
+    this.roots = (roots || []).map((root) => path.resolve(String(root))).filter(Boolean);
+    this.tasks = new Map();
+    this.queue = [];
+    this.running = 0;
+    this.loaded = false;
+    this.saveTimer = null;
+    this.seq = 0;
+  }
+
+  // ------------------------------------------------------------------ 存储
+
+  async load() {
+    if (this.loaded || !this.stateFile) return this;
+    this.loaded = true;
+    let raw;
+    try {
+      raw = await fsp.readFile(this.stateFile, 'utf8');
+    } catch (err) {
+      if (err.code !== 'ENOENT') this.onError(err);
+      return this;
+    }
+    try {
+      const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      for (const task of data.tasks || []) {
+        if (!task || !task.id) continue;
+        // 上次退出时还在跑的任务：标成中断，等用户点「继续」。
+        if (task.status === 'running' || task.status === 'queued') {
+          task.status = 'interrupted';
+          task.error = '应用重启，下载已中断';
+        }
+        this.tasks.set(task.id, this.restore(task));
+      }
+    } catch (err) {
+      this.onError(err);
+    }
+    // 上次没搬完就退出的任务（状态已经是 done、临时文件还在缓存里）：启动时补搬一次。
+    this.reconcile().catch((err) => this.onError(err));
+    return this;
+  }
+
+  restore(task) {
+    const t = {
+      id: String(task.id),
+      name: String(task.name || ''),
+      pickCode: String(task.pickCode || ''),
+      fileId: String(task.fileId || ''),
+      dir: String(task.dir || this.dir),
+      target: String(task.target || ''),
+      partPath: String(task.partPath || ''),
+      total: toNumber(task.total),
+      received: toNumber(task.received),
+      status: task.status || 'queued',
+      error: String(task.error || ''),
+      createdAt: toNumber(task.createdAt),
+      finishedAt: toNumber(task.finishedAt),
+      // 分段模式下沿用上次的分段数，避免重启后分段文件对不上。
+      mode: String(task.mode || ''),
+      segments: toNumber(task.segments) || 0,
+      segmentSize: toNumber(task.segmentSize) || 0,
+      speed: 0,
+      sampleAt: Date.now(),
+      sampleBytes: toNumber(task.received),
+      attempts: 0,
+    };
+    return t;
+  }
+
+  scheduleSave(delay = 600) {
+    if (!this.stateFile || this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.save().catch((err) => this.onError(err));
+    }, delay);
+    if (this.saveTimer.unref) this.saveTimer.unref();
+  }
+
+  async save() {
+    if (!this.stateFile) return;
+    // 定时保存和显式保存可能同时触发；串行写，避免两个写手抢同一个 tmp 文件
+    // 导致 rename 失败或落盘半个 JSON（重启后所有任务消失）。
+    const run = () => this.saveNow();
+    const prev = this.saveChain || Promise.resolve();
+    this.saveChain = prev.then(run, run);
+    return this.saveChain;
+  }
+
+  async saveNow() {
+    if (!this.stateFile) return;
+    const tasks = [...this.tasks.values()].map((t) => ({
+      id: t.id,
+      name: t.name,
+      pickCode: t.pickCode,
+      fileId: t.fileId,
+      dir: t.dir,
+      target: t.target,
+      total: t.total,
+      received: t.received,
+      status: t.status,
+      error: t.error,
+      createdAt: t.createdAt,
+      finishedAt: t.finishedAt,
+      mode: t.mode || '',
+      // 续传必需：临时文件位置 + 分段数 + 每段字节数
+      partPath: t.partPath || '',
+      segments: toNumber(t.segments) || 0,
+      segmentSize: toNumber(t.segmentSize) || 0,
+    }));
+    this.saveSeq = (this.saveSeq || 0) + 1;
+    const tmp = `${this.stateFile}.${process.pid}.${this.saveSeq}.tmp`;
+    await fsp.mkdir(path.dirname(this.stateFile), { recursive: true });
+    await fsp.writeFile(tmp, JSON.stringify({ version: 1, tasks }), { mode: 0o600 });
+    await fsp.rename(tmp, this.stateFile);
+  }
+
+  // ------------------------------------------------------------------ 任务
+
+  /**
+   * 新建下载任务。
+   * @param {{pickCode?: string, fileId?: string, name?: string, total?: number, dir?: string}} input
+   */
+  async add(input = {}) {
+    const api = this.getApi();
+    let { pickCode = '', fileId = '', name = '', total = 0, dir } = input;
+    if (!pickCode && fileId) {
+      const files = await api.getFileInfo(String(fileId));
+      const file = (files || []).find((f) => String(f.id) === String(fileId)) || (files || [])[0];
+      if (!file) throw Object.assign(new Error('文件不存在或已删除'), { status: 404 });
+      if (file.isDir) throw Object.assign(new Error('文件夹不能直接下载'), { status: 400 });
+      pickCode = file.pickCode;
+      name = name || file.name;
+      total = total || file.size;
+    }
+    if (!pickCode) throw Object.assign(new Error('缺少下载码'), { status: 400 });
+
+    const rawDir = String(dir || this.dir || '');
+    if (!rawDir) throw Object.assign(new Error('未配置下载目录'), { status: 500 });
+    const targetDir = confine(rawDir, this.roots);
+    await fsp.mkdir(targetDir, { recursive: true });
+
+    const id = `d${Date.now().toString(36)}${(this.seq += 1)}`;
+    const target = await uniquePath(targetDir, name || pickCode);
+    const task = {
+      id,
+      name: sanitizeName(name || path.basename(target)),
+      pickCode: String(pickCode),
+      fileId: String(fileId || ''),
+      dir: targetDir,
+      target,
+      total: toNumber(total),
+      received: 0,
+      status: 'queued',
+      // 下载中的临时文件：默认放在缓存目录，完成后移动到 target。
+      partPath: this.partPathFor(id, target),
+      error: '',
+      createdAt: Date.now(),
+      finishedAt: 0,
+      speed: 0,
+      sampleAt: Date.now(),
+      sampleBytes: 0,
+      attempts: 0,
+    };
+    this.tasks.set(id, task);
+    this.queue.push(id);
+    this.scheduleSave(0);
+    this.pump();
+    return this.view(task);
+  }
+
+  /** 列表（含实时速度、进度百分比）。 */
+  list() {
+    const now = Date.now();
+    const out = [...this.tasks.values()].map((task) => {
+      if (task.status === 'running') {
+        const dt = now - task.sampleAt;
+        if (dt >= 500) {
+          task.speed = Math.max(0, Math.round(((task.received - task.sampleBytes) * 1000) / dt));
+          task.sampleAt = now;
+          task.sampleBytes = task.received;
+        }
+      } else {
+        task.speed = 0;
+      }
+      return this.view(task);
+    });
+    out.sort((a, b) => b.createdAt - a.createdAt);
+    return out;
+  }
+
+  view(task) {
+    const pct = task.total > 0 ? Math.min(100, Math.round((task.received / task.total) * 100)) : 0;
+    return {
+      id: task.id,
+      name: task.name,
+      dir: task.dir,
+      target: task.target,
+      partPath: task.partPath || '',
+      total: task.total,
+      received: task.received,
+      percent: pct,
+      mode: task.mode || 'single',
+      segments: toNumber(task.segments) || 0,
+      segmentSize: toNumber(task.segmentSize) || 0,
+      speed: task.speed || 0,
+      status: task.status,
+      error: task.error,
+      pickCode: task.pickCode || '',
+      httpStatus: task.lastHttpStatus || 0,
+      httpBody: task.lastHttpBody || '',
+      attempts: task.attempts || 0,
+      createdAt: task.createdAt,
+      finishedAt: task.finishedAt,
+    };
+  }
+
+  get(id) {
+    const task = this.tasks.get(String(id));
+    return task ? this.view(task) : null;
+  }
+
+  /** 磁盘上 .part 的实际大小；不存在算 0。 */
+  async diskSize(partPath) {
+    if (!partPath) return 0;
+    try {
+      const st = await fsp.stat(partPath);
+      return Number(st.size) || 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  async cancel(id) {
+    const task = this.tasks.get(String(id));
+    if (!task) return null;
+    const wasRunning = task.status === 'running';
+    if (task.status === 'queued') {
+      this.queue = this.queue.filter((x) => x !== task.id);
+      task.status = 'cancelled';
+      task.finishedAt = Date.now();
+    } else if (wasRunning) {
+      task.status = 'cancelled';
+      task.finishedAt = Date.now();
+      // 先正常结束写流（把缓冲里的数据落盘），再断开连接：否则续传起点会偏大。
+      if (task.out) {
+        try {
+          task.out.end();
+        } catch {
+          /* 已经关掉了 */
+        }
+      }
+      if (task.req) task.req.destroy(new Error('cancelled'));
+    } else {
+      task.status = 'cancelled';
+      task.finishedAt = Date.now();
+    }
+    if (wasRunning) {
+      // 等 flush 落盘（最多 300ms），把进度改成磁盘上的真实字节数
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const size = await this.diskSize(task.partPath);
+      if (size > 0) task.received = size;
+    }
+    this.scheduleSave(0);
+    return this.view(task);
+  }
+
+  /** 重新开始（中断/失败/取消的任务）。 */
+  retry(id) {
+    const task = this.tasks.get(String(id));
+    if (!task) return null;
+    if (task.status === 'running' || task.status === 'queued') return this.view(task);
+    task.status = 'queued';
+    task.error = '';
+    task.attempts = 0;
+    task.finishedAt = 0;
+    this.queue.push(task.id);
+    this.scheduleSave(0);
+    this.pump();
+    return this.view(task);
+  }
+
+  /** 删除任务记录；unlink 时顺带删掉未完成的 .part。 */
+  async remove(id, { file = false } = {}) {
+    const task = this.tasks.get(String(id));
+    if (!task) return false;
+    if (task.status === 'running') this.cancel(id);
+    this.tasks.delete(String(id));
+    this.queue = this.queue.filter((x) => x !== String(id));
+    if (file) {
+      await fsp.unlink(this.partPathFor(task.id, task.target, task.partPath)).catch(() => {});
+      await fsp.unlink(`${task.target}.part`).catch(() => {});
+      if (task.status !== 'done') await fsp.unlink(task.target).catch(() => {});
+    }
+    this.scheduleSave(0);
+    return true;
+  }
+
+  /** 清理已完成的任务记录（不删文件）。 */
+  clearFinished() {
+    let n = 0;
+    for (const task of [...this.tasks.values()]) {
+      if (task.status === 'done' || task.status === 'cancelled' || task.status === 'error') {
+        this.tasks.delete(task.id);
+        n += 1;
+      }
+    }
+    this.scheduleSave(0);
+    return n;
+  }
+
+  setDir(dir, roots) {
+    // roots 显式传入时用它校验，并把白名单换成它：
+    // 启动恢复目录时，授权目录可能还没进 this.roots（模块加载期 store 还没读），
+    // 用旧白名单校验会把用户上次设置的目录误判成越界、退回默认值。
+    const list = Array.isArray(roots) ? roots : null;
+    if (dir) this.dir = confine(dir, list || this.roots);
+    if (list) this.roots = list.map((item) => path.resolve(String(item)));
+    return this.dir;
+  }
+
+  /** 设置缓存目录（留空则直接写在下载目录旁边）。 */
+  async setCacheDir(dir) {
+    const text = String(dir || '').trim();
+    this.cacheDir = text ? path.resolve(text) : '';
+    if (this.cacheDir) await fsp.mkdir(this.cacheDir, { recursive: true });
+    return this.cacheDir;
+  }
+
+  /** 任务的临时文件路径：缓存目录优先，老任务沿用目标旁的 .part（续传不丢进度）。 */
+  partPathFor(id, target, stored) {
+    const value = String(stored || '');
+    if (value) return value;
+    if (this.cacheDir) return path.join(this.cacheDir, `${id}.part`);
+    return `${target}.part`;
+  }
+
+  /** 允许的根目录（数据共享盘、下载目录、应用数据目录）。 */
+  setRoots(roots) {
+    const next = (roots || []).map((root) => path.resolve(String(root))).filter(Boolean);
+    if (next.length) this.roots = next;
+    return this.roots;
+  }
+
+  /** 浏览 NAS 上的目录（下载目标选择器）。 */
+  async listDirs(target) {
+    return listDirs(target || this.dir, this.roots);
+  }
+
+  /** 在选择器里新建子目录。 */
+  async createDir(parent, name) {
+    return createDir(parent || this.dir, name, this.roots);
+  }
+
+  /** 全局连接预算（同时下载多个任务时按任务数均分）。 */
+  setConnBudget(value) {
+    const n = Math.round(toNumber(value, 4) || 4);
+    this.connBudget = Math.max(1, Math.min(8, n));
+    this.connLimit = new Semaphore(this.connBudget);
+    return this.connBudget;
+  }
+
+  setConcurrency(n) {
+    const v = Math.round(toNumber(n));
+    if (Number.isFinite(v) && v > 0) this.concurrency = Math.min(5, Math.max(1, v));
+    this.pump();
+    return this.concurrency;
+  }
+
+  status() {
+    return {
+      dir: this.dir,
+      segments: this.segments,
+      segmentMinBytes: this.segmentMinBytes,
+      cacheDir: this.cacheDir,
+      concurrency: this.concurrency,
+      connBudget: this.connBudget,
+      running: this.running,
+      queued: this.queue.length,
+      total: this.tasks.size,
+      nightStart: this.nightStart,
+    };
+  }
+
+  // ------------------------------------------------------------------ 执行
+
+  pump() {
+    // 设置了夜间时段时，时段外只排队不启动；到点后由 scheduleNight() 再触发。
+    if (this.queue.length && !this.nightAllowed()) {
+      this.scheduleNight();
+      return;
+    }
+    while (this.running < this.concurrency && this.queue.length) {
+      const id = this.queue.shift();
+      const task = this.tasks.get(id);
+      if (!task || task.status !== 'queued') continue;
+      this.running += 1;
+      this.onLog?.({
+        level: 'info',
+        message: `开始下载 ${task.name}：并发上限 ${this.concurrency}，当前运行 ${this.running}，排队 ${this.queue.length}`,
+      });
+      this.run(task)
+        .catch((err) => this.onError(err))
+        .finally(() => {
+          this.running -= 1;
+          this.pump();
+        });
+    }
+  }
+
+  /** 按大小决定分段数：>1GB 分 4 段，>20GB 分 8 段，其余单连接。 */
+  setNightStart(value) {
+    const text = String(value || '').trim();
+    const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(text);
+    this.nightStart = m ? `${m[1].padStart(2, '0')}:${m[2]}` : '';
+    if (this.nightStart) this.scheduleNight();
+    return this.nightStart;
+  }
+
+  /** 当前是否允许启动新任务（夜间时段外一律等待）。
+   *  夜间窗口 = [nightStart, 次日 06:00)；nightStart 在 0–6 点时窗口不跨零点。 */
+  nightAllowed(now = new Date()) {
+    if (!this.nightStart) return true;
+    const [h, m] = this.nightStart.split(':').map(Number);
+    const startMinutes = h * 60 + m;
+    const endMinutes = 6 * 60;
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    if (startMinutes < endMinutes) {
+      return nowMinutes >= startMinutes && nowMinutes < endMinutes;
+    }
+    // 跨零点：22:00–06:00 这种。
+    return nowMinutes >= startMinutes || nowMinutes < endMinutes;
+  }
+
+  scheduleNight() {
+    if (this.nightTimer) clearTimeout(this.nightTimer);
+    if (!this.nightStart) return;
+    const [h, m] = this.nightStart.split(':').map(Number);
+    const now = new Date();
+    const next = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m, 0, 0);
+    if (next.getTime() <= now.getTime()) next.setDate(next.getDate() + 1);
+    this.nightTimer = setTimeout(() => {
+      this.nightTimer = null;
+      this.pump();
+      this.scheduleNight();
+    }, Math.min(next.getTime() - now.getTime(), 0x7fffffff));
+    if (this.nightTimer.unref) this.nightTimer.unref();
+  }
+
+  async run(task) {
+    const api = this.getApi();
+    task.status = 'running';
+    task.error = '';
+    task.sampleAt = Date.now();
+    task.sampleBytes = task.received;
+    this.scheduleSave(0);
+
+    const partPath = this.partPathFor(task.id, task.target, task.partPath);
+    task.partPath = partPath;
+    if (partPath) await fsp.mkdir(path.dirname(partPath), { recursive: true });
+    // 老版本把 .part 写在目标旁边：升级后第一次续传时搬进缓存目录，进度不丢。
+    const legacy = `${task.target}.part`;
+    if (legacy !== partPath) {
+      const legacyStat = await fsp.stat(legacy).catch(() => null);
+      const cacheStat = await fsp.stat(partPath).catch(() => null);
+      if (legacyStat && !cacheStat) await fsp.rename(legacy, partPath).catch(() => {});
+    }
+
+    // 连接预算按「当前运行中的任务数」均分：预算 4 / 3 个任务 → 每任务 1 条（不分段）；
+    // 预算 6 / 3 个任务 → 每任务 2 条。既能并发下载，又不会把连接抢光（第三个任务 0 速）。
+    const perTask = Math.max(1, Math.floor(this.connBudget / Math.max(1, this.running)));
+    const wanted = this.segmentCount(task.total, task.mode === 'segmented' ? task.segments : 0);
+    // 续传时**不能中途改下载方式**：上次是单连接（进度都在 .part 里）就继续单连接，
+    // 上次是分段就沿用原来的分段布局（只把并发连接数调小）。
+    // 否则重启后第 2、3 个任务会被「升级」成分段，而它们的进度在 .part 里，
+    // 分段续传只认 .seg 文件 → 从 0 重新下载。
+    let segCount;
+    if (task.mode === 'segmented' && toNumber(task.segments) > 1) {
+      segCount = Math.min(4, toNumber(task.segments));
+    } else if ((await this.diskSize(partPath)) > 0) {
+      segCount = 1;
+    } else {
+      segCount = Math.min(wanted, perTask);
+    }
+    if (segCount > 1) {
+      task.mode = 'segmented';
+      task.segments = segCount;
+      this.scheduleSave(0);
+      // 分段布局保持不变，但真正并发的连接数仍受预算限制（可能一次只跑 1 段）。
+      const parallel = Math.max(1, Math.min(segCount, perTask));
+      const result = await this.runSegmented(task, partPath, segCount, parallel).catch((err) => {
+        console.error(`[115drive] 分段下载失败，改单连接：${task.name} -> ${err.message}`);
+        return 'fallback';
+      });
+      if (result === 'cancelled') return;
+      if (result === 'ok') {
+        const st = await fsp.stat(partPath).catch(() => null);
+        if (st && task.total > 0 && st.size === task.total) {
+          await this.moveIntoPlace(task, partPath);
+          task.partPath = '';
+          task.status = 'done';
+          task.finishedAt = Date.now();
+          task.speed = 0;
+          this.scheduleSave(0);
+          return;
+        }
+        console.error(`[115drive] 分段结果大小不符（${st ? st.size : 0}/${task.total}），改单连接：${task.name}`);
+      }
+      task.mode = 'single';
+    } else {
+      task.mode = 'single';
+    }
+    this.scheduleSave(0);
+
+    await this.runSingle(task, partPath);
+  }
+
+  /** 记一次真实传输的字节数（含重试与失败前已传的部分）。 */
+  recordWire(kind, bytes) {
+    if (!this.onTransfer) return;
+    const size = Number(bytes) || 0;
+    if (size <= 0) return;
+    try {
+      this.onTransfer(kind, size);
+    } catch (err) {
+      console.error('[115drive] 记录流量失败：' + (err && err.message ? err.message : err));
+    }
+  }
+
+  /**
+   * 把下完的临时文件移动到下载目录；缓存目录和下载目录不在同一块盘时退化成复制+删除。
+   * 每一步都写日志：真机上「下完了但文件还在缓存里」的时候，115drive.log 里能直接看到卡在哪。
+   */
+  async moveIntoPlace(task, partPath) {
+    await fsp.mkdir(path.dirname(task.target), { recursive: true });
+    let lastErr = null;
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      let copied = false;
+      try {
+        await fsp.rename(partPath, task.target);
+      } catch (err) {
+        if (err.code === 'EXDEV') {
+          // 跨存储空间：复制过去再删缓存里的临时文件（删失败也要把文件留下，不能丢数据）。
+          await fsp.copyFile(partPath, task.target);
+          copied = true;
+          await fsp.unlink(partPath).catch((unlinkErr) => {
+            console.error(
+              `[115drive] 缓存文件删除失败：${partPath} -> ${unlinkErr.message}（文件已复制到下载目录）`,
+            );
+          });
+        } else if (err.code === 'ENOENT') {
+          throw new Error(`缓存里的临时文件不见了（${partPath}），无法移动到下载目录`);
+        } else {
+          lastErr = err;
+          console.error(`[115drive] 移动到下载目录失败（第 ${attempt} 次）：${task.target} -> ${err.message}`);
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+      }
+
+      const st = await fsp.stat(task.target).catch(() => null);
+      if (!st) throw new Error(`移动到下载目录后找不到文件：${task.target}`);
+      if (task.total > 0 && st.size !== task.total) {
+        throw new Error(`移动到下载目录后大小不符（${st.size}/${task.total}）：${task.target}`);
+      }
+      console.info(
+        `[115drive] 下载完成并${copied ? '复制' : '移动'}到下载目录：${task.name} -> ${task.target}（${st.size} 字节）`,
+      );
+      return;
+    }
+
+    throw lastErr || new Error(`无法移动到下载目录：${task.target}`);
+  }
+
+  /**
+   * 自愈：已经完成、但缓存里还留着临时文件的任务，重新搬到下载目录。
+   * 启动时和「整理缓存」按钮都会调它，用来兜住升级前/异常中断留下的残留。
+   */
+  async reconcile() {
+    let moved = 0;
+    let failed = 0;
+    let cleaned = 0;
+    for (const task of this.tasks.values()) {
+      if (task.status !== 'done') continue;
+      const part = task.partPath || this.partPathFor(task.id, task.target, '');
+      const partStat = await fsp.stat(part).catch(() => null);
+      if (!partStat) continue;
+
+      // 下载目录里已经有同样大小的成品：缓存里这份只是残留，删掉即可。
+      const targetStat = await fsp.stat(task.target).catch(() => null);
+      if (targetStat && targetStat.size === partStat.size) {
+        await fsp.unlink(part).catch(() => {});
+        task.partPath = '';
+        cleaned += 1;
+        continue;
+      }
+
+      try {
+        await this.moveIntoPlace(task, part);
+        task.partPath = '';
+        moved += 1;
+      } catch (err) {
+        failed += 1;
+        console.error(`[115drive] 整理缓存失败：${task.name} -> ${err.message}`);
+      }
+    }
+    if (moved || cleaned) this.scheduleSave(0);
+    return { moved, failed, cleaned };
+  }
+
+  failTask(task, err) {
+    if (task.status === 'cancelled') {
+      task.error = '已取消';
+      return;
+    }
+    task.status = 'error';
+    task.error = err.message || String(err);
+    // 写进 115drive.log，用户从应用中心下载日志时能看到具体原因。
+    console.error(`[115drive] download failed: ${task.name} -> ${task.error} (http=${task.lastHttpStatus || 0})`);
+  }
+
+  async runSingle(task, partPath) {
+    const api = this.getApi();
+    // 断点续传：以磁盘上 .part 的实际大小为准。每次尝试都重新取，
+    // 不能用 task.received —— 它统计的是写入缓冲区的字节，暂停时可能还没落盘。
+    let start = await this.diskSize(partPath);
+    task.received = start;
+
+    try {
+      while (task.attempts < MAX_ATTEMPTS) {
+        task.attempts += 1;
+        const info = await api.downloadUrl(task.pickCode);
+        // 记下换链用的 UA：同一个直链用同一 UA 下载，CDN 才不会 403。
+        task.ua = info.ua || '';
+        // 换链响应里 Set-Cookie 下发的 CDN Cookie（900 秒），缺它 CDN 回 403。
+        task.cookie = info.cookie || '';
+        const ok = await this.transfer(task, info.url, partPath, start);
+        if (ok) break;
+        // 失败多半是直链过期：重新换链后从「已经落盘的字节」续传。
+        start = await this.diskSize(partPath);
+        task.received = start;
+        if (task.status !== 'running') return;
+      }
+      if (task.status !== 'running') return;
+      // 收尾前对齐一次：以磁盘为准，避免缓冲区计数偏差被当作「下载完整」。
+      start = await this.diskSize(partPath);
+      task.received = start;
+      if (task.total > 0 && task.received < task.total) {
+        throw new Error(`下载不完整（${task.received}/${task.total} 字节）`);
+      }
+      await this.moveIntoPlace(task, partPath);
+      task.partPath = '';
+      task.status = 'done';
+      task.finishedAt = Date.now();
+      task.speed = 0;
+    } catch (err) {
+      if (task.status === 'running' || task.status === 'cancelled') this.failTask(task, err);
+    } finally {
+      delete task.req;
+      delete task.out;
+      this.scheduleSave(0);
+    }
+  }
+
+  transfer(task, url, partPath, start) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let stallTimer = null;
+      const clearStall = () => {
+        if (stallTimer) clearInterval(stallTimer);
+        stallTimer = null;
+      };
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        clearStall();
+        resolve(value);
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        clearStall();
+        reject(err);
+      };
+
+      // CDN 有的节点会「接上但不吐数据」：25 秒没新数据就当作这条连接废了，
+      // 结束本次传输让上层换一条直链继续（已下载部分不丢）。
+      const STALL_MS = 25000;
+      let lastBeat = Date.now();
+      const beat = () => {
+        lastBeat = Date.now();
+      };
+      stallTimer = setInterval(() => {
+        if (settled) {
+          clearStall();
+          return;
+        }
+        if (Date.now() - lastBeat < STALL_MS) return;
+        task.stalled = true;
+        done(false);
+        try {
+          if (task.req) task.req.destroy(new Error('stalled'));
+        } catch {
+          /* 已断开 */
+        }
+      }, 5000);
+
+      const follow = (target, redirects = 0) => {
+        let parsed;
+        try {
+          parsed = new URL(target);
+        } catch {
+          fail(new Error('下载地址无效'));
+          return;
+        }
+        const lib = parsed.protocol === 'http:' ? http : https;
+        const headers = {
+          // 直链是用某个 UA 换出来的，下载时用同一个更稳（CDN 会校验签发时的 UA）。
+          'User-Agent': task.ua || UA.desktop,
+          // 必须是「登录 Cookie + 换链下发的 CDN Cookie」，只带登录 Cookie 会被 CDN 403。
+          Cookie: task.cookie || this.getApi().cookieHeader || '',
+          Referer: 'https://115.com/',
+        };
+        if (start > 0) headers.Range = `bytes=${start}-`;
+        const req = lib.request(
+          {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: `${parsed.pathname}${parsed.search}`,
+            method: 'GET',
+            headers,
+            timeout: 60000,
+          },
+          (res) => {
+            if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
+              res.resume();
+              follow(new URL(res.headers.location, target).toString(), redirects + 1);
+              return;
+            }
+            if (res.statusCode !== 200 && res.statusCode !== 206) {
+              // 记下状态码与正文片段：CDN 拒绝时正文通常能说明原因（链接过期/UA 不匹配）。
+              task.lastHttpStatus = res.statusCode;
+              let snippet = '';
+              res.on('data', (chunk) => {
+                if (snippet.length < 200) snippet += chunk.toString('utf8');
+              });
+              res.on('end', () => {
+                if (snippet) task.lastHttpBody = snippet.slice(0, 200);
+                if (res.statusCode === 403 || res.statusCode === 404) {
+                  done(false); // 直链过期/失效 → 换链重试
+                } else {
+                  fail(new Error(`下载失败：HTTP ${res.statusCode}${snippet ? ` ${snippet.slice(0, 120)}` : ''}`));
+                }
+              });
+              return;
+            }
+            // 有的 CDN 节点忽略 Range 直接回 200 全量：此时**跳过**已下载的那段再写，
+            // 既不会把文件写坏，也不会把已经下好的部分丢掉（旧实现是从头重写，看着像“无法续传”）。
+            const ignoredRange = res.statusCode === 200 && start > 0;
+            const from = res.statusCode === 200 ? 0 : start;
+            if (res.statusCode === 206 && res.headers['content-range']) {
+              const m = /bytes\s+\d+-\d+\/(\d+)/i.exec(res.headers['content-range']);
+              if (m) task.total = toNumber(m[1]);
+            } else if (res.headers['content-length']) {
+              const len = toNumber(res.headers['content-length']);
+              task.total = res.statusCode === 200 ? len : start + len;
+            }
+            if (!ignoredRange && from !== start) task.received = 0;
+            beat();
+            task.req = req;
+            const out = fs.createWriteStream(partPath, { flags: ignoredRange || from > 0 ? 'a' : 'w' });
+            task.out = out;
+
+            if (ignoredRange) {
+              // 跳过服务端已经重发的前 start 字节。
+              let skip = start;
+              res.on('data', (chunk) => {
+                let piece = chunk;
+                if (skip > 0) {
+                  const cut = Math.min(skip, piece.length);
+                  skip -= cut;
+                  piece = piece.subarray(cut);
+                }
+                if (!piece.length) return;
+                beat();
+                task.received += piece.length;
+                this.recordWire('download', piece.length);
+                out.write(piece);
+              });
+              res.on('end', () => out.end());
+            } else {
+              res.on('data', (chunk) => {
+                beat();
+                task.received += chunk.length;
+                this.recordWire('download', chunk.length);
+              });
+              res.pipe(out);
+            }
+            out.on('error', fail);
+            res.on('error', fail);
+            // 连接被掐断：还没下完就回去续传（收到 false 会重新换链再续），
+            // 已经收满则当成功收尾。
+            res.on('aborted', () => done(task.total > 0 && task.received >= task.total));
+            out.on('finish', () => done(true));
+          }
+        );
+        req.on('timeout', () => req.destroy(new Error('下载超时')));
+        req.on('error', (err) => {
+          if (task.status === 'cancelled') done(true);
+          else fail(err);
+        });
+        req.end();
+      };
+
+      follow(url);
+    });
+  }
+
+  /** 分段数：小于阈值不分段；115 单文件最多稳定 2 条连接，所以上限 4 且默认 2。 */
+  segmentCount(total, stored = 0) {
+    const size = toNumber(total, 0);
+    if (!size || size < this.segmentMinBytes) return 1;
+    if (this.segments <= 1) return 1;
+    // 重启后沿用上次的分段数（用户把分段数改小/改大也以磁盘上的为准）
+    const want = Number(stored) > 0 ? stored : this.segments;
+    return Math.max(1, Math.min(4, want));
+  }
+
+  setSegments(value) {
+    this.segments = Math.max(1, Math.min(4, Math.round(toNumber(value, 2) || 2)));
+    return this.segments;
+  }
+
+  setSegmentThreshold(bytes) {
+    this.segmentMinBytes = Math.max(0, Math.min(1024 * 1024 * 1024 * 100, toNumber(bytes, 256 * 1024 * 1024)));
+    return this.segmentMinBytes;
+  }
+
+  /**
+   * 分段下载：把文件切成 N 段，各自 Range 写进 .seg 文件，最后顺序拼接。
+   *
+   * 实测（115 社区/aria2 用户反馈）：单文件超过 2 条连接时，115 会在 10% 左右
+   * 掐断多线程、只允许单连接继续。所以这里默认 2 段，并且：
+   * - 任一分段收到 200/403/416 → 判定服务端不支持分段，清掉临时文件退回单连接；
+   * - 下载完校验总字节数，对不上也退回单连接（宁可慢，不要坏文件）。
+   */
+  async runSegmented(task, partPath, count, parallel = count) {
+    const api = this.getApi();
+    const total = toNumber(task.total, 0);
+    if (!total) return 'fallback';
+
+    const info = await api.downloadUrl(task.pickCode);
+    task.ua = info.ua || '';
+    task.cookie = info.cookie || '';
+
+    const chunk = Math.ceil(total / count);
+    if (task.segmentSize && task.segmentSize !== chunk) {
+      // 分段方式变了，旧分段对不上号，清掉重来（否则会拼出错文件）
+      for (let i = 0; i < 4; i += 1) await fsp.unlink(`${partPath}.seg${i}`).catch(() => {});
+      task.received = 0;
+    }
+    task.segmentSize = chunk;
+    const segs = [];
+    for (let i = 0; i < count; i += 1) {
+      const from = i * chunk;
+      const to = Math.min(total - 1, from + chunk - 1);
+      if (from > to) break;
+      segs.push({ index: i, from, to, done: 0, file: `${partPath}.seg${i}` });
+    }
+
+    // 断点续传：分段文件已经存在时，按文件大小接着下（不再从 0 覆盖）。
+    let resumed = 0;
+    for (const seg of segs) {
+      const st = await fsp.stat(seg.file).catch(() => null);
+      if (!st || !st.size) continue;
+      const len = seg.to - seg.from + 1;
+      seg.done = Math.min(st.size, len);
+      if (st.size > len) await fsp.truncate(seg.file, seg.to - seg.from + 1).catch(() => {});
+      if (seg.done > 0) resumed += 1;
+    }
+    if (resumed > 0) {
+      task.received = segs.reduce((sum, item) => sum + item.done, 0);
+      this.scheduleSave(0);
+    }
+
+    // 注意：中断时**不删**分段文件，否则重启后续传就没了。
+    const cleanup = async () => {
+      for (const seg of segs) await fsp.unlink(seg.file).catch(() => {});
+    };
+
+    let rejected = false;
+    // 每个任务自己最多同时开 parallel 条连接；全局再受 connLimit（预算）约束。
+    const gate = new Semaphore(Math.max(1, Math.min(parallel, segs.length)));
+    await Promise.all(
+      segs.map((seg) =>
+        gate
+          .run(() =>
+            this.connLimit.run(async () => {
+              const ok = await this.fetchRange(task, info.url, seg, () => {
+                task.received = segs.reduce((sum, item) => sum + item.done, 0);
+              });
+              if (!ok) rejected = true;
+            }),
+          )
+          .catch(() => {
+            rejected = true;
+          }),
+      ),
+    );
+
+    if (task.status !== 'running') return 'cancelled';
+    if (rejected) {
+      // 保留已下载的分段（下次接着续），只放弃这一轮
+      return 'fallback';
+    }
+    const short = segs.find((seg) => seg.done < seg.to - seg.from + 1);
+    if (short) {
+      return 'fallback';
+    }
+
+    await new Promise((resolve, reject) => {
+      const out = fs.createWriteStream(partPath, { flags: 'w' });
+      let index = 0;
+      const next = () => {
+        if (index >= segs.length) {
+          out.end();
+          return;
+        }
+        const input = fs.createReadStream(segs[index].file);
+        index += 1;
+        input.pipe(out, { end: false });
+        input.on('end', next);
+        input.on('error', reject);
+      };
+      out.on('finish', resolve);
+      out.on('error', reject);
+      next();
+    });
+    await cleanup();
+    return 'ok';
+  }
+
+  /** 取一段 Range 写入 seg 文件；返回 false 表示服务端不支持分段或断流。 */
+  fetchRange(task, url, seg, onBytes) {
+    return new Promise((resolve) => {
+      let parsed;
+      try {
+        parsed = new URL(url);
+      } catch {
+        resolve(false);
+        return;
+      }
+      const lib = parsed.protocol === 'http:' ? http : https;
+      const headers = {
+        'User-Agent': task.ua || UA.desktop,
+        Cookie: task.cookie || this.getApi().cookieHeader || '',
+        Referer: 'https://115.com/',
+        Range: `bytes=${seg.from + seg.done}-${seg.to}`,
+      };
+      const req = lib.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: `${parsed.pathname}${parsed.search}`,
+          method: 'GET',
+          headers,
+          timeout: 60000,
+        },
+        (res) => {
+          if (res.statusCode === 200 || res.statusCode === 403 || res.statusCode === 416) {
+            // 200 = 服务端忽略 Range；403/416 = 这个 CDN 节点不给分段。
+            task.lastHttpStatus = res.statusCode;
+            res.resume();
+            resolve(false);
+            return;
+          }
+          if (res.statusCode !== 206) {
+            task.lastHttpStatus = res.statusCode;
+            res.resume();
+            resolve(false);
+            return;
+          }
+          const out = fs.createWriteStream(seg.file, { flags: seg.done > 0 ? 'a' : 'w' });
+          res.on('data', (chunk) => {
+            if (task.status !== 'running') {
+              try {
+                req.destroy(new Error('cancelled'));
+              } catch {
+                /* 已断开 */
+              }
+              return;
+            }
+            seg.done += chunk.length;
+            onBytes(chunk.length);
+            this.recordWire('download', chunk.length);
+          });
+          res.pipe(out);
+          out.on('finish', () => resolve(true));
+          out.on('error', () => resolve(false));
+          res.on('aborted', () => resolve(false));
+          res.on('error', () => resolve(false));
+        },
+      );
+      req.on('timeout', () => req.destroy(new Error('分段下载超时')));
+      req.on('error', () => resolve(false));
+      req.end();
+    });
+  }
+}
+
+module.exports = { DownloadManager, sanitizeName, uniquePath, listDirs, createDir, confine };

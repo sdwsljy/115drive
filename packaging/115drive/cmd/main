@@ -1,0 +1,212 @@
+#!/bin/bash
+# 115drive 生命周期脚本：start / stop / status。
+# 规范参考 https://developer.fnnas.com/docs/core-concepts/framework：
+#   - 退出码：0 成功或运行中；1 失败；3 未运行
+#   - 路径一律用 TRIM_* 环境变量，不硬编码安装位置
+#   - 失败时把可执行的信息写进 $TRIM_TEMP_LOGFILE，应用中心会展示给用户
+APP_NAME="115drive"
+NODE_HOME="/var/apps/nodejs_v22/target/bin"
+
+# 先给默认值再 set -u：应用中心/升级瞬间可能还没注入全部 TRIM_*，
+# 未赋值的变量会让脚本在写日志之前就退出（表现为“启动失败且没有日志”）。
+TRIM_APPDEST="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
+TRIM_PKGVAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+TRIM_PKGETC="${TRIM_PKGETC:-/var/apps/${APP_NAME}/etc}"
+TRIM_RUN_USERNAME="${TRIM_RUN_USERNAME:-}"
+TRIM_RUN_GROUPNAME="${TRIM_RUN_GROUPNAME:-}"
+TRIM_TEMP_LOGFILE="${TRIM_TEMP_LOGFILE:-/tmp/${APP_NAME}-install.log}"
+GATEWAY_ONLY="${GATEWAY_ONLY:-}"
+set -u
+
+APP_DIR="${TRIM_APPDEST}/server"
+WEB_DIR="${TRIM_APPDEST}/web"
+DATA_DIR="${TRIM_PKGVAR}/data"
+LOG_FILE="${TRIM_PKGVAR}/${APP_NAME}.log"
+PID_FILE="${TRIM_PKGVAR}/${APP_NAME}.pid"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+PORT="${TRIM_SERVICE_PORT:-8099}"
+GATEWAY_PREFIX="/app/${APP_NAME}"
+
+export PATH="${NODE_HOME}:${PATH}"
+
+# 日志落不了盘时退回 /tmp，并在 stderr 里说话（应用中心能显示 stderr）。
+log_msg() {
+    if ! mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || ! echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >>"${LOG_FILE}" 2>/dev/null; then
+        LOG_FILE="/tmp/${APP_NAME}.log"
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >>"${LOG_FILE}" 2>/dev/null
+    fi
+    echo "${APP_NAME}: $1" >&2
+}
+
+# 失败时把原因 + 日志最后几行一起写进 TRIM_TEMP_LOGFILE，
+# 否则应用中心只会显示“启动失败”，看不到 Node 的真正报错。
+report() {
+    local msg="$1"
+    local detail="${2:-}"
+    log_msg "ERROR: ${msg}"
+    {
+        echo "${APP_NAME}: ${msg}"
+        if [ -n "${detail}" ]; then
+            printf '%s\n' "${detail}"
+        fi
+        if [ -f "${LOG_FILE}" ]; then
+            echo "--- ${LOG_FILE} (最后 20 行) ---"
+            tail -n 20 "${LOG_FILE}" 2>/dev/null
+        fi
+    } >"${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+    echo "${APP_NAME}: ${msg}" >&2
+    if [ -n "${detail}" ]; then
+        printf '%s\n' "${detail}" >&2
+    fi
+    exit 1
+}
+
+find_node() {
+    if [ -x "${NODE_HOME}/node" ]; then
+        printf '%s\n' "${NODE_HOME}/node"
+        return 0
+    fi
+    if command -v node >/dev/null 2>&1; then
+        command -v node
+        return 0
+    fi
+    return 1
+}
+
+check_process() {
+    kill -0 "$1" 2>/dev/null
+}
+
+# PID 文件在 ${TRIM_PKGVAR} 里，NAS 重启后可能残留；只看 kill -0 会把复用了
+# 该 PID 的无关进程当成自己，stop 时误杀。所以再核对 cmdline。
+is_ours() {
+    local pid="$1"
+    [ -r "/proc/${pid}/cmdline" ] || return 0
+    tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null | grep -q "server.js"
+}
+
+is_running() {
+    [ -f "${PID_FILE}" ] || return 1
+    local pid
+    pid="$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "${pid}" ] || return 1
+    check_process "${pid}" || return 1
+    is_ours "${pid}"
+}
+
+start_app() {
+    if is_running; then
+        log_msg "already running (pid $(cat "${PID_FILE}"))"
+        return 0
+    fi
+
+    [ -f "${APP_DIR}/server.js" ] || report "缺少 ${APP_DIR}/server.js，安装包可能不完整"
+    [ -d "${WEB_DIR}" ] || report "缺少 ${WEB_DIR}，安装包可能不完整"
+
+    local node_bin
+    node_bin="$(find_node)" || report "找不到 node，请确认应用中心已安装 nodejs_v22 依赖"
+
+    mkdir -p "${DATA_DIR}" "${TRIM_PKGVAR}" || report "无法创建数据目录 ${DATA_DIR}"
+
+    rm -f "${SOCKET_PATH}" 2>/dev/null
+    if [ -f "${LOG_FILE}" ]; then
+        mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null
+    fi
+
+    log_msg "starting: node=${node_bin} ($("${node_bin}" -v 2>/dev/null)) socket=${SOCKET_PATH} data=${DATA_DIR}"
+    DATA_DIR="${DATA_DIR}" \
+    WEB_DIR="${WEB_DIR}" \
+    SOCKET_PATH="${SOCKET_PATH}" \
+    GATEWAY_PREFIX="${GATEWAY_PREFIX}" \
+    PORT="${PORT}" \
+    TRIM_SERVICE_PORT="${PORT}" \
+    nohup "${node_bin}" "${APP_DIR}/server.js" >>"${LOG_FILE}" 2>&1 &
+    echo "$!" >"${PID_FILE}"
+
+    local count=0
+    while [ "${count}" -lt 20 ]; do
+        if is_running; then
+            # 网关模式等 socket 出现；纯端口模式没有 socket，等几秒让 TCP listen 起来就够
+            if [ -S "${SOCKET_PATH}" ] || [ "${count}" -ge 3 ]; then
+                break
+            fi
+        fi
+        sleep 1
+        count=$((count + 1))
+    done
+
+    if ! is_running; then
+        rm -f "${PID_FILE}"
+        report "启动失败（Node 进程已退出）"
+    fi
+
+    # 端口模式：listen 在 TCP 上，没有 socket 也算启动成功；网关模式才需要 socket。
+    if [ -n "${GATEWAY_ONLY}" ] && [ ! -S "${SOCKET_PATH}" ]; then
+        # 进程活着但 socket 没建出来：多半是监听失败，直接停掉避免占着进程不放。
+        kill -TERM "$(cat "${PID_FILE}")" 2>/dev/null
+        rm -f "${PID_FILE}"
+        report "启动失败（${SOCKET_PATH} 没有创建成功，可能端口/socket 被占用）"
+    fi
+
+    # 网关以系统身份连接 socket，运行用户需要读写权限；chown 仅在 root 下执行。
+    chmod 0660 "${SOCKET_PATH}" 2>/dev/null
+    if [ "$(id -u)" = "0" ] && [ -n "${TRIM_RUN_USERNAME:-}" ]; then
+        chown "${TRIM_RUN_USERNAME}:${TRIM_RUN_GROUPNAME:-${TRIM_RUN_USERNAME}}" "${SOCKET_PATH}" 2>/dev/null || true
+    fi
+
+    log_msg "started (pid $(cat "${PID_FILE}"))"
+    return 0
+}
+
+stop_app() {
+    if ! is_running; then
+        rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null
+        log_msg "not running"
+        return 0
+    fi
+
+    local pid
+    pid="$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')"
+    log_msg "stopping (pid ${pid})"
+    kill -TERM "${pid}" 2>>"${LOG_FILE}" || true
+
+    local count=0
+    while check_process "${pid}" && [ "${count}" -lt 10 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+
+    if check_process "${pid}"; then
+        log_msg "force killing (pid ${pid})"
+        kill -KILL "${pid}" 2>>"${LOG_FILE}" || true
+    fi
+
+    rm -f "${PID_FILE}" "${SOCKET_PATH}"
+    log_msg "stopped"
+    return 0
+}
+
+status_app() {
+    if is_running; then
+        echo "${APP_NAME} is running (pid $(cat "${PID_FILE}"))"
+        return 0
+    fi
+    echo "${APP_NAME} is not running"
+    return 3
+}
+
+case "${1:-}" in
+    start) start_app ;;
+    stop) stop_app ;;
+    status)
+        if status_app; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        echo "usage: $0 {start|stop|status}" >&2
+        echo "unknown command: ${1:-}" >"${TRIM_TEMP_LOGFILE:-/dev/null}"
+        exit 1
+        ;;
+esac
