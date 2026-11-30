@@ -520,3 +520,44 @@ test('同步任务：运行中暴露百分比、速度与剩余时间', async ()
   manager.stopScheduler();
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
+
+test('同步：正在下载的文件不会被重复加入下载队列', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-busy-'));
+  const local = path.join(dir, 'local');
+  await fsp.mkdir(local, { recursive: true });
+  const api = fakeApi([
+    { name: 'a.mkv', id: 'c-a', size: 10, pickCode: 'pc-a' },
+    { name: 'b.mkv', id: 'c-b', size: 20, pickCode: 'pc-b' },
+  ]);
+  const added = [];
+  const busyNames = new Set(['a.mkv']);
+  const downloads = {
+    // 模拟下载队列：a.mkv 正在下（目标文件还没落盘，磁盘上看不到）。
+    findActive({ target, pickCode }) {
+      const name = path.basename(String(target || ''));
+      if (busyNames.has(name) || pickCode === 'pc-a') return { id: 'd-busy' };
+      return null;
+    },
+    async add(input) {
+      added.push(input.name);
+      await fsp.mkdir(input.dir, { recursive: true });
+      await fsp.writeFile(path.join(input.dir, input.name), 'downloaded');
+      return { id: `d${added.length}` };
+    },
+    get: (id) => ({ id }),
+    view: () => ({ status: 'done' }),
+  };
+  const manager = makeManager(dir, { api, downloads, roots: () => [dir] });
+  await manager.load();
+  const task = manager.create({ name: '照片', localDir: local, direction: 'down' });
+
+  const preview = await manager.plan(task.id);
+  assert.equal(preview.stats.skippedBusy, 1, '预览里要能看到被跳过的那一条');
+  assert.equal(preview.stats.downloads, 1);
+  assert.deepEqual(preview.actions.map((a) => a.rel), ['b.mkv']);
+
+  const result = await manager.run(task.id);
+  assert.deepEqual(added, ['b.mkv'], '正在下载的 a.mkv 不该再被加一次任务');
+  assert.equal(result.stats.skippedBusy, 1);
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
