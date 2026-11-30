@@ -16,5 +16,6 @@ tools/sync-ui-block.txt
 
 # 临时脚本与日志
 tools/tmp-*.js
+.tmp-*
 *.log
 .DS_Store
