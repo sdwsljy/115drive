@@ -14,9 +14,10 @@ const { DownloadManager } = require('../lib/downloads');
 
 /** 支持 Range 的假 CDN；ignoreRange=true 时故意忽略 Range 直接回整个文件。 */
 function fakeCdn(body, { ignoreRange = false } = {}) {
-  const state = { requests: 0, ranges: [] };
+  const state = { requests: 0, ranges: [], methods: [] };
   const server = http.createServer((req, res) => {
     state.requests += 1;
+    state.methods.push(req.method);
     state.ranges.push(req.headers.range || '');
     const range = ignoreRange ? null : req.headers.range;
     const m = range && /bytes=(\d+)-(\d*)/.exec(range);
@@ -132,7 +133,8 @@ test('小于阈值的文件不分段，只发一次请求', async () => {
   const done = await waitFor(manager, task.id, ['done', 'error']);
   assert.equal(done.status, 'done', done.error);
   assert.equal(done.mode, 'single');
-  assert.equal(cdn.state.requests, 1);
+  // 单连接下载会先发一次 HEAD 探远端大小，真正的数据请求（GET）只有一次。
+  assert.equal(cdn.state.methods.filter((m) => m === 'GET').length, 1);
   await cdn.close();
   await fsp.rm(dir, { recursive: true, force: true });
 });
@@ -176,6 +178,54 @@ function slowCdn(body, stepMs = 12) {
     );
   });
 }
+
+
+test('多账号并行：主/辅账号各自换链、各自拿分段，拼回同一个文件', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dl-multi-'));
+  const body = Buffer.from('multi-source-download-'.repeat(2048)); // 42KB
+  const mainCdn = await fakeCdn(body);
+  const auxCdn = await fakeCdn(body);
+  const manager = makeManager(
+    dir,
+    {
+      cookieHeader: '',
+      downloadUrl: async (pickCode) => {
+        if (pickCode === 'aux-pc') return { url: auxCdn.url, cookie: 'CK=aux', ua: 'aux-ua' };
+        return { url: mainCdn.url };
+      },
+      getFileInfo: async () => [],
+    },
+    { getAccountApi: () => ({ cookieHeader: 'CK=aux', downloadUrl: async () => ({ url: auxCdn.url }) }) },
+  );
+  manager.setSegments(4);
+  manager.setSegmentThreshold(1024);
+
+  const task = await manager.add({
+    pickCode: 'main-pc',
+    name: 'multi.bin',
+    total: body.length,
+    sources: [{ accountId: 'a9', pickCode: 'aux-pc' }],
+  });
+  const done = await waitFor(manager, task.id, ['done', 'error']);
+  assert.equal(done.status, 'done', done.error);
+
+  const saved = await fsp.readFile(path.join(dir, 'multi.bin'));
+  assert.equal(saved.length, body.length);
+  assert.ok(saved.equals(body));
+
+  // 两个来源都真的被用上了：各自至少发了一次 Range 请求
+  assert.ok(mainCdn.state.ranges.length >= 1, '主账号没有发起分段请求');
+  assert.ok(auxCdn.state.ranges.length >= 1, '辅助账号没有发起分段请求');
+  assert.ok(auxCdn.state.ranges.every((r) => r.startsWith('bytes=')));
+
+  const view = manager.get(task.id);
+  assert.equal(view.multiSource, true);
+  assert.equal(view.sources.length, 2);
+  assert.ok(view.sources.every((item) => item.received > 0), '两条来源都应该有字节进账');
+
+  await mainCdn.close();
+  await auxCdn.close();
+});
 
 test('连接预算决定分段：预算 6 + 3 个任务 → 每个任务 2 段；预算 4 → 每个任务 1 条', async () => {
   const body = Buffer.from('connection-budget-'.repeat(16384)); // 320KB 左右

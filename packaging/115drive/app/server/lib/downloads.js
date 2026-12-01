@@ -186,6 +186,12 @@ class DownloadManager {
     this.onAccountBytes = typeof onAccountBytes === 'function' ? onAccountBytes : null;
     this.onTaskDone = typeof onTaskDone === 'function' ? onTaskDone : null;
     this.concurrency = clampConcurrency(concurrency);
+    // 多账号并行：同一个文件在主/辅账号各有一份记录（file_id 不同）时，
+    // 每条来源各自换链、各自最多 2 条连接，最后拼成同一个文件。
+    this.multiSource = true;
+    this.perSourceConnections = 2;
+    // 分段上限：多来源时每条来源各 2 条连接，2 个来源就用 4 段，3 个来源 6 段。
+    this.maxSegments = 8;
     // 夜间时段（如 "02:00"）：设置后任务只在此时段之后开始跑。
     this.nightStart = '';
     // 115 对单文件直链只稳定支持 2 条连接（第 3 条开始会被服务器掐断），
@@ -258,6 +264,12 @@ class DownloadManager {
       segmentSize: toNumber(task.segmentSize) || 0,
       accountId: String(task.accountId || 'main'),
       transferBatch: String(task.transferBatch || ''),
+      // 多账号并行：同一内容在主/辅账号各有一份记录时的来源清单
+      sources: Array.isArray(task.sources)
+        ? task.sources
+            .filter((item) => item && item.pickCode)
+            .map((item) => ({ accountId: String(item.accountId || 'main'), pickCode: String(item.pickCode) }))
+        : [],
       speed: 0,
       sampleAt: Date.now(),
       sampleBytes: toNumber(task.received),
@@ -307,6 +319,9 @@ class DownloadManager {
       segmentSize: toNumber(t.segmentSize) || 0,
       accountId: t.accountId || 'main',
       transferBatch: t.transferBatch || '',
+      sources: (Array.isArray(t.sources) ? t.sources : [])
+        .filter((item) => item && item.pickCode)
+        .map((item) => ({ accountId: String(item.accountId || 'main'), pickCode: String(item.pickCode) })),
     }));
     this.saveSeq = (this.saveSeq || 0) + 1;
     const tmp = `${this.stateFile}.${process.pid}.${this.saveSeq}.tmp`;
@@ -375,6 +390,23 @@ class DownloadManager {
     }
     const accountId = String(input.accountId || 'main');
 
+    // 多账号并行：主来源 + 调用方给的镜像来源（辅助账号里同一份内容的副本）。
+    // 关掉开关或没有镜像来源时，就只有一个来源，跟以前一样。
+    const sources = [];
+    if (this.multiSource) {
+      const wanted = [{ accountId, pickCode: String(pickCode) }, ...(Array.isArray(input.sources) ? input.sources : [])];
+      const seen = new Set();
+      for (const item of wanted) {
+        const code = String((item && item.pickCode) || '');
+        if (!code) continue;
+        const id = String((item && item.accountId) || 'main');
+        const key = `${id}|${code}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        sources.push({ accountId: id, pickCode: code });
+      }
+    }
+
     const rawDir = String(dir || this.dir || '');
     if (!rawDir) throw Object.assign(new Error('未配置下载目录'), { status: 500 });
     const targetDir = confine(rawDir, this.roots);
@@ -407,6 +439,8 @@ class DownloadManager {
       attempts: 0,
       accountId,
       transferBatch: String(input.transferBatch || ''),
+      // 来源清单：第 1 条是主来源，其余是同一内容在别的账号里的副本（file_id 不同）。
+      sources,
     };
     this.tasks.set(id, task);
     this.queue.push(id);
@@ -458,6 +492,14 @@ class DownloadManager {
       pickCode: task.pickCode || '',
       account: task.accountId || 'main',
       transferBatch: task.transferBatch || '',
+      // 多来源：前端显示「N 个账号并行」，也方便排查是哪一条来源在拖
+      sources: this.sourcesOf(task).map((item) => ({
+        accountId: item.accountId,
+        pickCode: item.pickCode,
+        // 传入的已经是 view（比如对 get() 的结果再取一次）时，直接用它自己的计数
+        received: toNumber((task.sourceStats || {})[`${item.accountId}|${item.pickCode}`]) || toNumber(item.received) || 0,
+      })),
+      multiSource: this.sourcesOf(task).length > 1,
       httpStatus: task.lastHttpStatus || 0,
       httpBody: task.lastHttpBody || '',
       attempts: task.attempts || 0,
@@ -538,17 +580,19 @@ class DownloadManager {
    * 关键点：文件内容一样，所以不用重下——先 cancel（flush 落盘），再换 pickCode/accountId，
    * 重新排回队列；runSingle 起手就按磁盘上的 .part 大小接着下。
    */
-  async migrate(id, { pickCode, accountId, transferBatch = '' } = {}) {
+  async migrate(id, { pickCode, accountId, transferBatch = '', sources = null } = {}) {
     const task = this.tasks.get(String(id));
     if (!task) return null;
     if (!pickCode || !accountId) return this.view(task);
     if (task.status === 'done') return this.view(task);
     const before = task.accountId || 'main';
+    const beforeSources = Array.isArray(task.sources) ? task.sources.slice() : [];
     await this.cancel(String(id));
     const fresh = this.tasks.get(String(id));
     if (!fresh) return null;
     fresh.pickCode = String(pickCode);
     fresh.accountId = String(accountId);
+    fresh.sources = Array.isArray(sources) && sources.length ? sources.slice() : beforeSources;
     fresh.cookie = '';
     fresh.ua = '';
     fresh.attempts = 0;
@@ -772,6 +816,10 @@ class DownloadManager {
     // 连接预算按「当前运行中的任务数」均分：预算 4 / 3 个任务 → 每任务 1 条（不分段）；
     // 预算 6 / 3 个任务 → 每任务 2 条。既能并发下载，又不会把连接抢光（第三个任务 0 速）。
     const perTask = Math.max(1, Math.floor(this.connBudget / Math.max(1, this.running)));
+    // 多来源时每条来源各自能开 perSourceConnections 条连接：2 个来源 = 4 条连接。
+    const sourceCount = Math.max(1, this.sourcesOf(task).length);
+    const laneBudget = this.multiSource ? perTask * sourceCount : perTask;
+    const cap = this.multiSource ? this.maxSegments : 4;
     const wanted = this.segmentCount(task.total, task.mode === 'segmented' ? task.segments : 0);
     // 续传时**不能中途改下载方式**：上次是单连接（进度都在 .part 里）就继续单连接，
     // 上次是分段就沿用原来的分段布局（只把并发连接数调小）。
@@ -779,18 +827,18 @@ class DownloadManager {
     // 分段续传只认 .seg 文件 → 从 0 重新下载。
     let segCount;
     if (task.mode === 'segmented' && toNumber(task.segments) > 1) {
-      segCount = Math.min(4, toNumber(task.segments));
+      segCount = Math.min(cap, toNumber(task.segments));
     } else if ((await this.diskSize(partPath)) > 0) {
       segCount = 1;
     } else {
-      segCount = Math.min(wanted, perTask);
+      segCount = Math.min(wanted, Math.max(1, Math.min(cap, laneBudget)));
     }
     if (segCount > 1) {
       task.mode = 'segmented';
       task.segments = segCount;
       this.scheduleSave(0);
       // 分段布局保持不变，但真正并发的连接数仍受预算限制（可能一次只跑 1 段）。
-      const parallel = Math.max(1, Math.min(segCount, perTask));
+      const parallel = Math.max(1, Math.min(segCount, laneBudget));
       const result = await this.runSegmented(task, partPath, segCount, parallel).catch((err) => {
         console.error(`[115drive] 分段下载失败，改单连接：${task.name} -> ${err.message}`);
         return 'fallback';
@@ -826,6 +874,28 @@ class DownloadManager {
       if (api) return api;
     }
     return this.getApi();
+  }
+
+  /**
+   * 取这个任务可用的下载来源：主来源 + 镜像来源（同一内容在别的账号里的副本）。
+   * 没有配来源时退回任务自己的 accountId/pickCode，行为和以前完全一致。
+   */
+  sourcesOf(task) {
+    const raw = Array.isArray(task && task.sources) && task.sources.length
+      ? task.sources
+      : [{ accountId: (task && task.accountId) || 'main', pickCode: (task && task.pickCode) || '' }];
+    const seen = new Set();
+    const list = [];
+    for (const item of raw) {
+      const pickCode = String((item && item.pickCode) || '');
+      if (!pickCode) continue;
+      const accountId = String((item && item.accountId) || 'main');
+      const key = `${accountId}|${pickCode}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ accountId, pickCode });
+    }
+    return list;
   }
 
   /** 记一次真实传输的字节数（含重试与失败前已传的部分），同时记到账号头上。 */
@@ -1182,12 +1252,18 @@ class DownloadManager {
     if (this.segments <= 1) return 1;
     // 重启后沿用上次的分段数（用户把分段数改小/改大也以磁盘上的为准）
     const want = Number(stored) > 0 ? stored : this.segments;
-    return Math.max(1, Math.min(4, want));
+    return Math.max(1, Math.min(this.maxSegments, want));
   }
 
   setSegments(value) {
-    this.segments = Math.max(1, Math.min(4, Math.round(toNumber(value, 2) || 2)));
+    this.segments = Math.max(1, Math.min(this.maxSegments, Math.round(toNumber(value, 2) || 2)));
     return this.segments;
+  }
+
+  /** 多账号并行开关：关掉就只用主来源（排查风控/兼容问题时用）。 */
+  setMultiSource(value) {
+    this.multiSource = value === undefined ? true : Boolean(value);
+    return this.multiSource;
   }
 
   setSegmentThreshold(bytes) {
@@ -1208,14 +1284,36 @@ class DownloadManager {
     const total = toNumber(task.total, 0);
     if (!total) return 'fallback';
 
-    const info = await api.downloadUrl(task.pickCode);
-    task.ua = info.ua || '';
-    task.cookie = info.cookie || '';
+    // 逐个来源换链：主账号和辅助账号各有一份独立记录 → 两条独立签名直链。
+    // 115 限制的是「一条下载会话最多 2 条连接」，换一条来源就是换一个会话，
+    // 所以 2 主 + 2 辅 = 4 条连接同时跑同一个文件的四个分段，拼回同一个文件。
+    const lanes = [];
+    for (const item of this.sourcesOf(task)) {
+      try {
+        const laneApi = this.apiFor({ accountId: item.accountId });
+        const info = await laneApi.downloadUrl(item.pickCode);
+        lanes.push({
+          accountId: item.accountId,
+          pickCode: item.pickCode,
+          url: info.url,
+          ua: info.ua || '',
+          cookie: info.cookie || '',
+          dead: false,
+        });
+      } catch (err) {
+        // 这条来源换链失败（被删了 / 辅助账号登录态失效）：只用其它来源
+        if (this.onLog) this.onLog({ level: 'warn', message: `换链失败（${item.accountId}）：${err && err.message ? err.message : err}` });
+      }
+    }
+    if (!lanes.length) return 'fallback';
+    task.ua = lanes[0].ua;
+    task.cookie = lanes[0].cookie;
+    if (!task.sourceStats) task.sourceStats = {};
 
     const chunk = Math.ceil(total / count);
     if (task.segmentSize && task.segmentSize !== chunk) {
       // 分段方式变了，旧分段对不上号，清掉重来（否则会拼出错文件）
-      for (let i = 0; i < 4; i += 1) await fsp.unlink(`${partPath}.seg${i}`).catch(() => {});
+      for (let i = 0; i < this.maxSegments; i += 1) await fsp.unlink(`${partPath}.seg${i}`).catch(() => {});
       task.received = 0;
     }
     task.segmentSize = chunk;
@@ -1247,33 +1345,57 @@ class DownloadManager {
       for (const seg of segs) await fsp.unlink(seg.file).catch(() => {});
     };
 
-    let rejected = false;
-    // 每个任务自己最多同时开 parallel 条连接；全局再受 connLimit（预算）约束。
-    const gate = new Semaphore(Math.max(1, Math.min(parallel, segs.length)));
-    await Promise.all(
-      segs.map((seg) =>
-        gate
-          .run(() =>
-            this.connLimit.run(async () => {
-              const ok = await this.fetchRange(task, info.url, seg, () => {
-                task.received = segs.reduce((sum, item) => sum + item.done, 0);
-              });
-              if (!ok) rejected = true;
-            }),
-          )
-          .catch(() => {
-            rejected = true;
-          }),
+    // 多来源时按「来源轮流」分配分段：每条来源最多 perSourceConnections 条连接，
+    // 这样 2 个来源 = 4 条连接同时跑，而不是都挤在一条签名链接上被 115 掐断。
+    const lanesCount = lanes.length;
+    for (const seg of segs) seg.source = seg.index % lanesCount;
+    const gates = lanes.map((_, laneIndex) =>
+      new Semaphore(
+        lanesCount > 1
+          ? Math.max(1, Math.min(this.perSourceConnections, segs.length))
+          : Math.max(1, Math.min(parallel, segs.length)),
       ),
     );
+    const progress = () => {
+      task.received = segs.reduce((sum, item) => sum + item.done, 0);
+    };
+    const runSeg = async (seg) => {
+      const laneIndex = seg.source;
+      const lane = lanes[laneIndex];
+      if (!lane || lane.dead) return false;
+      let ok = false;
+      try {
+        ok = await gates[laneIndex].run(() =>
+          this.connLimit.run(() => this.fetchRange(task, lane.url, seg, progress, lane)),
+        );
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        lane.dead = true; // 这条来源被掐断/不给分段：把这个分段交给别的来源
+      }
+      return ok;
+    };
+
+    await Promise.all(segs.map((seg) => runSeg(seg)));
+
+    // 某条来源中途失效（115 常在第 3 条连接上动手）时，把没下完的分段改投存活来源。
+    for (let round = 0; round < 2; round += 1) {
+      if (task.status !== 'running') return 'cancelled';
+      const pending = segs.filter((seg) => seg.done < seg.to - seg.from + 1);
+      const alive = lanes.map((lane, index) => ({ lane, index })).filter((item) => !item.lane.dead);
+      if (!pending.length || !alive.length) break;
+      pending.forEach((seg, index) => {
+        seg.source = alive[index % alive.length].index;
+      });
+      const roundResults = await Promise.all(pending.map((seg) => runSeg(seg)));
+      if (roundResults.every(Boolean)) break;
+    }
 
     if (task.status !== 'running') return 'cancelled';
-    if (rejected) {
-      // 保留已下载的分段（下次接着续），只放弃这一轮
-      return 'fallback';
-    }
     const short = segs.find((seg) => seg.done < seg.to - seg.from + 1);
     if (short) {
+      // 保留已下载的分段（下次接着续），只放弃这一轮
       return 'fallback';
     }
 
@@ -1300,7 +1422,7 @@ class DownloadManager {
   }
 
   /** 取一段 Range 写入 seg 文件；返回 false 表示服务端不支持分段或断流。 */
-  fetchRange(task, url, seg, onBytes) {
+  fetchRange(task, url, seg, onBytes, lane = null) {
     return new Promise((resolve) => {
       let parsed;
       try {
@@ -1311,8 +1433,8 @@ class DownloadManager {
       }
       const lib = parsed.protocol === 'http:' ? http : https;
       const headers = {
-        'User-Agent': task.ua || UA.desktop,
-        Cookie: task.cookie || this.apiFor(task).cookieHeader || '',
+        'User-Agent': (lane && lane.ua) || task.ua || UA.desktop,
+        Cookie: (lane && lane.cookie) || task.cookie || this.apiFor(task).cookieHeader || '',
         Referer: 'https://115.com/',
         Range: `bytes=${seg.from + seg.done}-${seg.to}`,
       };
@@ -1352,7 +1474,13 @@ class DownloadManager {
             }
             seg.done += chunk.length;
             onBytes(chunk.length);
-            this.recordWire('download', chunk.length, task.accountId);
+            {
+              const accountId = (lane && lane.accountId) || task.accountId;
+              const sourceKey = lane ? `${lane.accountId}|${lane.pickCode}` : String(accountId || 'main');
+              if (!task.sourceStats) task.sourceStats = {};
+              task.sourceStats[sourceKey] = (toNumber(task.sourceStats[sourceKey]) || 0) + chunk.length;
+              this.recordWire('download', chunk.length, accountId);
+            }
           });
           res.pipe(out);
           out.on('finish', () => resolve(true));

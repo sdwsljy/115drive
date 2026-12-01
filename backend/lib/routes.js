@@ -1108,6 +1108,8 @@ function makeRouter(ctx) {
     if (body.segmentMinMB !== undefined) patch.segmentMinMB = Number(body.segmentMinMB);
     // 全局连接预算：同时下载 N 个任务时每个任务分到 floor(预算/N) 条连接。
     if (body.connBudget !== undefined) patch.connBudget = Number(body.connBudget);
+    // 多账号并行：主账号与辅助账号各有这份文件的记录时，两边同时下不同分段。
+    if (body.multiSource !== undefined) patch.multiSource = Boolean(body.multiSource);
     const settings = await applyDownloads(patch, { persist: true });
     sendJson(res, 200, { ok: true, ...settings, status: downloads.status() });
   });

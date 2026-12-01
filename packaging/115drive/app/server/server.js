@@ -42,7 +42,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.3.3',
+  version: '1.4.0',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -510,6 +510,8 @@ async function migrateSyncSettings() {
   segmentMinMB: 256,
   // 全局连接预算：同时下载 N 个任务时每个任务分到 floor(connBudget / N) 条连接。
   connBudget: 4,
+  // 多账号并行：主/辅账号各有同一份文件记录时，两边各自换链、各自下不同分段。
+  multiSource: true,
   nightStart: '',
 });
 
@@ -618,6 +620,7 @@ async function applyDownloads(patch = {}, { persist = false } = {}) {
   downloads.setConcurrency(config.limits.downloadConcurrency);
   const segments = downloads.setSegments(next.segments);
   const connBudget = downloads.setConnBudget(next.connBudget);
+  const multiSource = downloads.setMultiSource(next.multiSource);
   const segmentMinMB = Math.max(0, Math.min(102400, Math.round(Number(next.segmentMinMB) || 0)));
   downloads.setSegmentThreshold(segmentMinMB * 1024 * 1024);
   // 夜间时段：设置后在此时段之外只排队、到点再启动新任务。
@@ -632,6 +635,7 @@ async function applyDownloads(patch = {}, { persist = false } = {}) {
         segments,
         segmentMinMB,
         connBudget,
+        multiSource,
       },
     });
   }
@@ -643,6 +647,7 @@ async function applyDownloads(patch = {}, { persist = false } = {}) {
     segments,
     segmentMinMB,
     connBudget,
+    multiSource,
   };
 }
 

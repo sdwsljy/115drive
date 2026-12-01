@@ -84,7 +84,7 @@ function fakeUploader(aux, { ok = true, reason = '', silent = false } = {}) {
 function fakeMainApi({ sha1 = 'ABC123', size = 2048, paths = null } = {}) {
   return {
     async getFileInfo() {
-      return [{ id: 'f1', sha1, size, paths: paths || [{ file_id: '0', name: '全部文件' }, { file_id: '1', name: '电影' }] }];
+      return [{ id: 'f1', sha1, size, pickCode: 'm1', paths: paths || [{ file_id: '0', name: '全部文件' }, { file_id: '1', name: '电影' }] }];
     },
   };
 }
@@ -199,6 +199,12 @@ test('秒传转存：按原路径建目录，不建分享，直接用辅助账�
   assert.equal(job.transferBatch, info.batchId);
   // 秒传后按 sha1 + 大小认出的新文件 id（不是主账号的 f1）。
   assert.equal(job.fileId, 'f901');
+  // 多账号并行：主账号那条和辅助账号那条都要作为来源交给下载器，
+  // 否则下载器只会用一条链接、单账号 2 条连接，突破不了单文件限速。
+  assert.deepEqual(job.sources, [
+    { accountId: 'main', pickCode: 'm1' },
+    { accountId: 'a9', pickCode: 'pc1' },
+  ]);
 
   const snap = pipeline.snapshot();
   assert.equal(snap.batches[0].state, 'downloading');

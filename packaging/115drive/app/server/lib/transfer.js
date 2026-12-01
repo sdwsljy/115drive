@@ -412,7 +412,19 @@ class TransferPipeline {
   }
 
   async transferOne(batch, item, auxApi, uploader) {
+    // 建辅助副本前先记下主账号那一条的 pickCode：转存完成后两条都要能用来换链，
+    // 才能让主/辅账号同时下同一个文件的不同分段。
     const meta = await this.meta(item);
+    let mainPickCode = String(meta.pickCode || '');
+    if (!mainPickCode && item.fileId) {
+      // 索引里没有下载码时补一次：主账号这条没有 pickCode 就只能单来源下载了。
+      try {
+        const list = await this.accounts.api('main').getFileInfo(item.fileId);
+        mainPickCode = (Array.isArray(list) && list[0] && list[0].pickCode) || '';
+      } catch (err) {
+        this.log(`取主账号下载码失败：${meta.name}（${err && err.message ? err.message : err}）`);
+      }
+    }
     if (!meta.sha1) {
       this.failItem(item, '拿不到文件 SHA1（索引里没有，回源也没给），没法秒传');
       return;
@@ -483,6 +495,13 @@ class TransferPipeline {
       if (found.cid !== String(cid)) item.auxDirId = found.cid;
     }
 
+    // 多账号并行：辅助账号里的副本（item.pickCode）是第二来源，主账号那份
+    // （建任务前记下的 mainPickCode）是第一来源。两条来源各自换链、各自 2 条连接，
+    // 对 115 来说是两个独立下载会话，可以同时跑同一个文件的不同分段。
+    const sources = [];
+    if (mainPickCode) sources.push({ accountId: 'main', pickCode: mainPickCode });
+    if (item.pickCode) sources.push({ accountId: batch.accountId, pickCode: item.pickCode });
+
     const job = {
       pickCode: item.pickCode,
       fileId: item.auxFileId || item.fileId,
@@ -491,6 +510,7 @@ class TransferPipeline {
       dir: item.targetDir,
       accountId: batch.accountId,
       transferBatch: batch.id,
+      sources,
     };
 
     let task = null;
@@ -499,6 +519,7 @@ class TransferPipeline {
         pickCode: item.pickCode,
         accountId: batch.accountId,
         transferBatch: batch.id,
+        sources,
       });
       this.log(`限速迁移：${meta.name} 已切到辅助账号继续下载（已下载部分保留）`);
     } else {
@@ -603,6 +624,8 @@ class TransferPipeline {
     let size = Number(item.size) || 0;
     let sha1 = item.sha1 ? String(item.sha1).toUpperCase() : '';
     let pathNames = Array.isArray(item.pathNames) ? item.pathNames : null;
+    // 主账号那条记录的下载码：多账号并行时要拿它给主账号换链。
+    let mainPickCode = String(item.pickCode || '');
 
     if (this.index && typeof this.index.node === 'function') {
       const node = this.index.node(item.fileId);
@@ -623,9 +646,10 @@ class TransferPipeline {
         if (!sha1 && file.sha1) sha1 = String(file.sha1).toUpperCase();
         if (!size && file.size) size = Number(file.size) || 0;
         if (!pathNames) pathNames = this.namesOf(file.paths);
+        if (!mainPickCode && file.pickCode) mainPickCode = String(file.pickCode);
       }
     }
-    return { name, size, sha1, pathNames: pathNames || [] };
+    return { name, size, sha1, pathNames: pathNames || [], pickCode: mainPickCode };
   }
 
   namesOf(entries) {

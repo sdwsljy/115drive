@@ -1,0 +1,100 @@
+  // 下载任务分组：queued / interrupted 归到「下载中」，取消的归到「下载失败」（都可重试）
+  const DL_GROUPS = {
+    all: { label: '全部任务', match: () => true },
+    active: {
+      label: '下载中',
+      match: (t) => t.status === 'running' || t.status === 'queued' || t.status === 'interrupted',
+    },
+    done: { label: '下载完成', match: (t) => t.status === 'done' },
+    failed: { label: '下载失败', match: (t) => t.status === 'error' || t.status === 'cancelled' },
+  };
+
+  function dlFilter() {
+    return DL_GROUPS[state.dlFilter] ? state.dlFilter : 'all';
+  }
+
+  function renderDownloadTabs(tasks) {
+    const buttons = Object.keys(DL_GROUPS).map((key) => {
+      const group = DL_GROUPS[key];
+      const count = tasks.filter(group.match).length;
+      const active = dlFilter() === key;
+      return `<button type="button" role="tab" class="${active ? 'active' : ''}" data-dl-tab="${key}" aria-selected="${active}">${group.label}<span class="count">${count}</span></button>`;
+    });
+    return `<div class="tabs" role="tablist">${buttons.join('')}</div>`;
+  }
+
+  function renderDownloads() {
+    const el = $('#content');
+    const tasks = state.downloads || [];
+    const st = state.downloadStatus || {};
+    const head = `
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div class="small muted">
+          保存到：<code>${esc(st.dir || '-')}</code>
+          · 缓存：<code>${esc(st.cacheDir || '-')}</code>
+          ${st.running ? ` · 正在下载 ${st.running}` : ''}${st.queued ? ` · 排队 ${st.queued}` : ''}
+          · 同时 ${esc(st.concurrency || '-')} 个
+        </div>
+        <div class="row">
+          <button class="btn" data-dl-dir>选择保存目录</button>
+          <button class="btn" data-dl-clear>清空已完成</button>
+        </div>
+      </div>`;
+
+    const tabs = renderDownloadTabs(tasks);
+    if (!tasks.length) {
+      el.innerHTML = `${head}${tabs}<div class="empty">还没有下载任务。<br/>进入「我的文件」，点文件行尾的 ⬇ 就会下载到 NAS 的上面这个目录里。</div>`;
+      return;
+    }
+
+    const key = dlFilter();
+    const visible = tasks.filter(DL_GROUPS[key].match);
+    if (!visible.length) {
+      const hint = {
+        all: '还没有下载任务。',
+        active: '当前没有正在下载或排队的任务。',
+        done: '还没有下载完成的任务。',
+        failed: '没有失败的任务。',
+      }[key];
+      el.innerHTML = `${head}${tabs}<div class="empty">${hint}</div>`;
+      return;
+    }
+
+    const rows = visible
+      .map((t) => {
+        const pct = t.status === 'done' ? 100 : t.percent || 0;
+        const actions = [];
+        if (t.status === 'running' || t.status === 'queued') {
+          actions.push(`<button class="btn ghost" data-dl-cancel="${esc(t.id)}">取消</button>`);
+        }
+        if (t.status === 'interrupted' || t.status === 'error' || t.status === 'cancelled') {
+          actions.push(`<button class="btn" data-dl-retry="${esc(t.id)}">继续</button>`);
+        }
+        if (t.status === 'error' && t.pickCode) {
+          actions.push(`<button class="btn ghost" data-dl-diag="${esc(t.pickCode)}">诊断</button>`);
+        }
+        actions.push(`<button class="btn ghost danger" data-dl-remove="${esc(t.id)}">删除</button>`);
+        const speedText = t.status === 'running' ? fmtSpeed(t.speed) : '—';
+        return `
+          <tr data-dlid="${esc(t.id)}">
+            <td class="name">
+              <span class="label" title="${esc(t.name)}">${esc(t.name)}</span>
+              ${t.error ? `<div class="small" style="color:var(--danger)">${esc(t.error)}</div>` : ''}
+            </td>
+            <td style="width:100px" class="small muted">${fmtSize(t.total)}</td>
+            <td style="width:170px"><div class="progress"><span style="width:${pct}%"></span></div></td>
+            <td style="width:64px" class="dl-num">${pct}%</td>
+            <td style="width:96px" class="dl-num">${speedText}</td>
+            <td style="width:150px" class="small muted">${fmtSize(t.received)} / ${fmtSize(t.total)}</td>
+            <td style="width:90px"><span class="dl-status ${esc(t.status)}">${DL_STATUS_TEXT[t.status] || t.status}</span></td>
+            <td class="actions">${actions.join('')}</td>
+          </tr>`;
+      })
+      .join('');
+
+    el.innerHTML = `${head}${tabs}
+      <table class="file-table">
+        <thead><tr><th>名称</th><th>大小</th><th>进度</th><th>百分比</th><th>速度</th><th>已下载</th><th>状态</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  }

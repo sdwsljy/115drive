@@ -1,0 +1,345 @@
+  // ------------------------------------------------------------------- sync
+
+  const SYNC_DIRECTION_TEXT = {
+    both: '双向同步（本地 ⇄ 网盘）',
+    up: '只上传（本地 → 网盘）',
+    down: '只下载（网盘 → 本地）',
+  };
+  const SYNC_ACTION_TEXT = { upload: '上传', download: '下载', deleteLocal: '删除本地', deleteCloud: '删除网盘' };
+
+  function paintSync() {
+    const data = state.sync;
+    const st = $('#syncState');
+    if (!st) return;
+    if (!data) return;
+    const labels = { idle: '空闲', running: '同步中', error: '出错' };
+    st.textContent = labels[data.state] || data.state;
+    st.className = `tag ${data.state === 'running' ? 'ok' : data.state === 'error' ? 'warn' : 'plain'}`;
+    const p = data.progress || {};
+    const total = Number(p.total) || 0;
+    const done = Number(p.done) || 0;
+    const bar = $('#syncBar');
+    if (bar) bar.style.width = `${total ? Math.min(100, Math.round((done / total) * 100)) : 0}%`;
+    const line = $('#syncProgress');
+    if (line) {
+      line.textContent = total
+        ? `${done}/${total} · 上传 ${p.uploaded || 0} · 下载 ${p.downloaded || 0} · 删本地 ${p.deletedLocal || 0} · 删网盘 ${p.deletedCloud || 0} · 失败 ${p.failed || 0}${p.current ? ` · 当前 ${p.current}` : ''}`
+        : data.state === 'running' ? '正在比对两边…' : '还没有运行过。';
+    }
+    const last = $('#syncLast');
+    if (last) last.textContent = data.lastRunAt ? fmtDateTime(data.lastRunAt) : '从未运行';
+    const next = $('#syncNext');
+    if (next) {
+      const sch = data.schedule || {};
+      next.textContent = sch.enabled && sch.nextRunAt ? `${fmtDateTime(sch.nextRunAt)}（每 ${sch.intervalMinutes} 分钟）` : '未开启定时';
+    }
+    const entries = $('#syncEntries');
+    if (entries) entries.textContent = `${fmtCount(data.entries || 0)} 条同步记录`;
+    const err = $('#syncError');
+    if (err) {
+      err.textContent = data.error || '';
+      err.hidden = !data.error;
+    }
+  }
+
+  function syncActionRows(actions) {
+    if (!actions || !actions.length) return '<div class="empty">没有差异（或还没点「预览差异」）。</div>';
+    const rows = actions.map((a) => {
+      const type = SYNC_ACTION_TEXT[a.type] || a.type;
+      const conflict = a.conflict ? ' <span class="tag warn">冲突</span>' : '';
+      const reason = a.reason === 'new-local' ? '本地新增' : a.reason === 'new-cloud' ? '网盘新增'
+        : a.reason === 'cloud-missing' ? '网盘上没有' : a.reason === 'local-missing' ? '本地没有' : '';
+      return `<tr><td><span class="tag plain">${esc(type)}</span>${conflict}</td>
+        <td class="mono" title="${esc(a.rel)}">${esc(a.rel)}</td>
+        <td class="col-size">${a.size ? esc(fmtSize(a.size)) : '—'}</td>
+        <td class="muted">${esc(reason)}</td></tr>`;
+    }).join('');
+    return `<table class="file-table"><thead><tr><th style="width:110px">动作</th><th>相对路径</th><th class="col-size">大小</th><th style="width:110px">原因</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  function renderSync() {
+    const data = state.sync || {};
+    const s = data.settings || {};
+    const running = data.state === 'running';
+    const plan = state.syncPlan;
+    const dirs = Array.isArray(data.dirs) ? data.dirs : [];
+    const el = $('#content');
+    el.innerHTML = `
+      <div class="strm-grid">
+        <div class="card">
+          <h3>目录与规则</h3>
+          <p class="muted">把 NAS 上的一个目录和 115 上的一个目录对起来：两边新增/修改都会同步，删除按策略处理。同步记录存在应用数据目录，用来分辨「新增」和「删除」。</p>
+          <div class="field">
+            <label>本地目录（NAS）</label>
+            <div class="row">
+              <input id="syncLocal" value="${esc(s.localDir || '')}" placeholder="例如 /vol2/1000/照片">
+              <button class="btn small" id="syncPickLocal">选择目录…</button>
+            </div>
+            <div class="hint">必须是数据共享盘或已授权的目录。${dirs.length ? `可用根：${dirs.slice(0, 3).map(esc).join('、')}${dirs.length > 3 ? ' …' : ''}` : ''}</div>
+          </div>
+          <div class="field">
+            <label>网盘目录</label>
+            <div class="row">
+              <input id="syncCloudPath" value="${esc(s.cloudPath || '')}" readonly placeholder="点右边选择">
+              <button class="btn small" id="syncPickCloud">浏览网盘…</button>
+            </div>
+            <div class="hint">目录 id：<span class="mono" id="syncCloudPathHint">${esc(s.cloudCid || '0')}</span>（0 = 全部文件）</div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>同步方向</label>
+              <select id="syncDirection">${['both', 'up', 'down'].map((v) => `<option value="${v}" ${s.direction === v ? 'selected' : ''}>${SYNC_DIRECTION_TEXT[v]}</option>`).join('')}</select>
+            </div>
+            <div class="field"><label>删除策略</label>
+              <select id="syncDeletePolicy">
+                <option value="mirror" ${s.deletePolicy !== 'keep' ? 'selected' : ''}>镜像：一边删了另一边也删</option>
+                <option value="keep" ${s.deletePolicy === 'keep' ? 'selected' : ''}>保守：一边删了从另一边恢复</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>定时检测（分钟，5–1440）</label><input id="syncInterval" type="number" min="5" max="1440" step="5" value="${Number(s.intervalMinutes) || 30}"></div>
+            <div class="field"><label>同时处理（1–4）</label><input id="syncConcurrency" type="number" min="1" max="4" value="${Number(s.concurrency) || 2}"></div>
+          </div>
+          <div class="field"><label>最大文件（MB，0 不限）</label><input id="syncMaxFile" type="number" min="0" value="${Number(s.maxFileMB) || 0}">
+            <div class="hint">超过这个大小的文件不同步，避免误把几个 T 拉下来。</div>
+          </div>
+          <label class="check-inline"><input type="checkbox" id="syncEnabled" ${s.enabled ? 'checked' : ''}> 开启定时同步</label>
+          <div class="field" style="margin-top:12px"><label>排除（文件名或 *.后缀，逗号/换行分隔）</label>
+            <textarea id="syncExcludes" rows="3">${esc((s.excludes || []).join('\n'))}</textarea>
+          </div>
+          <div class="row" style="margin-top:12px;flex-wrap:wrap;gap:8px">
+            <button class="btn primary" id="syncSave" ${running ? 'disabled' : ''}>保存设置</button>
+            <button class="btn" id="syncPreview" ${running ? 'disabled' : ''}>预览差异</button>
+            <button class="btn" id="syncStart" ${running ? 'disabled' : ''}>开始同步</button>
+            <button class="btn" id="syncCancel" ${running ? '' : 'disabled'}>取消</button>
+            <button class="btn" id="syncReset" style="margin-left:auto" ${running ? 'disabled' : ''}>清空同步记录</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>状态</h3>
+          <div class="stat-list">
+            <div class="stat"><div class="stat-k">状态</div><div class="stat-v"><span class="tag plain" id="syncState">—</span></div></div>
+            <div class="stat"><div class="stat-k">上次运行</div><div class="stat-v small" id="syncLast">—</div></div>
+            <div class="stat"><div class="stat-k">下次定时</div><div class="stat-v small" id="syncNext">—</div></div>
+            <div class="stat"><div class="stat-k">同步记录</div><div class="stat-v small" id="syncEntries">—</div></div>
+          </div>
+          <div class="field" style="margin-top:12px"><label>进度</label>
+            <div class="progress"><span id="syncBar" style="width:0%"></span></div>
+            <div class="small muted" id="syncProgress">还没有运行过。</div>
+            <div class="small" id="syncError" style="color:#b42318" hidden></div>
+          </div>
+          ${plan ? `<div class="field" style="margin-top:12px"><label>预览结果</label>
+            <div class="small muted">本地 ${fmtCount(plan.localFiles || 0)} · 网盘 ${fmtCount(plan.cloudFiles || 0)} ·
+              上传 ${plan.stats.uploads} · 下载 ${plan.stats.downloads} · 删本地 ${plan.stats.deleteLocal} ·
+              删网盘 ${plan.stats.deleteCloud} · 冲突 ${plan.stats.conflicts}${plan.total > plan.actions.length ? ` · 只显示前 ${plan.actions.length} 条` : ''}</div>
+          </div>` : ''}
+        </div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <h3>${plan ? `预览：${plan.total} 个动作` : '最近一次运行'}</h3>
+        <div id="syncActions">${plan ? syncActionRows(plan.actions) : syncActionRows((state.sync && state.sync.lastSummary && state.sync.lastSummary.actions) || [])}</div>
+      </div>`;
+
+    paintSync();
+    $('#syncSave').addEventListener('click', saveSyncSettings);
+    $('#syncPreview').addEventListener('click', previewSync);
+    $('#syncStart').addEventListener('click', () => startSync());
+    $('#syncCancel').addEventListener('click', cancelSync);
+    $('#syncReset').addEventListener('click', resetSync);
+    $('#syncPickLocal').addEventListener('click', pickSyncLocal);
+    $('#syncPickCloud').addEventListener('click', () => pickSyncCloud(String(state.syncCid || s.cloudCid || '0')));
+  }
+
+  function syncFormValues() {
+    const s = (state.sync && state.sync.settings) || {};
+    return {
+      enabled: Boolean(($('#syncEnabled') || {}).checked),
+      localDir: String(($('#syncLocal') || {}).value || '').trim(),
+      cloudCid: String(state.syncCid || s.cloudCid || '0'),
+      direction: ($('#syncDirection') || {}).value || 'both',
+      deletePolicy: ($('#syncDeletePolicy') || {}).value || 'mirror',
+      intervalMinutes: Number(($('#syncInterval') || {}).value || 30),
+      concurrency: Number(($('#syncConcurrency') || {}).value || 2),
+      maxFileMB: Number(($('#syncMaxFile') || {}).value || 0),
+      excludes: String(($('#syncExcludes') || {}).value || '').split(/[\n,]/).map((x) => x.trim()).filter(Boolean),
+    };
+  }
+
+  async function loadSync() {
+    try {
+      const data = await api('/api/sync');
+      state.sync = data;
+      state.syncCid = String((data.settings && data.settings.cloudCid) || '0');
+      if (state.view === 'sync') renderSync();
+      return data;
+    } catch (err) {
+      if (state.view === 'sync') toast(err.message, 'error');
+      return null;
+    }
+  }
+
+  function startSyncPolling() {
+    if (state.syncPoll) return;
+    state.syncPoll = setInterval(async () => {
+      if (state.view !== 'sync') return stopSyncPolling();
+      const data = await loadSync();
+      if (data && data.state !== 'running') {
+        stopSyncPolling();
+        renderSync();
+      }
+    }, 1500);
+  }
+
+  function stopSyncPolling() {
+    if (state.syncPoll) clearInterval(state.syncPoll);
+    state.syncPoll = null;
+  }
+
+  async function saveSyncSettings() {
+    const body = syncFormValues();
+    if (!body.localDir) return toast('先选一个本地目录', 'error');
+    if (body.intervalMinutes < 5 || body.intervalMinutes > 1440) return toast('定时间隔要在 5–1440 分钟之间', 'error');
+    if (body.concurrency < 1 || body.concurrency > 4) return toast('同时处理要在 1–4 之间', 'error');
+    try {
+      const res = await api('/api/sync/settings', { method: 'POST', body });
+      state.sync = { ...(state.sync || {}), ...res.status, settings: res.settings };
+      toast('同步设置已保存');
+      renderSync();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function previewSync() {
+    try {
+      state.syncPlan = await api('/api/sync/preview', { method: 'POST', body: {} });
+      renderSync();
+      toast(`预览完成：${state.syncPlan.total} 个动作`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function startSync() {
+    const plan = state.syncPlan;
+    const text = plan && plan.total
+      ? `将执行 ${plan.total} 个动作（上传 ${plan.stats.uploads} · 下载 ${plan.stats.downloads} · 删本地 ${plan.stats.deleteLocal} · 删网盘 ${plan.stats.deleteCloud}）。删除会真的删文件，确认继续？`
+      : '会先比对两边再执行。删除会真的删文件，确认继续？';
+    if (!(await confirmDialog('开始同步？', text, '开始同步'))) return;
+    try {
+      await api('/api/sync/run', { method: 'POST', body: { dryRun: false } });
+      toast('同步已开始');
+      await loadSync();
+      renderSync();
+      startSyncPolling();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function cancelSync() {
+    try {
+      await api('/api/sync/cancel', { method: 'POST', body: {} });
+      toast('已请求取消');
+      await loadSync();
+      renderSync();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function resetSync() {
+    if (!(await confirmDialog('清空同步记录？', '清空后下一次会把两边都当成新增，可能重复上传/下载。', '清空'))) return;
+    try {
+      await api('/api/sync/reset', { method: 'POST', body: {} });
+      state.syncPlan = null;
+      toast('已清空');
+      await loadSync();
+      renderSync();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  /** 本地目录：优先飞牛自带选择器，独立浏览器回退内置浏览。 */
+  async function pickSyncLocal() {
+    const current = String(($('#syncLocal') || {}).value || '');
+    const sdk = await loadHostSdk();
+    if (sdk) {
+      try {
+        const result = await sdk.pickUserFile({ title: '选择要同步的本地目录' });
+        if (!result || result.code !== 0 || !Array.isArray(result.data) || !result.data.length) {
+          if (result && result.code === -1) return;
+          toast((result && result.msg) || '没有选到目录', 'error');
+          return;
+        }
+        const picked = String(result.data[0] || '');
+        try {
+          await api('/api/nas/grant', { method: 'POST', body: { path: picked } });
+        } catch (err) {
+          if (err.status === 403) return toast('这个目录没授权给应用，换共享盘里的目录', 'error');
+        }
+        const input = $('#syncLocal');
+        if (input) input.value = picked;
+        return;
+      } catch (err) {
+        toast(`系统选择器不可用（${err.message}），改用内置浏览`, 'error');
+      }
+    }
+    const dir = await pickDownloadDirLocal(current || (state.downloadStatus || {}).dir || '');
+    if (dir) {
+      const input = $('#syncLocal');
+      if (input) input.value = dir;
+    }
+  }
+
+  /** 网盘目录：用索引树浏览，选中后记 cid。 */
+  async function pickSyncCloud(startCid = '0') {
+    let cid = String(startCid || '0');
+    const stack = [];
+    const pageHtml = (page) => {
+      const dirs = (page.files || []).filter((f) => f.isDir);
+      const pathText = (page.path || []).map((p) => p.name).join(' / ') || '全部文件';
+      const rows = dirs.length
+        ? dirs.map((d) => `<button class="dir-row" data-cid="${esc(d.id)}"><span class="ico">📁</span><span>${esc(d.name)}</span></button>`).join('')
+        : '<div class="empty">这个目录里没有子文件夹</div>';
+      return `<div class="dirbar"><div class="dirpath">${esc(pathText)}</div>
+        <div class="row" style="gap:8px"><button class="btn small" data-up="1">上一级</button>
+        <button class="btn small primary" data-pick="1">选择这个目录</button></div></div>
+        <div class="dirlist">${rows}</div>`;
+    };
+    const open = async (cid0) => {
+      const page = await api(`/api/index/tree?cid=${encodeURIComponent(cid0)}&limit=1000`);
+      const box = openModal(`
+        <h3>选择网盘目录</h3>
+        <div id="cloudPickBody">${pageHtml(page)}</div>
+        <div class="row modal-actions"><button class="btn" data-close>取消</button></div>`);
+      const bind = (p, current) => {
+        const body = $('#cloudPickBody', box);
+        body.innerHTML = pageHtml(p);
+        $$('[data-cid]', body).forEach((b) => b.addEventListener('click', async () => {
+          stack.push(current);
+          bind(await api(`/api/index/tree?cid=${encodeURIComponent(b.dataset.cid)}&limit=1000`), b.dataset.cid);
+        }));
+        $('[data-up]', body).addEventListener('click', async () => {
+          const up = stack.pop() || '0';
+          bind(await api(`/api/index/tree?cid=${encodeURIComponent(up)}&limit=1000`), up);
+        });
+        $('[data-pick]', body).addEventListener('click', () => {
+          state.syncCid = String(current);
+          const pathText = (p.path || []).map((x) => x.name).join('/') || '全部文件';
+          if ($('#syncCloudPath')) $('#syncCloudPath').value = `/${pathText}`;
+          if ($('#syncCloudPathHint')) $('#syncCloudPathHint').textContent = state.syncCid;
+          closeModal(true);
+          renderSync();
+        });
+      };
+      bind(page, cid0);
+    };
+    try {
+      await open(cid);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+

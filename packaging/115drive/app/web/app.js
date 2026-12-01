@@ -1878,10 +1878,15 @@ function fmtSize(bytes) {
           t.account && t.account !== 'main'
             ? `<span class="tag" title="由辅助账号下载：${esc(t.account)}">辅助 ${esc(String(t.account).replace(/^a/, ''))}</span>`
             : '';
+        // 多来源：主账号 + 辅助账号同时下同一个文件的不同分段
+        const sourceTag =
+          t.multiSource && Array.isArray(t.sources) && t.sources.length > 1
+            ? `<span class="tag" title="同时用 ${t.sources.length} 个账号下载：${esc(t.sources.map((s) => s.accountId).join(' / '))}">${t.sources.length} 个账号并行</span>`
+            : '';
         return `
           <tr data-dlid="${esc(t.id)}">
             <td class="name">
-              <span class="label" title="${esc(t.name)}">${esc(t.name)}</span>${accountTag}
+              <span class="label" title="${esc(t.name)}">${esc(t.name)}</span>${accountTag}${sourceTag}
               ${t.error ? `<div class="small" style="color:var(--danger)">${esc(t.error)}</div>` : ''}
               ${t.status === 'done' && t.target ? `<div class="small muted" title="${esc(t.target)}">已保存到 ${esc(t.target)}</div>` : ''}
               ${t.status === 'transferring' && t.transferBatch ? '<div class="small muted">正在用辅助账号秒传，建好记录后自动开始下载</div>' : ''}
@@ -2154,6 +2159,14 @@ function fmtSize(bytes) {
               <label>分段阈值（MB）</label>
               <input id="dlSegMin" type="number" min="0" max="102400" step="1" />
               <div class="hint">小于这个大小的文件不分段，避免小文件多开连接。</div>
+            </div>
+            <div class="field">
+              <label>多账号并行</label>
+              <select id="dlMultiSource">
+                <option value="1">开启（主/辅助账号同时下同一个文件）</option>
+                <option value="0">关闭（只用这条任务所在的账号）</option>
+              </select>
+              <div class="hint">同一个文件在辅助账号里也有一份时，两个账号各自换链、各自下不同分段，用来突破单账号的单文件限速。</div>
             </div>
             <div class="field"><label>夜间开始（HH:MM，可空）</label><input id="dlNight" placeholder="02:00" /></div>
           </div>
@@ -2531,6 +2544,7 @@ function fmtSize(bytes) {
     segments: $('#dlSegments'),
     budget: $('#dlBudget'),
     segMin: $('#dlSegMin'),
+    multiSource: $('#dlMultiSource'),
       usage: $('#dlUsage'),
       save: $('#dlSave'),
       pick: $('#dlPick'),
@@ -2558,9 +2572,10 @@ function fmtSize(bytes) {
           if (dlEls.segments && document.activeElement !== dlEls.segments) dlEls.segments.value = st.segments || 2;
           if (dlEls.budget && document.activeElement !== dlEls.budget) dlEls.budget.value = st.connBudget || 4;
           if (dlEls.segMin && document.activeElement !== dlEls.segMin) dlEls.segMin.value = Math.round((st.segmentMinBytes || 0) / 1048576);
+          if (dlEls.multiSource) dlEls.multiSource.value = st.multiSource === false ? '0' : '1';
           if (dlEls.usage) {
             const perTask = Math.max(1, Math.floor((st.connBudget || 4) / Math.max(1, st.running || 1)));
-            dlEls.usage.textContent = `当前目录 ${st.dir || '-'} · 缓存 ${st.cacheDir || '-'} · 同时 ${st.concurrency || 3} 个 · 连接预算 ${st.connBudget || 4} 条 · 当前每任务 ${st.running ? perTask : st.segments || 2} 段 · 运行中 ${st.running || 0} · 排队 ${st.queued || 0}`;
+            dlEls.usage.textContent = `当前目录 ${st.dir || '-'} · 缓存 ${st.cacheDir || '-'} · 同时 ${st.concurrency || 3} 个 · 连接预算 ${st.connBudget || 4} 条 · 当前每任务 ${st.running ? perTask : st.segments || 2} 段 · 多账号并行 ${st.multiSource === false ? '关' : '开'} · 运行中 ${st.running || 0} · 排队 ${st.queued || 0}`;
           }
         } catch (err) {
           if (dlEls.usage) dlEls.usage.textContent = `读取失败：${err.message}`;
@@ -2597,7 +2612,8 @@ function fmtSize(bytes) {
           if (!Number.isFinite(segmentMinMB) || segmentMinMB < 0) return toast('分段阈值不能为负', 'error');
           const connBudget = Number(dlEls.budget ? dlEls.budget.value : 4);
           if (!Number.isFinite(connBudget) || connBudget < 1 || connBudget > 8) return toast('连接预算请填 1–8', 'error');
-          const body = { nightStart, cacheDir, segments, segmentMinMB, connBudget };
+          const multiSource = dlEls.multiSource ? dlEls.multiSource.value !== '0' : true;
+          const body = { nightStart, cacheDir, segments, segmentMinMB, connBudget, multiSource };
           // 系统选择器模式下目录已经授权并保存过，不再把手输值提交上去。
           if (!hostPicker) body.dir = dlEls.dir.value.trim();
           const st = await api('/api/nas/settings', { method: 'POST', body });
