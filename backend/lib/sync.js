@@ -111,12 +111,34 @@ function isExcluded(rel, excludes) {
 }
 
 /** 递归列出本地目录里的文件（跳过符号链接与排除项）。 */
-async function walkLocal(root, { excludes = DEFAULT_EXCLUDES, maxFiles = MAX_FILES } = {}) {
+async function walkLocal(root, { excludes = DEFAULT_EXCLUDES, maxFiles = MAX_FILES, onTick = null } = {}) {
   const files = new Map();
   const dirs = new Set(['']);
   let truncated = false;
 
-  async function visit(dir, prefix) {
+  // 以前是「每个目录、每个文件都串行 stat」——几万个文件的目录光准备阶段就要几十秒，
+  // 用户看到的就是长时间的「准备中」。现在目录并发 8 个、每目录内 stat 并发 32 个。
+  const queue = [{ dir: root, prefix: '' }];
+  let cursor = 0;
+  let active = 0;
+
+  const statOne = async (full, rel) => {
+    if (files.size >= maxFiles) {
+      truncated = true;
+      return;
+    }
+    let st = null;
+    try {
+      st = await fsp.stat(full);
+    } catch (err) {
+      if (err.code === 'ENOENT') return;
+      throw err;
+    }
+    if (!st.isFile()) return;
+    files.set(rel, { size: st.size, mtime: Math.round(st.mtimeMs) });
+  };
+
+  const walkDir = async ({ dir, prefix }) => {
     let entries;
     try {
       entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -124,6 +146,8 @@ async function walkLocal(root, { excludes = DEFAULT_EXCLUDES, maxFiles = MAX_FIL
       if (err.code === 'ENOENT') return;
       throw err;
     }
+    const subdirs = [];
+    let pending = [];
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const rel = toRel(prefix, entry.name);
@@ -131,20 +155,41 @@ async function walkLocal(root, { excludes = DEFAULT_EXCLUDES, maxFiles = MAX_FIL
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         dirs.add(rel);
-        await visit(full, rel);
+        subdirs.push({ dir: full, prefix: rel });
         continue;
       }
       if (!entry.isFile()) continue;
-      if (files.size >= maxFiles) {
-        truncated = true;
-        return;
+      pending.push(statOne(full, rel));
+      if (pending.length >= 32) {
+        await Promise.all(pending);
+        pending = [];
       }
-      const st = await fsp.stat(full);
-      files.set(rel, { size: st.size, mtime: Math.round(st.mtimeMs) });
     }
-  }
+    if (pending.length) await Promise.all(pending);
+    for (const sub of subdirs) queue.push(sub);
+    if (onTick) onTick(files.size);
+  };
 
-  await visit(root, '');
+  const worker = async () => {
+    for (;;) {
+      if (cursor >= queue.length) {
+        // 队列空了：别的 worker 还在跑的话，它们可能又塞进新目录，让出一次事件循环再看。
+        if (active === 0) return;
+        await new Promise((r) => setTimeout(r, 5));
+        continue;
+      }
+      const item = queue[cursor];
+      cursor += 1;
+      active += 1;
+      try {
+        await walkDir(item);
+      } finally {
+        active -= 1;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: 8 }, () => worker()));
   return { files, dirs, truncated };
 }
 
@@ -152,7 +197,7 @@ async function walkLocal(root, { excludes = DEFAULT_EXCLUDES, maxFiles = MAX_FIL
  * 优先用本机索引列举网盘目录：索引里已经是完整的树时完全不请求 115。
  * 只有「没被完整列举过的目录」（深度截断/新目录）才回源一次，并顺手让索引补录。
  */
-async function walkCloudFromIndex(index, cid, { maxDirs = MAX_DIRS, maxFiles = MAX_FILES, onMissing } = {}) {
+async function walkCloudFromIndex(index, cid, { maxDirs = MAX_DIRS, maxFiles = MAX_FILES, onMissing, onTick = null } = {}) {
   const files = new Map();
   const dirs = new Map([['', String(cid)]]);
   const queue = [{ id: String(cid), prefix: '' }];
@@ -190,23 +235,119 @@ async function walkCloudFromIndex(index, cid, { maxDirs = MAX_DIRS, maxFiles = M
         });
       }
     }
+    if (onTick) onTick({ dirs: dirs.size, files: files.size });
   }
   return { files, dirs, truncated, indexed, fetched };
 }
 
-/** 索引里没有的层回落一次 API，并把这一层补进索引，下次就纯本地了。 */
-async function walkCloudHybrid(index, api, cid, options = {}) {
-  if (!index || typeof index.isExpanded !== 'function') return walkCloud(api, cid, options);
-  const ready = typeof index.status === 'function' ? index.status().ready : false;
-  if (!ready) return walkCloud(api, cid, options);
-  const quick = await walkCloudFromIndex(index, cid, options);
-  if (quick) return { ...quick, source: 'index' };
-  const result = await walkCloud(api, cid, options);
-  return { ...result, source: 'api' };
+/** 一个目录的所有分页（服务端不给 total 时靠“本页满就继续翻”）。 */
+async function listAllPages(api, cid, options = {}) {
+  const out = [];
+  let offset = 0;
+  for (;;) {
+    const page = await api.listDir(String(cid), {
+      offset,
+      limit: 1150,
+      order: 'file_name',
+      asc: true,
+      ...options,
+    });
+    const items = Array.isArray(page && page.files) ? page.files : [];
+    out.push(...items);
+    offset += items.length;
+    const total = toNumber(page && page.total, 0);
+    if (!items.length) break;
+    if (total > 0 && offset >= total) break;
+    if (total <= 0 && items.length < 1150) break;
+  }
+  return out;
+}
+
+/**
+ * 索引覆盖到的层直接读本地；没覆盖到的**只补那一层**（并发补，补完继续走索引）。
+ * 以前只要有一层没扫到就整棵树回源，大目录会卡在「对比中」很久不动。
+ */
+async function walkCloudHybrid(index, api, cid, { onTick = null, ...options } = {}) {
+  const ready = index && typeof index.isExpanded === 'function' && typeof index.status === 'function' && index.status().ready;
+  if (!ready) return { ...(await walkCloud(api, cid, { ...options, onTick })), source: 'api' };
+
+  const maxDirs = options.maxDirs || MAX_DIRS;
+  const maxFiles = options.maxFiles || MAX_FILES;
+  const maxFetch = Math.max(1, toNumber(options.maxFetchDirs, 2000));
+  const files = new Map();
+  const dirs = new Map([['', String(cid)]]);
+  const queue = [{ id: String(cid), prefix: '' }];
+  const batch = [];
+  let truncated = false;
+  let fetched = 0;
+
+  const state = () => (typeof index.status === 'function' ? index.status().state : '');
+  const pushChildren = (items, prefix) => {
+    for (const item of items) {
+      const rel = toRel(prefix, item.name);
+      if (item.isDir) {
+        if (dirs.size >= maxDirs) {
+          truncated = true;
+          continue;
+        }
+        dirs.set(rel, String(item.id));
+        queue.push({ id: String(item.id), prefix: rel });
+      } else {
+        if (files.size >= maxFiles) {
+          truncated = true;
+          continue;
+        }
+        files.set(rel, {
+          id: String(item.id),
+          size: toNumber(item.size),
+          updatedAt: toNumber(item.updatedAt),
+          pickCode: item.pickCode || '',
+        });
+      }
+    }
+  };
+
+  // 一次补 8 个目录（索引的扫描限流允许并发），比一个目录一个 400ms 快得多。
+  const flush = async () => {
+    if (!batch.length) return;
+    const pending = batch.splice(0, batch.length);
+    fetched += pending.length;
+    await Promise.all(
+      pending.map(async ({ id, prefix }) => {
+        let items = [];
+        try {
+          const ok = state() !== 'scanning' && (await index.refreshDir(id));
+          items = ok ? index.childrenOf(id, { offset: 0, limit: 100000 }) || [] : await listAllPages(api, id);
+        } catch {
+          items = await listAllPages(api, id).catch(() => []);
+        }
+        pushChildren(items, prefix);
+      }),
+    );
+    if (onTick) onTick({ dirs: dirs.size, files: files.size, fetched });
+  };
+
+  while (queue.length) {
+    const { id, prefix } = queue.shift();
+    if (index.isExpanded(id)) {
+      pushChildren(index.childrenOf(id, { offset: 0, limit: 100000 }) || [], prefix);
+      if (onTick && queue.length % 200 === 0) onTick({ dirs: dirs.size, files: files.size, fetched });
+      continue;
+    }
+    if (fetched + batch.length >= maxFetch) {
+      truncated = true;
+      continue;
+    }
+    batch.push({ id, prefix });
+    if (batch.length >= 8) await flush();
+  }
+  await flush();
+
+  return { files, dirs, truncated, source: fetched ? 'api' : 'index', fetched };
 }
 
 /** BFS 列出网盘目录（相对同步根）下的全部文件与目录。 */
-async function walkCloud(api, cid, { maxDirs = MAX_DIRS, maxFiles = MAX_FILES } = {}) {
+async function walkCloud(api, cid, { maxDirs = MAX_DIRS, maxFiles = MAX_FILES, onTick = null } = {}) {
   const files = new Map();
   const dirs = new Map([['', String(cid)]]);
   const queue = [{ cid: String(cid), prefix: '' }];
@@ -214,43 +355,30 @@ async function walkCloud(api, cid, { maxDirs = MAX_DIRS, maxFiles = MAX_FILES } 
 
   while (queue.length) {
     const { cid: current, prefix } = queue.shift();
-    let offset = 0;
-    for (;;) {
-      const page = await api.listDir(current, {
-        offset,
-        limit: 1150,
-        order: 'file_name',
-        asc: true,
-      });
-      const items = Array.isArray(page.files) ? page.files : [];
-      for (const item of items) {
-        const rel = toRel(prefix, item.name);
-        if (item.isDir) {
-          if (dirs.size >= maxDirs) {
-            truncated = true;
-            continue;
-          }
-          dirs.set(rel, String(item.id));
-          queue.push({ cid: String(item.id), prefix: rel });
-        } else {
-          if (files.size >= maxFiles) {
-            truncated = true;
-            continue;
-          }
-          files.set(rel, {
-            id: String(item.id),
-            size: toNumber(item.size),
-            updatedAt: toNumber(item.updatedAt),
-            pickCode: item.pickCode || '',
-          });
+    const items = await listAllPages(api, current);
+    for (const item of items) {
+      const rel = toRel(prefix, item.name);
+      if (item.isDir) {
+        if (dirs.size >= maxDirs) {
+          truncated = true;
+          continue;
         }
+        dirs.set(rel, String(item.id));
+        queue.push({ cid: String(item.id), prefix: rel });
+      } else {
+        if (files.size >= maxFiles) {
+          truncated = true;
+          continue;
+        }
+        files.set(rel, {
+          id: String(item.id),
+          size: toNumber(item.size),
+          updatedAt: toNumber(item.updatedAt),
+          pickCode: item.pickCode || '',
+        });
       }
-      offset += items.length;
-      const total = toNumber(page.total, 0);
-      if (!items.length) break;
-      if (total > 0 && offset >= total) break;
-      if (total <= 0 && items.length < 1150) break;
     }
+    if (onTick) onTick({ dirs: dirs.size, files: files.size, fetched: queue.length });
   }
 
   return { files, dirs, truncated };
@@ -399,14 +527,46 @@ function emptyProgress() {
     startedAt: 0,
     sampleAt: 0,
     sampleBytes: 0,
+    scanFiles: 0,
+    scanAt: 0,
+    // 扫描分两段：先本地（scanFiles），再网盘（cloudDirs/cloudFiles）；scanPhase 用来告诉前端现在在哪一段。
+    scanPhase: '',
+    cloudDirs: 0,
+    cloudFiles: 0,
+    planReused: false,
+    // 「按上次对比先开工」的状态：cacheStart=这次是拿缓存起的，verifyState 是后台核对的进度。
+    cacheStart: false,
+    planAt: 0,
+    verifyState: '',
+    verifyDirs: 0,
+    verifyFiles: 0,
+    staleDropped: 0,
   };
+}
+
+/** 对比结果的复用时间窗口：刚预览完就点开始，不必把目录再扫一遍。 */
+const PLAN_CACHE_MS = 3 * 60 * 1000;
+/** 落盘的对比结果能用多久：重启后先按它开跑，再把「真对比」放后台。 */
+const PLAN_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_PLAN_ACTIONS = 5000;
+
+/** 影响对比结果的设置项：变了就不能复用上次的计划。 */
+function planCacheKey(settings = {}) {
+  return JSON.stringify({
+    localDir: settings.localDir || '',
+    cloudCid: settings.cloudCid || '0',
+    direction: settings.direction || 'both',
+    deletePolicy: settings.deletePolicy || 'mirror',
+    excludes: settings.excludes || [],
+    maxFileMB: Number(settings.maxFileMB) || 0,
+  });
 }
 
 /**
  * 多个同步任务的管理器：任务元数据存 tasks.json，每个任务的同步基线存 <id>.state.json。
  */
 class SyncManager {
-  constructor({ dir, getApi, getUploader, downloads, onError, roots, getIndex, getConcurrency } = {}) {
+  constructor({ dir, getApi, getUploader, downloads, onError, roots, getIndex, getConcurrency, autoResumeDelayMs = 3000 } = {}) {
     this.dir = path.resolve(String(dir || 'sync'));
     this.getApi = getApi;
     this.getUploader = getUploader;
@@ -418,6 +578,12 @@ class SyncManager {
     this.tasks = new Map();
     this.loaded = false;
     this.schedTimer = null;
+    // 重启后自动续跑的延迟（测试里会调小）。
+    this.autoResumeDelayMs = Math.max(0, toNumber(autoResumeDelayMs, 3000));
+  }
+
+  log(message) {
+    console.log(`[115drive] sync: ${message}`);
   }
 
   indexFile() {
@@ -426,6 +592,77 @@ class SyncManager {
 
   stateFile(id) {
     return path.join(this.dir, `${id}.state.json`);
+  }
+
+  /** 上次对比的结果（动作清单）：重启后先按它开跑，再在后台核对。 */
+  planFile(id) {
+    return path.join(this.dir, `${id}.plan.json`);
+  }
+
+  async savePlan(task, { actions = [], stats = {}, at = Date.now(), cursor = 0 } = {}) {
+    const run = async () => {
+      const payload = {
+        version: STATE_VERSION,
+        at,
+        settingsKey: planCacheKey(task.settings),
+        cursor: Number(cursor) || 0,
+        stats: stats || {},
+        actions: (Array.isArray(actions) ? actions : []).slice(0, MAX_PLAN_ACTIONS),
+        truncated: (Array.isArray(actions) ? actions.length : 0) > MAX_PLAN_ACTIONS,
+      };
+      await fsp.mkdir(this.dir, { recursive: true });
+      const tmp = `${this.planFile(task.id)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify(payload), { mode: 0o600 });
+      await fsp.rename(tmp, this.planFile(task.id));
+    };
+    this.planChain = (this.planChain || Promise.resolve()).then(run, run);
+    return this.planChain;
+  }
+
+  async loadPlan(task) {
+    let data;
+    try {
+      const raw = await fsp.readFile(this.planFile(task.id), 'utf8');
+      data = JSON.parse(raw);
+    } catch (err) {
+      if (err.code !== 'ENOENT') this.onError(err);
+      return null;
+    }
+    if (!data || !Array.isArray(data.actions)) return null;
+    if (Number(data.version) !== STATE_VERSION) return null;
+    // 设置改了（换目录/方向/删除策略/排除…）就不认旧计划。
+    if (String(data.settingsKey || '') !== planCacheKey(task.settings)) return null;
+    if (Date.now() - (Number(data.at) || 0) > PLAN_TTL_MS) return null;
+    return data;
+  }
+
+  /** 缓存里的一条动作在真跑之前先核一遍：文件被删/被改、网盘记录没了，就丢掉。 */
+  async verifyCachedAction(task, action) {
+    if (!action || !action.rel) return false;
+    const settings = task.settings;
+    if (action.type === 'upload') {
+      const full = path.join(settings.localDir, ...String(action.rel).split('/'));
+      const st = await fsp.stat(full).catch(() => null);
+      if (!st || !st.isFile()) return false;
+      if (Number(action.size) && st.size !== Number(action.size)) return false;
+      if (Number(action.mtime) && Math.abs(Math.round(st.mtimeMs) - Number(action.mtime)) > 2000) return false;
+      return true;
+    }
+    if (action.type === 'download') {
+      const idx = this.getIndex();
+      const node = idx && typeof idx.node === 'function' ? idx.node(action.id) : null;
+      if (node && !node.isDir && (!action.size || Number(node.size) === Number(action.size))) return true;
+      const api = this.getApi();
+      if (!api || typeof api.getFileInfo !== 'function') return Boolean(node);
+      try {
+        const info = (await api.getFileInfo(action.id))[0];
+        if (!info) return false;
+        return !action.size || Number(info.size) === Number(action.size);
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** 新建任务：id 稳定、目录必须在白名单里。 */
@@ -455,6 +692,9 @@ class SyncManager {
     const movedDir = merged.localDir !== task.settings.localDir;
     task.settings = merged;
     if (movedDir) task.state = new Map();
+    // 设置改了，上次的对比结果不再算数（内存缓存 + 磁盘计划都清掉）。
+    task.planCache = null;
+    fsp.rm(this.planFile(task.id), { force: true }).catch(() => {});
     this.scheduleNext(task);
     this.persist(task).catch((err) => this.onError(err));
     return this.view(task);
@@ -466,6 +706,7 @@ class SyncManager {
     if (task.timer) clearTimeout(task.timer);
     this.tasks.delete(String(id));
     await fsp.rm(this.stateFile(task.id), { force: true }).catch(() => {});
+    await fsp.rm(this.planFile(task.id), { force: true }).catch(() => {});
     await this.saveIndex();
     return true;
   }
@@ -500,11 +741,20 @@ class SyncManager {
       cancelled: false,
       paused: false,
       saveTimer: null,
+      // 按上次对比先开工时用到的运行时状态。
+      queue: [],
+      deferred: [],
+      executed: new Set(),
+      actionKey: null,
+      comparing: false,
+      compareDone: false,
+      comparePromise: null,
     };
   }
 
   async load() {
     this.loaded = true;
+    const resumeLater = [];
     try {
       const raw = await fsp.readFile(this.indexFile(), 'utf8');
       const data = JSON.parse(raw);
@@ -518,12 +768,44 @@ class SyncManager {
         task.paused = Boolean(item.paused);
         this.tasks.set(task.id, task);
         await this.loadState(task);
+        // 停机时还在同步 / 定时已经到点：重启后自动接着跑（暂停中的不算）。
+        const wasRunning = Boolean(item.running);
+        const overdue = toNumber(item.nextRunAt) > 0 && toNumber(item.nextRunAt) <= Date.now();
+        if (!task.paused && settings.enabled && settings.localDir && (wasRunning || overdue)) {
+          resumeLater.push({ task, wasRunning });
+        }
       }
     } catch (err) {
       if (err.code !== 'ENOENT') this.onError(err);
     }
     for (const task of this.tasks.values()) this.scheduleNext(task);
+    for (const [index, entry] of resumeLater.entries()) {
+      // 错开一点启动，避免几个任务同时扫盘把机器压住。
+      const timer = setTimeout(() => {
+        if (entry.task.paused || entry.task.status === 'running') return;
+        this.log(
+          `重启后自动接着同步：${entry.task.settings.name || entry.task.id}（${entry.wasRunning ? '停机时正在同步' : '定时已到点'}）`,
+        );
+        this.resume(entry.task.id).catch((err) => this.onError(err));
+      }, this.autoResumeDelayMs + index * 1500);
+      if (timer.unref) timer.unref();
+    }
     return this;
+  }
+
+  /** 停机前刷盘：任务索引（含「正在运行」标记）先落盘，再写基线。 */
+  async flush() {
+    this.stopScheduler();
+    await this.saveIndex().catch((err) => this.onError(err));
+    for (const task of this.tasks.values()) {
+      await this.saveState(task).catch((err) => this.onError(err));
+      if (task.status === 'running') {
+        await this.savePlan(task, {
+          actions: [...(task.queue || []), ...(task.deferred || [])],
+          stats: task.lastSummary || {},
+        }).catch(() => {});
+      }
+    }
   }
 
   async loadState(task) {
@@ -555,6 +837,10 @@ class SyncManager {
           lastRunAt: task.lastRunAt,
           lastSummary: task.lastSummary,
           paused: Boolean(task.paused),
+          // 记下「停机那一刻是不是还在同步」：升级/重启后要自动接着跑，
+          // 不能让用户每次都手动点「开始」（以前就是这样，用户体感像是任务被取消了）。
+          running: task.status === 'running',
+          nextRunAt: toNumber(task.nextRunAt),
         })),
       };
       await fsp.mkdir(this.dir, { recursive: true });
@@ -643,16 +929,26 @@ class SyncManager {
     return [...this.tasks.values()].filter((task) => task.status === 'running').length;
   }
 
-  /** 只算差异，不落盘、不写基线。 */
-  async plan(id) {
-    const task = this.get(id);
-    if (!task) throw Object.assign(new Error('同步任务不存在'), { status: 404, code: 'TASK_NOT_FOUND' });
+  /**
+   * 真正扫一遍：本地目录 + 网盘（索引优先）。
+   * hooks 只负责报进度，不碰 task.progress —— 后台核对要用「影子进度」，不能覆盖前台的数字。
+   */
+  async computePlan(task, hooks = {}) {
     const settings = task.settings;
     if (!settings.localDir) {
       throw Object.assign(new Error('任务还没有选择本地目录'), { status: 400, code: 'NO_LOCAL_DIR' });
     }
-    const local = await walkLocal(settings.localDir, { excludes: settings.excludes });
-    const cloud = await walkCloudHybrid(this.getIndex(), this.getApi(), settings.cloudCid || '0');
+    const onLocal = typeof hooks.onLocal === 'function' ? hooks.onLocal : () => {};
+    const onCloud = typeof hooks.onCloud === 'function' ? hooks.onCloud : () => {};
+    onLocal(0);
+    const local = await walkLocal(settings.localDir, {
+      excludes: settings.excludes,
+      onTick: (count) => onLocal(count),
+    });
+    onCloud({ dirs: 0, files: 0 });
+    const cloud = await walkCloudHybrid(this.getIndex(), this.getApi(), settings.cloudCid || '0', {
+      onTick: ({ dirs, files }) => onCloud({ dirs, files }),
+    });
     if (!task.state.size) {
       // 首次同步没有基线：把“两边都有且大小一致”的文件记为已同步，避免误判成新增
       for (const [rel, L] of local.files) {
@@ -703,7 +999,141 @@ class SyncManager {
     };
   }
 
-  async run(id, { dryRun = false } = {}) {
+  /** 只算差异，不落盘、不写基线。 */
+  async plan(id) {
+    const task = this.get(id);
+    if (!task) throw Object.assign(new Error('同步任务不存在'), { status: 404, code: 'TASK_NOT_FOUND' });
+    // 让前端能看到「正在扫描」而不是干等一个空白的「准备中」：扫描过程中刷新已读文件数。
+    task.progress.phase = 'planning';
+    task.progress.scanFiles = 0;
+    task.progress.cloudDirs = 0;
+    task.progress.cloudFiles = 0;
+    task.progress.scanAt = Date.now();
+    // 网盘侧也报进度：本地扫完后如果还要补目录，前端就不会一直停在同一个数字上。
+    const view = await this.computePlan(task, {
+      onLocal: (count) => {
+        task.progress.scanFiles = count;
+        task.progress.scanAt = Date.now();
+      },
+      onCloud: ({ dirs, files }) => {
+        task.progress.scanPhase = 'cloud';
+        task.progress.scanFiles = task.progress.scanFiles || 0;
+        task.progress.cloudDirs = Number(dirs) || 0;
+        task.progress.cloudFiles = Number(files) || 0;
+        task.progress.scanAt = Date.now();
+      },
+    });
+    task.progress.scanPhase = '';
+    // 缓存一份「刚算出来的对比结果」：用户点完「预览」马上点「开始」时，
+    // 不必把整个目录再扫一遍（以前开始后又要重新「准备中」，就是这个原因）。
+    const key = planCacheKey(task.settings);
+    task.planCache = { at: Date.now(), key, result: view };
+    task.progress.phase = 'idle';
+    task.progress.planAt = Date.now();
+    // 同时落盘：应用重启后先按这份结果开工，再在后台核对（用户不用干等对比）。
+    await this.savePlan(task, { actions: view.actions, stats: view.stats }).catch((err) => this.onError(err));
+    return view;
+  }
+
+  /**
+   * 后台真对比：用户已经在跑缓存里的动作了，这里重新扫一遍（索引优先），
+   * 把新增的追加进队列、失效的撤掉、删除动作在确认后放行。
+   */
+  startBackgroundCompare(task) {
+    if (task.comparing) return task.comparing;
+    task.comparing = true;
+    task.compareDone = false;
+    task.progress.verifyState = 'running';
+    task.progress.verifyDirs = 0;
+    task.progress.verifyFiles = 0;
+    const runner = (async () => {
+      try {
+        const fresh = await this.computePlan(task, {
+          onLocal: (count) => {
+            task.progress.verifyFiles = Number(count) || 0;
+          },
+          onCloud: ({ dirs, files }) => {
+            task.progress.verifyDirs = Number(dirs) || 0;
+            task.progress.verifyFiles = Number(files) || 0;
+          },
+        });
+        if (task.cancelled) {
+          task.progress.verifyState = 'cancelled';
+          return;
+        }
+        task.compareDone = true;
+        task.progress.verifyState = 'done';
+        this.log(
+          `后台核对完成：${task.settings.name || task.id}（本地 ${fresh.localFiles} / 网盘 ${fresh.cloudFiles} 个文件，` +
+            `待处理 ${fresh.actions.length} 条）`,
+        );
+        task.planCache = { at: Date.now(), key: planCacheKey(task.settings), result: fresh };
+        this.mergePlan(task, fresh);
+        this.releaseDeferred(task, fresh);
+        await this.savePlan(task, {
+          actions: [...(task.queue || []), ...(task.deferred || [])],
+          stats: fresh.stats,
+        }).catch((err) => this.onError(err));
+      } catch (err) {
+        task.compareDone = true;
+        task.progress.verifyState = 'error';
+        // 核对失败就别冒险删东西了：延后的删除直接丢弃，等下一轮。
+        task.deferred = [];
+        this.onError(err);
+      } finally {
+        task.comparing = false;
+      }
+    })();
+    task.comparePromise = runner;
+    return runner;
+  }
+
+  /** 后台核对的结果并进正在跑的队列：失效的撤掉，新发现的追加。 */
+  mergePlan(task, fresh) {
+    if (task.status !== 'running') return;
+    const list = Array.isArray(fresh && fresh.actions) ? fresh.actions : [];
+    const keyOf = task.actionKey || ((action) => `${action.type}|${action.rel}`);
+    const freshKeys = new Set(list.map(keyOf));
+    const kept = [];
+    for (const action of task.queue || []) {
+      if (freshKeys.has(keyOf(action))) kept.push(action);
+      else task.progress.staleDropped += 1;
+    }
+    task.queue = kept;
+    const queued = new Set(kept.map(keyOf));
+    for (const action of list) {
+      const key = keyOf(action);
+      if (task.executed.has(key) || queued.has(key)) continue;
+      if (action.type === 'deleteLocal' || action.type === 'deleteCloud') {
+        task.deferred.push(action);
+        continue;
+      }
+      task.queue.push(action);
+      queued.add(key);
+      task.progress.totalBytes += Number(action.size) || 0;
+    }
+    task.progress.total = task.progress.done + task.queue.length + (task.deferred || []).length;
+  }
+
+  /** 后台核对确认后，才把缓存里压着的删除动作放出来。 */
+  releaseDeferred(task, fresh) {
+    const deferred = Array.isArray(task.deferred) ? task.deferred : [];
+    task.deferred = [];
+    if (!deferred.length) return;
+    const keyOf = task.actionKey || ((action) => `${action.type}|${action.rel}`);
+    const list = Array.isArray(fresh && fresh.actions) ? fresh.actions : [];
+    const freshKeys = new Set(list.map(keyOf));
+    for (const action of deferred) {
+      if (!freshKeys.has(keyOf(action))) {
+        task.progress.staleDropped += 1;
+        continue;
+      }
+      task.queue.push(action);
+    }
+    task.progress.total = task.progress.done + task.queue.length;
+  }
+
+  async run(id, { dryRun = false, reusePlan = true } = {}) {
     const task = this.get(id);
     if (!task) throw Object.assign(new Error('同步任务不存在'), { status: 404, code: 'TASK_NOT_FOUND' });
     if (task.status === 'running') {
@@ -717,8 +1147,37 @@ class SyncManager {
 
     task.running = (async () => {
       let result;
+      let cacheStart = false;
       try {
-        result = await this.plan(task.id);
+        // 刚「预览」过就点「开始」：直接复用那份对比结果，不再扫第二遍。
+        const cache = task.planCache;
+        const key = planCacheKey(task.settings);
+        const fresh =
+          reusePlan &&
+          cache &&
+          cache.key === key &&
+          Date.now() - cache.at <= PLAN_CACHE_MS &&
+          Array.isArray(cache.result && cache.result.actions);
+        if (fresh) {
+          result = cache.result;
+          task.progress.planReused = true;
+        } else if (!dryRun) {
+          // 重启 / 升级后：先按上次落盘的对比结果开工，真对比放后台。
+          const saved = reusePlan ? await this.loadPlan(task) : null;
+          if (saved) {
+            cacheStart = true;
+            task.progress.cacheStart = true;
+            task.progress.planAt = Number(saved.at) || 0;
+            result = { actions: saved.actions || [], stats: saved.stats || {}, settings: task.settings };
+            this.startBackgroundCompare(task);
+          } else {
+            result = await this.plan(task.id);
+            task.progress.planReused = false;
+          }
+        } else {
+          result = await this.plan(task.id);
+          task.progress.planReused = false;
+        }
       } catch (err) {
         task.status = 'error';
         task.error = err && err.message ? err.message : String(err);
@@ -726,9 +1185,25 @@ class SyncManager {
         throw err;
       }
 
-      const { actions, stats, settings } = result;
-      task.progress.total = actions.length;
-      task.progress.totalBytes = actions.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
+      const { stats, settings } = result;
+      const planned = Array.isArray(result.actions) ? result.actions : [];
+      // 缓存开工时，删除动作一律压后：等后台真对比确认「它确实该删」再执行，
+      // 免得拿几小时前的旧清单把文件删了。
+      task.executed = new Set();
+      task.queue = [];
+      task.deferred = [];
+      for (const action of planned) {
+        if (!action || !action.rel) continue;
+        if (cacheStart && (action.type === 'deleteLocal' || action.type === 'deleteCloud')) {
+          task.deferred.push(action);
+          continue;
+        }
+        task.queue.push(action);
+      }
+      const actionKey = (action) => `${action.type}|${action.rel}`;
+      task.actionKey = actionKey;
+      task.progress.total = planned.length;
+      task.progress.totalBytes = planned.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
       task.progress.startedAt = Date.now();
       task.progress.sampleAt = task.progress.startedAt;
       task.progress.sampleBytes = 0;
@@ -834,12 +1309,37 @@ class SyncManager {
           }
         };
 
-        const queue = [...actions];
-        // 并发统一走「风控保护 → 同时下载」（没有全局值时才用任务自己的）
-    const globalLimit = Number(this.getConcurrency()) || 0;
-    const workers = Array.from({ length: Math.max(1, Math.min(4, globalLimit || settings.concurrency)) }, async () => {
+        // 队列是动态的：后台核对发现新动作会往里追加，失效的会被撤掉。
+        const nextAction = async () => {
           for (;;) {
-            const action = queue.shift();
+            if (task.cancelled) return null;
+            while (task.queue.length) {
+              const action = task.queue.shift();
+              if (!action) continue;
+              const key = task.actionKey ? task.actionKey(action) : `${action.type}|${action.rel}`;
+              if (task.executed.has(key)) continue;
+              // 缓存开工：动手前先确认这条动作现在还成立。
+              if (cacheStart && !(await this.verifyCachedAction(task, action).catch(() => false))) {
+                task.progress.staleDropped += 1;
+                continue;
+              }
+              task.executed.add(key);
+              return action;
+            }
+            // 队列见底：后台还在核对 / 还有延后的删除没放开，就等一会儿再拿。
+            if (task.comparing || (task.deferred && task.deferred.length)) {
+              await new Promise((resolve) => setTimeout(resolve, 300));
+              continue;
+            }
+            return null;
+          }
+        };
+
+        // 并发统一走「风控保护 → 同时下载」（没有全局值时才用任务自己的）
+        const globalLimit = Number(this.getConcurrency()) || 0;
+        const workers = Array.from({ length: Math.max(1, Math.min(4, globalLimit || settings.concurrency)) }, async () => {
+          for (;;) {
+            const action = await nextAction();
             if (!action) return;
             await runAction(action);
           }
@@ -857,15 +1357,26 @@ class SyncManager {
       }
 
       task.lastRunAt = Date.now();
-      task.lastSummary = { ...stats, actions: actions.length, dryRun, at: task.lastRunAt };
+      task.lastSummary = { ...stats, actions: planned.length, dryRun, at: task.lastRunAt };
       task.progress.phase = task.paused ? 'paused' : task.cancelled ? 'cancelled' : task.error ? 'error' : 'done';
       task.status = 'idle';
       task.cancelled = false;
+      // 跑完这份计划就过期了：下次再点「开始」必须重新对比，不能复用旧结果。
+      task.planCache = null;
       if (!dryRun) {
+        // 把这次的进度落盘：正常收尾就是空清单（下次启动 0 动作直接结束 + 后台核对），
+        // 被打断就带着剩下的动作，重启后接着干。
+        await this.savePlan(task, {
+          actions: [...(task.queue || []), ...(task.deferred || [])],
+          stats: task.lastSummary,
+        }).catch((err) => this.onError(err));
         await this.persist(task).catch((err) => this.onError(err));
         this.scheduleNext(task);
       }
-      return { ok: true, dryRun, stats, actions: actions.slice(0, 200), total: actions.length };
+      task.queue = [];
+      task.deferred = [];
+      task.executed = new Set();
+      return { ok: true, dryRun, stats, actions: planned.slice(0, 200), total: planned.length };
     })();
 
     return task.running;
@@ -899,6 +1410,11 @@ class SyncManager {
     if (task.status === 'running') task.cancelled = true;
     // 立刻落盘：暂停后即使应用重启，也不该把已同步完的文件当成待同步
     await this.persist(task).catch((err) => this.onError(err));
+    // 没跑完的动作也存下来：继续/重启时先接着处理，不用重新对比一遍。
+    await this.savePlan(task, {
+      actions: [...(task.queue || []), ...(task.deferred || [])],
+      stats: task.lastSummary || {},
+    }).catch((err) => this.onError(err));
     await this.saveIndex().catch((err) => this.onError(err));
     this.armTimer();
     return this.view(task);

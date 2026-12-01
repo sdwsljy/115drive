@@ -1,6 +1,6 @@
 {
   "name": "115drive-fnos",
-  "version": "1.0.0",
+  "version": "1.3.3",
   "private": true,
   "description": "115 网盘 · 飞牛（fnOS）客户端：原生 fpk + Node 后端 + 免构建前端",
   "engines": {

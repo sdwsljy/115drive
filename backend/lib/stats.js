@@ -35,13 +35,17 @@ class TransferStats {
       this.loaded = true;
       return this;
     }
-    try {
-      const raw = JSON.parse(await fsp.readFile(this.file, 'utf8'));
-      this.day = typeof raw.day === 'string' ? raw.day : this.day;
-      this.download = { today: num(raw.download && raw.download.today), total: num(raw.download && raw.download.total) };
-      this.upload = { today: num(raw.upload && raw.upload.today), total: num(raw.upload && raw.upload.total) };
-    } catch (err) {
-      if (err.code !== 'ENOENT') this.onError(err);
+    // 主文件读不出来时退到 .bak：升级/断电时宁可回到上一次快照，也不能从 0 开始。
+    for (const file of [this.file, `${this.file}.bak`]) {
+      try {
+        const raw = JSON.parse(await fsp.readFile(file, 'utf8'));
+        this.day = typeof raw.day === 'string' ? raw.day : this.day;
+        this.download = { today: num(raw.download && raw.download.today), total: num(raw.download && raw.download.total) };
+        this.upload = { today: num(raw.upload && raw.upload.today), total: num(raw.upload && raw.upload.total) };
+        break;
+      } catch (err) {
+        if (err.code !== 'ENOENT') this.onError(err);
+      }
     }
     this.loaded = true;
     this.rollover();
@@ -91,9 +95,33 @@ class TransferStats {
   async save() {
     if (!this.file) return;
     await fsp.mkdir(path.dirname(this.file), { recursive: true });
+    // 双保险：写盘前和旧文件比一次。内存里如果是 0（旧版本启动没 load、或加载失败），
+    // 也不能把已经累计的历史覆盖成 0；同一天内「今日」同样只增不减。
+    await this.reconcileFromDisk();
     const tmp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     await fsp.writeFile(tmp, JSON.stringify(this.snapshot()), { mode: 0o600 });
+    // 上一份留成 .bak：主文件写坏时还能退回去。
+    await fsp.rename(this.file, `${this.file}.bak`).catch(() => {});
     await fsp.rename(tmp, this.file);
+  }
+
+  async reconcileFromDisk() {
+    try {
+      const raw = JSON.parse(await fsp.readFile(this.file, 'utf8'));
+      const sameDay = typeof raw.day === 'string' && raw.day === this.day;
+      // 没 load 过说明内存里的数字只是本次启动后的增量：磁盘值当基数，加上增量。
+      const additive = !this.loaded;
+      for (const kind of ['download', 'upload']) {
+        const old = raw[kind] || {};
+        this[kind].total = additive ? num(old.total) + this[kind].total : Math.max(this[kind].total, num(old.total));
+        if (sameDay) {
+          this[kind].today = additive ? num(old.today) + this[kind].today : Math.max(this[kind].today, num(old.today));
+        }
+      }
+      this.loaded = true;
+    } catch {
+      // 没有历史文件 / 读坏了：按内存里的值写，交给 .bak 兜底。
+    }
   }
 
   stop() {

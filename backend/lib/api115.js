@@ -381,6 +381,19 @@ class Api115 {
       .join('; ');
   }
 
+  /** 诊断用：只回「哪些 cookie 键有值」与脱敏 UID，绝不下发 cookie 本身。 */
+  cookieInfo() {
+    const uid = String(this.cookie.UID || '');
+    return {
+      uid: Boolean(uid),
+      cid: Boolean(this.cookie.CID),
+      seid: Boolean(this.cookie.SEID),
+      kid: Boolean(this.cookie.KID),
+      uidMasked: uid ? `${uid.slice(0, 3)}***${uid.slice(-2)}` : '',
+      keys: COOKIE_KEYS.filter((k) => this.cookie[k]),
+    };
+  }
+
   setCookie(cookie) {
     this.cookie = parseCookie(cookie);
     // uid/userkey 属于上一个账号，必须一起清掉，否则换号后离线任务会用旧 uid。
@@ -646,6 +659,8 @@ class Api115 {
     const order = opts.order || 'user_ptime';
     const offset = opts.offset || 0;
     const key = `files:${cid}:${order}:${opts.asc ? 1 : 0}:${offset}:${limit}`;
+    // 秒传/新建目录之后要立刻看到变化，不能吃 5 秒缓存。
+    if (opts.refresh) this.cache.delete(key);
     return this.cached(key, 5000, async () => {
       const json = await this.call(`${BASE.web}/files`, {
         query: {
@@ -712,7 +727,17 @@ class Api115 {
         query: { file_id: fileId, _: Date.now() },
       });
       const list = Array.isArray(json.data) ? json.data : [];
-      return list.map(normalizeFile).filter(Boolean);
+      return list
+        .map((raw) => {
+          const file = normalizeFile(raw);
+          if (!file) return null;
+          // 父目录链（根 -> 直接父级）：快速转存要按原路径在辅助账号里建同样的目录。
+          file.paths = Array.isArray(raw.paths)
+            ? raw.paths.map((p) => ({ id: String(p.file_id), name: p.file_name }))
+            : [];
+          return file;
+        })
+        .filter(Boolean);
     });
   }
 
@@ -906,6 +931,15 @@ class Api115 {
           if (err && (err.status === 401 || err.code === 401)) throw err;
         }
       }
+      const loginExpired = errors.length > 0 && errors.every((item) => /请重新登录|登录超时|登录已失效|未登录/.test(item));
+      if (loginExpired) {
+        throw new ApiError(
+          '115 登录状态已失效（换链接口要求重新登录）。到「设置 → 账号」退出登录后重新扫码/粘 Cookie，' +
+            '已中断的任务点「继续」即可；若刚登录还是这样，请把 /api/diag/login 的返回发给开发者。' +
+            `（${errors.join('；')}）`,
+          { status: 401, code: 'LOGIN_EXPIRED' },
+        );
+      }
       throw new ApiError(`无法获取下载地址（${errors.join('；')}）`, {
         status: lastStatus === 403 ? 403 : 502,
         code: 'LINK_FAILED',
@@ -1071,6 +1105,68 @@ class Api115 {
         files,
       };
     });
+  }
+
+  /**
+   * 建分享（辅助账号功能的转存通道）。
+   *
+   * `POST /share/send`，表单 `file_ids` 用逗号拼；返回 `data.share_code`。
+   * 115 对疑似违规的内容会拒建分享，这时 `send()` 会把 `state:false` 抛成 ApiError。
+   */
+  async shareSend(fileIds) {
+    const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).map((v) => String(v || '')).filter(Boolean);
+    if (!ids.length) throw Object.assign(new Error('没有可分享的文件'), { status: 400 });
+    const json = await this.call(`${BASE.web}/share/send`, {
+      method: 'POST',
+      form: { file_ids: ids.join(','), is_asc: 1, order: 'file_name', ignore_warn: 1 },
+      serial: true,
+    });
+    const data = json.data || {};
+    const shareCode = String(data.share_code || data.shareCode || '');
+    if (!shareCode) {
+      throw Object.assign(new Error(`建分享失败：${json.error || json.msg || '没有返回分享码'}`), {
+        code: 'SHARE_CREATE_FAILED',
+      });
+    }
+    this.invalidate(['share:']);
+    return { shareCode, shareTitle: String(data.share_title || '') };
+  }
+
+  /**
+   * 转存分享到自己网盘的某个目录。
+   *
+   * 注意：**115 这个接口不返回新文件 id**，只回接收结果；调用方必须轮询目标目录、
+   * 按「文件名 + 大小」认领新文件（同名会变成 `xxx(1).ext`）。
+   */
+  async shareReceive({ shareCode, receiveCode = '', fileIds, cid = '0' }) {
+    const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).map((v) => String(v || '')).filter(Boolean);
+    if (!shareCode || !ids.length) {
+      throw Object.assign(new Error('转存参数不完整（share_code / file_id）'), { status: 400 });
+    }
+    const json = await this.call(`${BASE.web}/share/receive`, {
+      method: 'POST',
+      form: {
+        share_code: String(shareCode),
+        receive_code: String(receiveCode || ''),
+        file_id: ids.join(','),
+        cid: String(cid || '0'),
+      },
+      serial: true,
+    });
+    this.invalidate(['files:', 'dir:']);
+    return json.data || {};
+  }
+
+  /** 取消自己建的分享（转存完就撤掉，别留在分享列表里）。 */
+  async shareCancel(shareCode) {
+    if (!shareCode) return false;
+    await this.call(`${BASE.web}/share/updateshare`, {
+      method: 'POST',
+      form: { share_code: String(shareCode), action: 'cancel' },
+      serial: true,
+    });
+    this.invalidate(['share:']);
+    return true;
   }
 
   /**

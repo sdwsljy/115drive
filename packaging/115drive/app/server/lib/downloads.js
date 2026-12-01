@@ -48,15 +48,34 @@ function sanitizeName(name) {
   return base.slice(0, 180) || 'download';
 }
 
-/** 目标目录下挑一个不冲突的文件名。 */
-async function uniquePath(dir, name) {
+/** 目标目录下挑一个不冲突的文件名。
+ *
+ * 规则很简单：**文件名必须和网盘里那个文件的名字完全一致**。
+ * 所以同名文件一律用原名（覆盖旧的），绝不自动加「名字 (1)」；
+ * 只有「同名的是一个目录、没法覆盖」时才退到「名字 (1)」。
+ *
+ * 注：`expectedSize` 现在不再影响是否覆盖（老版本会「同大小才覆盖」，结果重新下载
+ * 一个被 115 改过名的文件时会多出一份 `名字 (1).mkv`），保留形参只为兼容调用方。
+ */
+async function uniquePath(dir, name, expectedSize = 0) {
   const safe = sanitizeName(name);
   const ext = path.extname(safe);
   const stem = ext ? safe.slice(0, -ext.length) : safe;
-  for (let i = 0; i < 500; i += 1) {
-    const candidate = path.join(dir, i ? `${stem} (${i})${ext}` : safe);
+  const first = path.join(dir, safe);
+  let stat = null;
+  try {
+    stat = await fsp.stat(first);
+  } catch {
+    return first;
+  }
+  if (!stat.isDirectory()) {
+    // 同名文件（不管大小）：直接用原名覆盖，保证「最后的名字 = 网盘里的名字」。
+    return first;
+  }
+  for (let i = 1; i < 500; i += 1) {
+    const candidate = path.join(dir, `${stem} (${i})${ext}`);
     try {
-      await fsp.access(candidate);
+      await fsp.stat(candidate);
     } catch {
       return candidate;
     }
@@ -67,6 +86,16 @@ async function uniquePath(dir, name) {
 function toNumber(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 115 的「登录失效」是换链接口返回的业务错误，不是 HTTP 401，所以只能按文案判断。
+ * 这类失败重试没用，必须让用户重新登录。
+ */
+function isLoginError(err) {
+  if (!err) return false;
+  if (err.code === 'LOGIN_EXPIRED' || err.status === 401) return true;
+  return /请重新登录|登录超时|登录已失效|未登录/.test(String(err.message || ''));
 }
 
 /**
@@ -144,7 +173,7 @@ class DownloadManager {
    * @param {number} [opts.concurrency]
    * @param {(err) => void} [opts.onError]
    */
-  constructor({ dir, cacheDir, stateFile, getApi, concurrency = 3, onError, roots, onTransfer, onLog } = {}) {
+  constructor({ dir, cacheDir, stateFile, getApi, getAccountApi, concurrency = 3, onError, roots, onTransfer, onAccountBytes, onLog, onTaskDone } = {}) {
     this.onLog = typeof onLog === 'function' ? onLog : null;
     this.onTransfer = typeof onTransfer === 'function' ? onTransfer : null;
     this.dir = dir || '';
@@ -152,6 +181,10 @@ class DownloadManager {
     this.cacheDir = cacheDir ? path.resolve(String(cacheDir)) : '';
     this.stateFile = stateFile || '';
     this.getApi = getApi || (() => null);
+    // 多账号：辅助账号的任务用各自账号的客户端换链；拿不到就回退主账号。
+    this.getAccountApi = typeof getAccountApi === 'function' ? getAccountApi : null;
+    this.onAccountBytes = typeof onAccountBytes === 'function' ? onAccountBytes : null;
+    this.onTaskDone = typeof onTaskDone === 'function' ? onTaskDone : null;
     this.concurrency = clampConcurrency(concurrency);
     // 夜间时段（如 "02:00"）：设置后任务只在此时段之后开始跑。
     this.nightStart = '';
@@ -223,6 +256,8 @@ class DownloadManager {
       mode: String(task.mode || ''),
       segments: toNumber(task.segments) || 0,
       segmentSize: toNumber(task.segmentSize) || 0,
+      accountId: String(task.accountId || 'main'),
+      transferBatch: String(task.transferBatch || ''),
       speed: 0,
       sampleAt: Date.now(),
       sampleBytes: toNumber(task.received),
@@ -270,6 +305,8 @@ class DownloadManager {
       partPath: t.partPath || '',
       segments: toNumber(t.segments) || 0,
       segmentSize: toNumber(t.segmentSize) || 0,
+      accountId: t.accountId || 'main',
+      transferBatch: t.transferBatch || '',
     }));
     this.saveSeq = (this.saveSeq || 0) + 1;
     const tmp = `${this.stateFile}.${process.pid}.${this.saveSeq}.tmp`;
@@ -306,8 +343,8 @@ class DownloadManager {
    * @param {{pickCode?: string, fileId?: string, name?: string, total?: number, dir?: string}} input
    */
   async add(input = {}) {
-    const api = this.getApi();
     let { pickCode = '', fileId = '', name = '', total = 0, dir } = input;
+    const api = this.apiFor({ accountId: input.accountId });
     if (!pickCode && fileId) {
       const files = await api.getFileInfo(String(fileId));
       const file = (files || []).find((f) => String(f.id) === String(fileId)) || (files || [])[0];
@@ -319,6 +356,25 @@ class DownloadManager {
     }
     if (!pickCode) throw Object.assign(new Error('缺少下载码'), { status: 400 });
 
+    // 账号路由：主账号被限速时，server 注入的 beforeAdd 会把任务改成「转存到辅助账号」。
+    // 所有建任务的入口（手动下载、目录同步、离线下载转 NAS）都会经过这里。
+    if (!input.accountId && this.beforeAdd) {
+      try {
+        const routed = await this.beforeAdd({
+          pickCode: String(pickCode),
+          fileId: String(fileId || ''),
+          name: name || String(pickCode),
+          total: toNumber(total),
+          dir: String(dir || this.dir || ''),
+        });
+        if (routed && routed.task) return routed.task;
+        if (routed && routed.accountId) input.accountId = routed.accountId;
+      } catch (err) {
+        this.onError(err);
+      }
+    }
+    const accountId = String(input.accountId || 'main');
+
     const rawDir = String(dir || this.dir || '');
     if (!rawDir) throw Object.assign(new Error('未配置下载目录'), { status: 500 });
     const targetDir = confine(rawDir, this.roots);
@@ -329,7 +385,7 @@ class DownloadManager {
     if (duplicate) return duplicate;
 
     const id = `d${Date.now().toString(36)}${(this.seq += 1)}`;
-    const target = await uniquePath(targetDir, name || pickCode);
+    const target = await uniquePath(targetDir, name || pickCode, toNumber(total));
     const task = {
       id,
       name: sanitizeName(name || path.basename(target)),
@@ -349,6 +405,8 @@ class DownloadManager {
       sampleAt: Date.now(),
       sampleBytes: 0,
       attempts: 0,
+      accountId,
+      transferBatch: String(input.transferBatch || ''),
     };
     this.tasks.set(id, task);
     this.queue.push(id);
@@ -394,7 +452,12 @@ class DownloadManager {
       speed: task.speed || 0,
       status: task.status,
       error: task.error,
+      needLogin: Boolean(task.needLogin),
+      fileId: task.fileId || '',
+      migrated: Boolean(task.migrated),
       pickCode: task.pickCode || '',
+      account: task.accountId || 'main',
+      transferBatch: task.transferBatch || '',
       httpStatus: task.lastHttpStatus || 0,
       httpBody: task.lastHttpBody || '',
       attempts: task.attempts || 0,
@@ -460,12 +523,59 @@ class DownloadManager {
     if (task.status === 'running' || task.status === 'queued') return this.view(task);
     task.status = 'queued';
     task.error = '';
+    task.needLogin = false;
     task.attempts = 0;
     task.finishedAt = 0;
     this.queue.push(task.id);
     this.scheduleSave(0);
     this.pump();
     return this.view(task);
+  }
+
+  /**
+   * 限速换账号：把正在下的任务切到辅助账号的 pickCode 上继续。
+   *
+   * 关键点：文件内容一样，所以不用重下——先 cancel（flush 落盘），再换 pickCode/accountId，
+   * 重新排回队列；runSingle 起手就按磁盘上的 .part 大小接着下。
+   */
+  async migrate(id, { pickCode, accountId, transferBatch = '' } = {}) {
+    const task = this.tasks.get(String(id));
+    if (!task) return null;
+    if (!pickCode || !accountId) return this.view(task);
+    if (task.status === 'done') return this.view(task);
+    const before = task.accountId || 'main';
+    await this.cancel(String(id));
+    const fresh = this.tasks.get(String(id));
+    if (!fresh) return null;
+    fresh.pickCode = String(pickCode);
+    fresh.accountId = String(accountId);
+    fresh.cookie = '';
+    fresh.ua = '';
+    fresh.attempts = 0;
+    fresh.error = '';
+    fresh.needLogin = false;
+    fresh.finishedAt = 0;
+    fresh.migrated = true;
+    fresh.migratedFrom = before;
+    if (transferBatch) fresh.transferBatch = String(transferBatch);
+    fresh.status = 'queued';
+    if (!this.queue.includes(fresh.id)) this.queue.push(fresh.id);
+    this.scheduleSave(0);
+    this.pump();
+    return this.view(fresh);
+  }
+
+  /** 重新登录后调用：把因登录失效失败的任务自动排回队列，返回重排数量。 */
+  retryLoginFailed() {
+    let n = 0;
+    for (const task of [...this.tasks.values()]) {
+      if (!task.needLogin) continue;
+      if (task.status !== 'error' && task.status !== 'interrupted') continue;
+      this.retry(task.id);
+      n += 1;
+    }
+    if (n) console.log(`[115drive] downloads: 重新登录后自动重试 ${n} 个任务`);
+    return n;
   }
 
   /** 删除任务记录；unlink 时顺带删掉未完成的 .part。 */
@@ -591,6 +701,11 @@ class DownloadManager {
         .catch((err) => this.onError(err))
         .finally(() => {
           this.running -= 1;
+          try {
+            if (this.onTaskDone) this.onTaskDone(this.view(task));
+          } catch (err) {
+            this.onError(err);
+          }
           this.pump();
         });
     }
@@ -636,7 +751,7 @@ class DownloadManager {
   }
 
   async run(task) {
-    const api = this.getApi();
+    const api = this.apiFor(task);
     task.status = 'running';
     task.error = '';
     task.sampleAt = Date.now();
@@ -703,13 +818,23 @@ class DownloadManager {
     await this.runSingle(task, partPath);
   }
 
-  /** 记一次真实传输的字节数（含重试与失败前已传的部分）。 */
-  recordWire(kind, bytes) {
-    if (!this.onTransfer) return;
+  /** 任务用哪个账号的客户端：辅助账号走账号池，主账号走 server 注入的实例。 */
+  apiFor(task) {
+    const accountId = String((task && task.accountId) || 'main');
+    if (accountId !== 'main' && this.getAccountApi) {
+      const api = this.getAccountApi(accountId);
+      if (api) return api;
+    }
+    return this.getApi();
+  }
+
+  /** 记一次真实传输的字节数（含重试与失败前已传的部分），同时记到账号头上。 */
+  recordWire(kind, bytes, accountId = 'main') {
     const size = Number(bytes) || 0;
     if (size <= 0) return;
     try {
-      this.onTransfer(kind, size);
+      if (this.onAccountBytes) this.onAccountBytes(String(accountId || 'main'), kind, size);
+      if (this.onTransfer) this.onTransfer(kind, size);
     } catch (err) {
       console.error('[115drive] 记录流量失败：' + (err && err.message ? err.message : err));
     }
@@ -721,6 +846,9 @@ class DownloadManager {
    */
   async moveIntoPlace(task, partPath) {
     await fsp.mkdir(path.dirname(task.target), { recursive: true });
+    // 目标同名文件先删掉：rename / copyFile 在 Windows 与部分网络盘上不保证能覆盖，
+    // 而这里的规则是「文件名和网盘里的一模一样」，所以必须覆盖而不是绕开。
+    await fsp.unlink(task.target).catch(() => {});
     let lastErr = null;
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -742,6 +870,7 @@ class DownloadManager {
         } else {
           lastErr = err;
           console.error(`[115drive] 移动到下载目录失败（第 ${attempt} 次）：${task.target} -> ${err.message}`);
+          await fsp.unlink(task.target).catch(() => {});
           await new Promise((r) => setTimeout(r, 300));
           continue;
         }
@@ -803,13 +932,18 @@ class DownloadManager {
       return;
     }
     task.status = 'error';
-    task.error = err.message || String(err);
+    task.needLogin = isLoginError(err);
+    task.error = task.needLogin
+      ? '115 登录状态已失效：请到「设置 → 账号」退出后重新登录，再点「继续」（已下载的部分会接着下）'
+      : err.message || String(err);
     // 写进 115drive.log，用户从应用中心下载日志时能看到具体原因。
-    console.error(`[115drive] download failed: ${task.name} -> ${task.error} (http=${task.lastHttpStatus || 0})`);
+    console.error(
+      `[115drive] download failed: ${task.name} -> ${task.error} (code=${(err && err.code) || '-'}, http=${task.lastHttpStatus || 0})`,
+    );
   }
 
   async runSingle(task, partPath) {
-    const api = this.getApi();
+    const api = this.apiFor(task);
     // 断点续传：以磁盘上 .part 的实际大小为准。每次尝试都重新取，
     // 不能用 task.received —— 它统计的是写入缓冲区的字节，暂停时可能还没落盘。
     let start = await this.diskSize(partPath);
@@ -823,10 +957,30 @@ class DownloadManager {
         task.ua = info.ua || '';
         // 换链响应里 Set-Cookie 下发的 CDN Cookie（900 秒），缺它 CDN 回 403。
         task.cookie = info.cookie || '';
+
+        // 本地已经确认和远端一样大：不用再发 Range（发了就是 416）。
+        if (task.remoteSize > 0 && start >= task.remoteSize) break;
         const ok = await this.transfer(task, info.url, partPath, start);
         if (ok) break;
         // 失败多半是直链过期：重新换链后从「已经落盘的字节」续传。
         start = await this.diskSize(partPath);
+        if (task.rangeRejected) {
+          task.rangeRejected = false;
+          if (task.remoteSize > 0) {
+            // 416 告诉我们远端对象只有 remoteSize 字节，本地 .part 比它大：多出来的是
+            // 上次迁移/中断留下的脏尾巴，截掉就是完整文件，不用重下。
+            await fsp.truncate(partPath, task.remoteSize).catch(() => {});
+            task.total = task.remoteSize;
+            start = task.remoteSize;
+            task.received = start;
+            if (start >= task.total) break;
+          } else {
+            // 远端大小未知：只能从头再来。
+            await fsp.truncate(partPath, 0).catch(() => {});
+            start = 0;
+            task.received = 0;
+          }
+        }
         task.received = start;
         if (task.status !== 'running') return;
       }
@@ -907,7 +1061,7 @@ class DownloadManager {
           // 直链是用某个 UA 换出来的，下载时用同一个更稳（CDN 会校验签发时的 UA）。
           'User-Agent': task.ua || UA.desktop,
           // 必须是「登录 Cookie + 换链下发的 CDN Cookie」，只带登录 Cookie 会被 CDN 403。
-          Cookie: task.cookie || this.getApi().cookieHeader || '',
+          Cookie: task.cookie || this.apiFor(task).cookieHeader || '',
           Referer: 'https://115.com/',
         };
         if (start > 0) headers.Range = `bytes=${start}-`;
@@ -925,6 +1079,21 @@ class DownloadManager {
             if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
               res.resume();
               follow(new URL(res.headers.location, target).toString(), redirects + 1);
+              return;
+            }
+            // 416 = 这个 Range 服务端不接受（本地 .part 比远端对象还大、或对象换了）。
+            // 不能直接判失败：把远端真实大小记下来，交给 runSingle 对齐后重下。
+            if (res.statusCode === 416) {
+              task.lastHttpStatus = 416;
+              task.rangeRejected = true;
+              const range = /bytes\s+\*\/(\d+)/i.exec(String(res.headers['content-range'] || ''));
+              if (range) task.remoteSize = toNumber(range[1]);
+              res.resume();
+              res.on('end', () => {
+                const m = /<ActualObjectSize>(\d+)<\/ActualObjectSize>/i.exec(String(task.lastHttpBody || ''));
+                if (m) task.remoteSize = toNumber(m[1]);
+              });
+              done(false);
               return;
             }
             if (res.statusCode !== 200 && res.statusCode !== 206) {
@@ -974,7 +1143,7 @@ class DownloadManager {
                 if (!piece.length) return;
                 beat();
                 task.received += piece.length;
-                this.recordWire('download', piece.length);
+                this.recordWire('download', piece.length, task.accountId);
                 out.write(piece);
               });
               res.on('end', () => out.end());
@@ -982,7 +1151,7 @@ class DownloadManager {
               res.on('data', (chunk) => {
                 beat();
                 task.received += chunk.length;
-                this.recordWire('download', chunk.length);
+                this.recordWire('download', chunk.length, task.accountId);
               });
               res.pipe(out);
             }
@@ -1035,7 +1204,7 @@ class DownloadManager {
    * - 下载完校验总字节数，对不上也退回单连接（宁可慢，不要坏文件）。
    */
   async runSegmented(task, partPath, count, parallel = count) {
-    const api = this.getApi();
+    const api = this.apiFor(task);
     const total = toNumber(task.total, 0);
     if (!total) return 'fallback';
 
@@ -1143,7 +1312,7 @@ class DownloadManager {
       const lib = parsed.protocol === 'http:' ? http : https;
       const headers = {
         'User-Agent': task.ua || UA.desktop,
-        Cookie: task.cookie || this.getApi().cookieHeader || '',
+        Cookie: task.cookie || this.apiFor(task).cookieHeader || '',
         Referer: 'https://115.com/',
         Range: `bytes=${seg.from + seg.done}-${seg.to}`,
       };
@@ -1183,7 +1352,7 @@ class DownloadManager {
             }
             seg.done += chunk.length;
             onBytes(chunk.length);
-            this.recordWire('download', chunk.length);
+            this.recordWire('download', chunk.length, task.accountId);
           });
           res.pipe(out);
           out.on('finish', () => resolve(true));

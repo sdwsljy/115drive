@@ -57,10 +57,11 @@ class DriveIndex {
    * @param {string} opts.dir           存放索引文件的目录
    * @param {() => object} opts.getApi  返回当前 Api115
    */
-  constructor({ dir, getApi, onError, limits } = {}) {
+  constructor({ dir, getApi, onError, onLog, limits } = {}) {
     this.dir = dir || '';
     this.getApi = getApi || (() => null);
     this.onError = onError || ((err) => console.error('[index]', err && err.message));
+    this.onLog = onLog || ((msg) => console.log('[index]', msg));
     this.scanLimiter = new RateLimiter({ ...DEFAULT_SCAN_LIMITS, ...(limits || {}) });
     this.nodes = new Map();
     this.children = new Map(); // pid -> [childId]
@@ -88,9 +89,17 @@ class DriveIndex {
     this.maxDepth = 20; // 0 表示不限；对齐 115PRO 的「采集设置 · 索引到第 N 层」
     // 旧格式/损坏索引被丢弃时给出原因，设置页显示“需要重建”。
     this.staleReason = '';
+    // 这份索引是从哪个文件读来的（本账号文件 / .bak / 镜像），设置页可展示。
+    this.loadedFrom = '';
+    this.sourceUid = '';
   }
 
   // ------------------------------------------------------------------ 存储
+
+  /** 与账号无关的镜像文件：换号/退出登录/升级后都能拿回上一次建好的索引。 */
+  get mirrorFile() {
+    return this.dir ? path.join(this.dir, 'index.json') : '';
+  }
 
   bindAccount(cookie) {
     const uid = cookie && cookie.UID ? String(cookie.UID) : '';
@@ -127,6 +136,8 @@ class DriveIndex {
     this.error = '';
     this.scannedAt = 0;
     this.durationMs = 0;
+    this.loadedFrom = '';
+    this.sourceUid = '';
     this.progress = { dirs: 0, files: 0, queue: 0, current: '' };
     if (!keepFile) {
       this.file = '';
@@ -137,13 +148,37 @@ class DriveIndex {
   async load() {
     if (this.loaded || !this.file) return this;
     this.loaded = true;
-    let raw;
-    try {
-      raw = await fsp.readFile(this.file, 'utf8');
-    } catch (err) {
-      if (err.code !== 'ENOENT') this.onError(err);
-      return this;
+    // 依次尝试：本账号文件 → 它的备份 → 与账号无关的镜像。
+    // 换号、退出登录、升级后本账号文件不在时，不至于「看起来从没建过索引」。
+    const candidates = [this.file, `${this.file}.bak`, this.mirrorFile].filter(Boolean);
+    const tried = new Set();
+    for (const file of candidates) {
+      if (tried.has(file)) continue;
+      tried.add(file);
+      let raw;
+      try {
+        raw = await fsp.readFile(file, 'utf8');
+      } catch (err) {
+        if (err.code !== 'ENOENT') this.onError(err);
+        continue;
+      }
+      if (this.parsePayload(raw, file)) {
+        // 不是本账号那份文件时说明是「沿用」：升级、换号、重新登录都可能走到这里。
+        if (file !== this.file) {
+          const when = this.scannedAt ? new Date(this.scannedAt).toLocaleString('zh-CN') : '未知';
+          this.onLog(`沿用 ${path.basename(file)} 的索引（${this.nodes.size} 项，采集于 ${when}），不用重建`);
+        }
+        return this;
+      }
     }
+    return this;
+  }
+
+  /**
+   * 解析一份索引文件内容；解析成功返回 true。
+   * 旧版本/损坏的内容会被丢弃并记 staleReason（让设置页提示重建）。
+   */
+  parsePayload(raw, source = '') {
     try {
       const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
       // 0.1.7 及以前的索引用 fid 当 id、靠 ico 猜目录，把文件夹记成了空 id/文件，
@@ -151,7 +186,7 @@ class DriveIndex {
       if (num(data.version) !== FILE_VERSION) {
         this.reset({ keepFile: true });
         this.staleReason = '索引由旧版本建立，需要重建';
-        return this;
+        return false;
       }
       const seen = new Set();
       let broken = false;
@@ -177,8 +212,10 @@ class DriveIndex {
         this.nodes.clear();
         this.reset({ keepFile: true });
         this.staleReason = '索引数据损坏（存在空 id 或重复 id），需要重建';
-        return this;
+        return false;
       }
+      this.loadedFrom = source;
+      this.sourceUid = String(data.uid || '');
       this.built = this.nodes.size > 0;
       this.scannedAt = num(data.scannedAt);
       this.progress = { dirs: 0, files: this.nodes.size, queue: 0, current: '' };
@@ -189,12 +226,13 @@ class DriveIndex {
         for (const id of data.dirs) this.expanded.add(String(id));
       }
       for (const [pid, list] of this.children) if (list.length) this.expanded.add(pid);
+      return true;
     } catch (err) {
       this.onError(err);
       this.nodes.clear();
       this.children.clear();
+      return false;
     }
-    return this;
   }
 
   rebuildChildren() {
@@ -249,12 +287,29 @@ class DriveIndex {
       await fsp.mkdir(path.dirname(this.file), { recursive: true });
       const tmp = `${this.file}.${process.pid}.${++this.saveSeq}.tmp`;
       await fsp.writeFile(tmp, payload, { mode: 0o600 });
+      // 先留一份 .bak：写到一半断电/磁盘满时，下次启动还能退回上一份完整索引。
+      await fsp.rename(this.file, `${this.file}.bak`).catch((err) => {
+        if (err && err.code !== 'ENOENT') throw err;
+      });
       await fsp.rename(tmp, this.file);
+      // 再写一份与账号无关的镜像：换号、退出登录、重装后都还能沿用上次的索引。
+      const mirror = this.mirrorFile;
+      if (mirror && mirror !== this.file) {
+        const mirrorTmp = `${mirror}.${process.pid}.${this.saveSeq}.tmp`;
+        await fsp.writeFile(mirrorTmp, payload, { mode: 0o600 });
+        await fsp.rename(mirrorTmp, mirror);
+      }
     }).catch(async (err) => {
       // 目录被清空/删除时的竞态（rename ENOENT）不算错误，其余交给 onError。
       if (err && err.code !== 'ENOENT') this.onError(err);
     });
     return this.saveChain;
+  }
+
+  /** 立刻把索引落盘（升级、退出登录、进程退出时调用，不等 800ms 防抖）。 */
+  async flush() {
+    this.clearTimer();
+    return this.save();
   }
 
   // -------------------------------------------------------------- 查询接口
@@ -280,6 +335,10 @@ class DriveIndex {
       scanUsage: this.scanLimiter.snapshot(),
       schedule: this.scheduleStatus(),
       staleReason: this.staleReason || '',
+      file: this.file || '',
+      mirrorFile: this.mirrorFile || '',
+      loadedFrom: this.loadedFrom || '',
+      sourceUid: this.sourceUid || '',
     };
   }
 
@@ -740,7 +799,13 @@ class DriveIndex {
     this.error = '';
     this.staleReason = '';
     this.progress = { dirs: 0, files: 0, queue: 0, current: '' };
-    if (this.file) await fsp.unlink(this.file).catch(() => {});
+    this.expanded.clear();
+    this.loadedFrom = '';
+    this.sourceUid = '';
+    // 用户主动「清空索引」时，主文件、备份、镜像都要删掉，
+    // 否则重启后会从镜像里把刚清掉的索引又读回来。
+    const files = [this.file, `${this.file}.bak`, this.mirrorFile].filter(Boolean);
+    for (const file of new Set(files)) await fsp.unlink(file).catch(() => {});
   }
 }
 

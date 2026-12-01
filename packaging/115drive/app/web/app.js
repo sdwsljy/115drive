@@ -33,6 +33,7 @@
     asc: true,
     loading: false,
     version: '',
+    about: null,
     shellBound: false,
     local: false,
     searchSource: '',
@@ -338,6 +339,7 @@ function fmtSize(bytes) {
       $('#userLabel').textContent = status.user && status.user.userName ? status.user.userName : '已登录';
       bindShell();
       await loadOverview();
+      loadAbout();
       startOverviewTimer();
       // 支持 ?view=files|downloads|offline|share|settings 直接落到对应页面
       const wantedDl = new URLSearchParams(location.search).get('dl');
@@ -357,9 +359,22 @@ function fmtSize(bytes) {
     }
   }
 
+  /** 版本号与更新说明：设置页「关于」用；拿不到也不影响其它功能。 */
+  async function loadAbout() {
+    try {
+      const about = await api('/api/about');
+      state.about = about;
+      if (about && about.version) state.version = about.version;
+      const versionEl = $('#aboutVersion');
+      if (versionEl) versionEl.textContent = (about && about.version) || state.version || '-';
+      if (state.view === 'settings') render();
+    } catch {
+      // 更新说明只是展示，失败就算了
+    }
+  }
+
   // 传输量统一用 GB 显示（首页统计按需求用 G 为单位）
-  function fmtGB(bytes) {
-    const n = Number(bytes);
+  function fmtGB(bytes) {    const n = Number(bytes);
     if (!Number.isFinite(n) || n <= 0) return '0.00 GB';
     const gb = n / 1024 / 1024 / 1024;
     return `${gb >= 1000 ? gb.toFixed(1) : gb.toFixed(2)} GB`;
@@ -1504,6 +1519,7 @@ function fmtSize(bytes) {
     error: '失败',
     cancelled: '已取消',
     interrupted: '已中断',
+    transferring: '转存中',
   };
 
   function fmtSpeed(bytes) {
@@ -1729,7 +1745,8 @@ function fmtSize(bytes) {
     all: { label: '全部任务', match: () => true },
     active: {
       label: '下载中',
-      match: (t) => t.status === 'running' || t.status === 'queued' || t.status === 'interrupted',
+      match: (t) =>
+        t.status === 'running' || t.status === 'queued' || t.status === 'interrupted' || t.status === 'transferring',
     },
     done: { label: '下载完成', match: (t) => t.status === 'done' },
     failed: { label: '下载失败', match: (t) => t.status === 'error' || t.status === 'cancelled' },
@@ -1749,9 +1766,47 @@ function fmtSize(bytes) {
     return `<div class="tabs" role="tablist">${buttons.join('')}</div>`;
   }
 
+  /**
+   * 秒传中的批次也当成「任务」显示：真实任务要等辅助账号秒传成功、
+   * 拿到 pickCode 之后才存在，中间这一两秒如果界面上什么都没有，用户会以为按钮没生效。
+   */
+  function transferRows() {
+    const snap = state.transfers || {};
+    const list = Array.isArray(snap.batches) ? snap.batches : [];
+    return list
+      .filter(
+        (b) =>
+          (b.state === 'running' || b.state === 'queued') &&
+          // 只留给「还没交出下载任务」的条目占位；一旦进入 downloading，真实任务行已经在列表里了。
+          (b.items || []).some((i) => i.state === 'pending')
+      )
+      .map((b) => {
+        const first = (b.items && b.items[0]) || {};
+        const total = Number(b.total) || 0;
+        return {
+          id: `x${b.id}`,
+          name: `${first.name || '转存中'}${total > 1 ? ` 等 ${total} 个文件` : ''}`,
+          total: 0,
+          received: 0,
+          percent: 0,
+          speed: 0,
+          status: 'transferring',
+          error: b.state === 'queued' ? '排队等待秒传' : b.reason || '',
+          account: b.accountId,
+          transferBatch: b.id,
+        };
+      });
+  }
+
+  /** 有启用的辅助账号才给「转存」按钮，否则点了也只会报错。 */
+  function hasAuxAccount() {
+    const list = (state.accounts && state.accounts.accounts) || [];
+    return list.some((a) => a && a.enabled !== false);
+  }
+
   function renderDownloads() {
     const el = $('#content');
-    const tasks = state.downloads || [];
+    const tasks = [...(state.downloads || []), ...transferRows()];
     const st = state.downloadStatus || {};
     const head = `
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
@@ -1800,14 +1855,36 @@ function fmtSize(bytes) {
         if (t.status === 'error' && t.pickCode) {
           actions.push(`<button class="btn ghost" data-dl-diag="${esc(t.pickCode)}">诊断</button>`);
         }
-        actions.push(`<button class="btn ghost danger" data-dl-remove="${esc(t.id)}">删除</button>`);
+        if (t.needLogin) {
+          actions.push('<button class="btn" data-dl-relogin="1">重新登录</button>');
+        }
+        if (
+          t.status !== 'transferring' &&
+          t.status !== 'done' &&
+          t.fileId &&
+          t.account === 'main' &&
+          hasAuxAccount()
+        ) {
+          actions.push(
+            `<button class="btn ghost" data-dl-transfer="${esc(t.id)}" title="用辅助账号秒传一份再下载（已下载的部分接着下）">转存</button>`
+          );
+        }
+        if (t.status !== 'transferring') {
+          actions.push(`<button class="btn ghost danger" data-dl-remove="${esc(t.id)}">删除</button>`);
+        }
         const speedText = t.status === 'running' ? fmtSpeed(t.speed) : '—';
+        // 辅助账号下载的任务加个账号标：主账号是「主」，辅助账号显示脱敏 uid。
+        const accountTag =
+          t.account && t.account !== 'main'
+            ? `<span class="tag" title="由辅助账号下载：${esc(t.account)}">辅助 ${esc(String(t.account).replace(/^a/, ''))}</span>`
+            : '';
         return `
           <tr data-dlid="${esc(t.id)}">
             <td class="name">
-              <span class="label" title="${esc(t.name)}">${esc(t.name)}</span>
+              <span class="label" title="${esc(t.name)}">${esc(t.name)}</span>${accountTag}
               ${t.error ? `<div class="small" style="color:var(--danger)">${esc(t.error)}</div>` : ''}
               ${t.status === 'done' && t.target ? `<div class="small muted" title="${esc(t.target)}">已保存到 ${esc(t.target)}</div>` : ''}
+              ${t.status === 'transferring' && t.transferBatch ? '<div class="small muted">正在用辅助账号秒传，建好记录后自动开始下载</div>' : ''}
             </td>
             <td style="width:100px" class="small muted">${fmtSize(t.total)}</td>
             <td style="width:170px"><div class="progress"><span style="width:${pct}%"></span></div></td>
@@ -1833,6 +1910,7 @@ function fmtSize(bytes) {
       if (!data) return;
       state.downloads = data.tasks || [];
       state.downloadStatus = data.status || null;
+      state.transfers = data.transfer || null;
       const running = (state.downloads || []).filter((t) => t.status === 'running' || t.status === 'queued').length;
       const badge = $('#dlBadge');
       if (badge) {
@@ -1878,8 +1956,23 @@ function fmtSize(bytes) {
         <div class="card">
           <h3>关于</h3>
           <div class="muted">115 网盘 · 飞牛 fnOS 客户端</div>
-          <div class="small muted">版本 ${esc(state.version || '-')}</div>
+          <div class="small muted">版本 <b id="aboutVersion">${esc(state.version || '-')}</b>${state.about && state.about.repo ? ` · <a href="${esc(state.about.repo)}/releases" target="_blank" rel="noreferrer">更新记录</a>` : ''}</div>
           <div class="small muted" style="margin-top:8px">登录态只保存在 NAS 本地；接口来自 115 网页版，非官方开放平台。</div>
+          <details style="margin-top:10px">
+            <summary class="small" style="cursor:pointer">更新说明（最近 ${(state.about && state.about.changelog ? state.about.changelog.length : 0) || 0} 个版本）</summary>
+            <div id="aboutChangelog" class="small muted" style="margin-top:8px">
+              ${(state.about && Array.isArray(state.about.changelog) ? state.about.changelog : [])
+                .map(
+                  (item) => `<div style="margin-bottom:8px">
+                    <div><b>${esc(item.version)}</b>${item.date ? ` · ${esc(item.date)}` : ''}</div>
+                    <ul style="margin:4px 0 0 18px;padding:0">
+                      ${(item.items || []).map((line) => `<li>${esc(line)}</li>`).join('')}
+                    </ul>
+                  </div>`,
+                )
+                .join('') || '<div class="muted">加载中…</div>'}
+            </div>
+          </details>
         </div>
         <div class="card wide">
           <h3>风控保护</h3>
@@ -1896,8 +1989,86 @@ function fmtSize(bytes) {
           </div>
         </div>
         <div class="card wide">
+          <h3>多账号（辅助账号） <span class="small muted" id="accDay" style="font-weight:400"></span></h3>
+          <p class="small muted" style="margin:0 0 10px">
+            115 对单账号每天能下多少有隐性上限（大约 600GB，超了会把速度压到 20MB/s 左右）。
+            主账号额度吃紧或被限速时，把要下的文件「秒传」到辅助账号（按内容哈希直接建记录，
+            一个字节都不用传），再从辅助账号下载。辅助账号的 Cookie 只留在后端，不会下发到浏览器。
+          </p>
+          <div class="limits-grid">
+            <div class="field">
+              <label>策略</label>
+              <select id="accMode">
+                <option value="auto">自动：受限时转存到辅助账号</option>
+                <option value="manual">手动：只在下载页点「转存下载」</option>
+                <option value="wait">等待：受限时暂停，等额度恢复</option>
+                <option value="off">关闭：始终用主账号</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>每日用量参考 (GB)</label>
+              <input id="accLimit" type="number" min="300" max="1024" step="10" />
+              <div class="hint">只用来展示今日用量，不再当硬门槛——是否换账号由下面的速度决定</div>
+            </div>
+            <div class="field">
+              <label>限速阈值 (MB/s)</label>
+              <input id="accSpeed" type="number" min="1" max="100" step="1" />
+              <div class="hint">下载速度低于它持续约 2 分钟就判定被限速：新任务转存到辅助账号，正在下的任务也会切过去接着下</div>
+            </div>
+            <div class="field">
+              <label>冷却时长 (小时)</label>
+              <input id="accCooldown" type="number" min="1" max="48" step="1" />
+              <div class="hint">判定限速后，这段时间内的新任务都走辅助账号</div>
+            </div>
+            <div class="field">
+              <label>转存位置</label>
+              <div class="hint" style="padding-top:8px">
+                镜像原路径：主账号 <code>/电影/2024/x.mkv</code> 会建在辅助账号同名目录下
+              </div>
+            </div>
+            <div class="field">
+              <label>下载完删除辅助账号副本</label>
+              <select id="accDelete">
+                <option value="1">是（推荐）</option>
+                <option value="0">否</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>秒传未命中时用分享转存兜底</label>
+              <select id="accShareFallback">
+                <option value="1">是（推荐）</option>
+                <option value="0">否，直接回退主账号下载</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="margin-top:10px; justify-content:flex-end">
+            <button class="btn primary" id="accSave">保存策略</button>
+          </div>
+          <div class="row" style="margin-top:10px; justify-content:space-between; align-items:center">
+            <div class="small muted">转存没成功？用最近一个下载任务跑一次秒传自检，看卡在哪一步。</div>
+            <button class="btn" id="accDiag">检测秒传</button>
+          </div>
+          <div class="limits-usage small muted" id="accUsage" style="margin-top:12px">加载中…</div>
+          <div class="hint" id="accDiagOut" style="margin-top:6px; white-space:pre-wrap"></div>
+          <div id="accList" style="margin-top:10px"></div>
+          <div class="limits-grid" style="margin-top:14px">
+            <div class="field" style="grid-column: span 2">
+              <label>添加辅助账号（粘贴辅助账号的 Cookie）</label>
+              <textarea id="accCookie" rows="3" placeholder="UID=...; CID=...; SEID=...; KID=..." style="width:100%"></textarea>
+            </div>
+            <div class="field">
+              <label>备注名（可空）</label>
+              <input id="accName" placeholder="例如：小号 A" />
+            </div>
+          </div>
+          <div class="row" style="margin-top:10px; justify-content:flex-end">
+            <button class="btn primary" id="accAdd">添加账号</button>
+          </div>
+        </div>
+        <div class="card wide">
           <h3>本地索引 <span class="small muted" id="indexState" style="font-weight:400"></span></h3>
           <p class="small muted" style="margin:0 0 10px">把网盘目录树存到 NAS 本地：浏览目录、搜索都直接读本地文件，不再每次请求 115（大幅降低风控风险）。文件增删改后会自动同步受影响的目录，也可以手动重建。</p>
+          <p class="small muted" id="idxKeep" style="margin:0 0 10px"></p>
           <div class="limits-grid">
             <div class="field"><label>同时处理的目录数</label><input id="idxConcurrency" type="number" min="1" max="8" step="1" /></div>
             <div class="field"><label>扫描间隔 (ms)</label><input id="idxInterval" type="number" min="0" max="5000" step="50" /></div>
@@ -2151,6 +2322,197 @@ function fmtSize(bytes) {
         }
       });
     }
+    // ------------------------------------------------------------ 多账号（辅助账号）
+    const accEls = {
+      mode: $('#accMode'),
+      limit: $('#accLimit'),
+      speed: $('#accSpeed'),
+      cooldown: $('#accCooldown'),
+      del: $('#accDelete'),
+      fallback: $('#accShareFallback'),
+      usage: $('#accUsage'),
+      diagOut: $('#accDiagOut'),
+      diag: $('#accDiag'),
+      day: $('#accDay'),
+      list: $('#accList'),
+      save: $('#accSave'),
+      cookie: $('#accCookie'),
+      name: $('#accName'),
+      add: $('#accAdd'),
+    };
+    const ACC_STATE_TEXT = {
+      normal: '正常',
+      cooling: '限速冷却中',
+      throttled: '已限速',
+      probing: '探测中',
+      disabled: '已停用',
+    };
+
+    const renderAccounts = (data) => {
+      if (!accEls.list) return;
+      const list = Array.isArray(data.accounts) ? data.accounts : [];
+      const rows = list
+        .map((a) => {
+          const st = a.status || {};
+          const usage = a.usage || {};
+          return `
+        <div class="acc-row" style="display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line)">
+          <div style="flex:1;min-width:0">
+            <div>${esc(a.userName || a.name || a.id)}
+              <span class="small muted">UID ${esc(a.uid || '-')}</span>
+              ${a.vip ? '<span class="tag">VIP</span>' : ''}
+              <span class="tag ${st.state === 'normal' ? '' : 'warn'}">${esc(ACC_STATE_TEXT[st.state] || st.state || '-')}</span>
+            </div>
+            <div class="small muted">
+              今日 ${fmtSize(usage.today || 0)}${usage.limit ? ` / ${fmtSize(usage.limit)}` : ' / 不限'}
+              ${st.reason ? ` · ${esc(st.reason)}` : ''}
+              ${a.lastError ? ` · ${esc(a.lastError)}` : ''}
+            </div>
+          </div>
+          <button class="btn" data-acc-test="${esc(a.id)}">测试</button>
+          <button class="btn" data-acc-reset="${esc(a.id)}">解除限速</button>
+          <button class="btn danger" data-acc-del="${esc(a.id)}">删除</button>
+        </div>`;
+        })
+        .join('');
+      accEls.list.innerHTML = rows || '<div class="small muted">还没有辅助账号。把一个小号的 Cookie 粘在下面就能加进来。</div>';
+      const main = data.main || {};
+      const mUsage = main.usage || {};
+      const mState = (main.status && main.status.state) || 'normal';
+      if (accEls.day) {
+        accEls.day.textContent = `主账号今日 ${fmtSize(mUsage.today || 0)}${mUsage.limit ? ` / ${fmtSize(mUsage.limit)}` : ''} · ${ACC_STATE_TEXT[mState] || mState}`;
+      }
+    };
+
+    const loadAccounts = async () => {
+      if (!accEls.list) return;
+      try {
+        const data = await api('/api/accounts');
+        const p = data.policy || {};
+        if (accEls.mode && p.mode) accEls.mode.value = p.mode;
+        if (accEls.limit && p.dailyLimitGB) accEls.limit.value = p.dailyLimitGB;
+        if (accEls.speed && p.throttleMBps) accEls.speed.value = p.throttleMBps;
+        if (accEls.cooldown && p.cooldownHours) accEls.cooldown.value = p.cooldownHours;
+        if (accEls.del) accEls.del.value = p.deleteAfterDownload === false ? '0' : '1';
+        if (accEls.fallback) accEls.fallback.value = p.shareFallback === false ? '0' : '1';
+        renderAccounts(data);
+        state.accounts = data;
+        const batches = data.transfer && Array.isArray(data.transfer.batches) ? data.transfer.batches : [];
+        const doing = batches.filter((b) => b.state === 'running' || b.state === 'queued');
+        if (accEls.usage) {
+          accEls.usage.textContent = doing.length
+            ? `秒传批次：${doing
+                .map((b) => `${b.state === 'running' ? '进行中' : '排队'} ${b.done || 0}/${b.total || 0}`)
+                .join(' · ')} · 共 ${(data.accounts || []).length} 个辅助账号`
+            : `当前没有转存任务 · 共 ${(data.accounts || []).length} 个辅助账号`;
+        }
+      } catch (err) {
+        if (accEls.usage) accEls.usage.textContent = `读取失败：${err.message}`;
+      }
+    };
+    loadAccounts();
+
+    if (accEls.list) {
+      accEls.list.addEventListener('click', async (ev) => {
+        const btn = ev.target.closest('button');
+        if (!btn) return;
+        try {
+          if (btn.dataset.accTest) {
+            btn.disabled = true;
+            await api(`/api/accounts/${encodeURIComponent(btn.dataset.accTest)}/test`, { method: 'POST', body: {} });
+            toast('登录正常', 'ok');
+            await loadAccounts();
+          } else if (btn.dataset.accReset) {
+            await api(`/api/accounts/${encodeURIComponent(btn.dataset.accReset)}/reset`, { method: 'POST', body: {} });
+            toast('已解除限速');
+            await loadAccounts();
+          } else if (btn.dataset.accDel) {
+            const ok = await confirmDialog('删除辅助账号', '删除后这个账号将不再用于转存，它的 Cookie 也会从 NAS 上移除。');
+            if (!ok) return;
+            await api(`/api/accounts/${encodeURIComponent(btn.dataset.accDel)}`, { method: 'DELETE' });
+            toast('已删除');
+            await loadAccounts();
+          }
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    if (accEls.save) {
+      accEls.save.addEventListener('click', async () => {
+        const body = {
+          mode: accEls.mode ? accEls.mode.value : 'auto',
+          dailyLimitGB: Number(accEls.limit ? accEls.limit.value : 600),
+          throttleMBps: Number(accEls.speed ? accEls.speed.value : 10),
+          cooldownHours: Number(accEls.cooldown ? accEls.cooldown.value : 6),
+          deleteAfterDownload: accEls.del ? accEls.del.value !== '0' : true,
+          shareFallback: accEls.fallback ? accEls.fallback.value !== '0' : true,
+        };
+        if (!Number.isFinite(body.dailyLimitGB) || body.dailyLimitGB < 300 || body.dailyLimitGB > 1024) {
+          return toast('每日用量参考请填 300–1024 GB', 'err');
+        }
+        if (!Number.isFinite(body.throttleMBps) || body.throttleMBps < 1 || body.throttleMBps > 100) {
+          return toast('限速阈值请填 1–100 MB/s', 'err');
+        }
+        try {
+          await api('/api/accounts/policy', { method: 'POST', body });
+          toast('策略已保存', 'ok');
+          await loadAccounts();
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      });
+    }
+
+    if (accEls.add) {
+      accEls.add.addEventListener('click', async () => {
+        const cookie = accEls.cookie ? accEls.cookie.value.trim() : '';
+        if (!cookie) return toast('请先粘贴辅助账号的 Cookie', 'err');
+        accEls.add.disabled = true;
+        try {
+          await api('/api/accounts', { method: 'POST', body: { cookie, name: accEls.name ? accEls.name.value.trim() : '' } });
+          toast('辅助账号已添加', 'ok');
+          if (accEls.cookie) accEls.cookie.value = '';
+          if (accEls.name) accEls.name.value = '';
+          await loadAccounts();
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          accEls.add.disabled = false;
+        }
+      });
+    }
+
+    if (accEls.diag) {
+      accEls.diag.addEventListener('click', async () => {
+        const task = (state.downloads || []).find((t) => t && t.fileId);
+        if (!task) return toast('先有一个带 file_id 的下载任务，才能拿它做秒传自检', 'err');
+        accEls.diag.disabled = true;
+        if (accEls.diagOut) accEls.diagOut.textContent = '正在自检…';
+        try {
+          const r = await api('/api/accounts/diag-rapid', { method: 'POST', body: { taskId: task.id } });
+          const lines = (r.steps || []).map((s) => {
+            const d = s.detail || {};
+            const extra = Object.keys(d)
+              .filter((k) => k !== 'raw')
+              .map((k) => `${k}=${JSON.stringify(d[k])}`)
+              .join(' ');
+            return `${s.ok ? '✓' : '✗'} ${s.step}${extra ? '：' + extra : ''}`;
+          });
+          if (r.error) lines.push(`结论：${r.error}`);
+          else lines.push('结论：秒传可用');
+          if (accEls.diagOut) accEls.diagOut.textContent = lines.join('\n');
+        } catch (err) {
+          if (accEls.diagOut) accEls.diagOut.textContent = `自检失败：${err.message}`;
+        } finally {
+          accEls.diag.disabled = false;
+        }
+      });
+    }
+
     const logout = $('#logoutBtn');
     if (logout) {
       logout.addEventListener('click', async () => {
@@ -2253,6 +2615,7 @@ function fmtSize(bytes) {
     const indexEls = {
       state: $('#indexState'),
       usage: $('#indexUsage'),
+      keep: $('#idxKeep'),
       barWrap: $('#indexBarWrap'),
       bar: $('#indexBar'),
       build: $('#indexBuild'),
@@ -2354,6 +2717,11 @@ function fmtSize(bytes) {
         const when = data.scannedAt ? new Date(data.scannedAt).toLocaleString() : '未知';
         indexEls.state.textContent = '已就绪';
         indexEls.usage.textContent = `${data.total} 项（${data.dirs} 目录 / ${data.files} 文件）· 建立于 ${when}${data.error ? ` · 有错误：${data.error}` : ''}`;
+        // 索引文件在数据目录里，升级应用、退出/重新登录都会沿用；只有「重建索引」才会覆盖。
+        const keep = data.loadedFrom && data.file && data.loadedFrom !== data.file
+          ? ` · 本次沿用 ${String(data.loadedFrom).split(/[\\/]/).pop()}`
+          : '';
+        if (indexEls.keep) indexEls.keep.textContent = `索引文件：${data.file || '-'}（升级应用、重新登录都会保留，只有「重建索引」才会覆盖）${keep}`;
         indexEls.barWrap.hidden = true;
       } else {
         indexEls.state.textContent = '未建立';
@@ -2362,6 +2730,11 @@ function fmtSize(bytes) {
           : data.error
             ? `上次建立失败：${data.error}（可重新尝试）`
             : '还没有本地索引，浏览和搜索仍然走 115 接口（较慢，也更容易触发风控）。';
+        if (indexEls.keep) {
+          indexEls.keep.textContent = data.file
+            ? `索引文件会存在 ${data.file}，升级应用、退出或重新登录都不会删；只有「重建索引」才会覆盖它。`
+            : '';
+        }
         indexEls.barWrap.hidden = true;
       }
       indexEls.build.textContent = data.ready ? '重建索引' : '建立索引';
@@ -2837,6 +3210,9 @@ function fmtSize(bytes) {
     const eta = Number(progress.etaSec) || 0;
     const bytes = Number(progress.bytes) || 0;
     const totalBytes = Number(progress.totalBytes) || 0;
+    const planAgo = Number(progress.planAt) ? Math.max(0, Math.round((Date.now() - Number(progress.planAt)) / 60000)) : 0;
+    const verifyDirs = Number(progress.verifyDirs) || 0;
+    const verifyFiles = Number(progress.verifyFiles) || 0;
     const showBar = running || task.paused;
     const bar = showBar
       ? `<div class="progress" style="margin-top:6px"><span style="width:${percent}%"></span></div>
@@ -2852,7 +3228,17 @@ function fmtSize(bytes) {
              ? '已暂停 · 点「继续」从断点接着同步，已经同步过的文件不会重复处理'
              : progress.current
                ? `正在处理：${esc(progress.current)}`
-               : '准备中…'}
+               : progress.phase === 'planning'
+                 ? (progress.scanPhase === 'cloud'
+                   ? `正在对比网盘目录…（本地 ${Number(progress.scanFiles).toLocaleString()} 个文件 · 网盘已扫 ${Number(progress.cloudDirs).toLocaleString()} 个目录 / ${Number(progress.cloudFiles).toLocaleString()} 个文件）`
+                   : `正在对比本地目录…${Number(progress.scanFiles) ? `（已扫描 ${Number(progress.scanFiles).toLocaleString()} 个文件）` : ''}`)
+                 : progress.planReused
+                   ? '沿用刚才「预览」的对比结果，直接开始'
+                   : progress.verifyState === 'running'
+                     ? `按上次对比先开工 · 后台核对中（网盘已扫 ${verifyDirs.toLocaleString()} 个目录 / ${verifyFiles.toLocaleString()} 个文件）`
+                     : progress.cacheStart
+                       ? `按上次对比先开工（${planAgo ? `${planAgo} 分钟前` : `刚刚`}对比）· 后台核对${progress.verifyState === 'error' ? '失败，下轮再来' : '完成，没有新的变化'}`
+                       : '准备中…'}
          </div>`
       : '';
     return `
@@ -3903,6 +4289,29 @@ function fmtSize(bytes) {
         api(`/api/nas/downloads/${enc(id)}/retry`, { method: 'POST' })
           .then(() => { toast('已继续下载', 'ok'); loadDownloads(); })
           .catch(handleError);
+        return;
+      }
+      if (e.target.matches('[data-dl-relogin]')) {
+        toast('请退出登录后重新扫码 / 粘贴 Cookie，之前中断的任务会自动续传', 'info');
+        showLogin();
+        return;
+      }
+      if (e.target.matches('[data-dl-transfer]')) {
+        const id = e.target.dataset.dlTransfer;
+        e.target.disabled = true;
+        api('/api/accounts/transfer', { method: 'POST', body: { taskId: id } })
+          .then((data) => {
+            toast(
+              `已提交秒传：辅助账号建好记录后会用辅助账号接着下（已下载的部分续传）`,
+              'ok'
+            );
+            if (data && data.transfer) state.transfers = data.transfer;
+            loadDownloads();
+          })
+          .catch((err) => {
+            e.target.disabled = false;
+            toast(err.message, 'err');
+          });
         return;
       }
       if (e.target.matches('[data-dl-remove]')) {

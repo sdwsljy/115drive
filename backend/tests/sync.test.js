@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const { diff, SyncManager, normalizeSettings, normalizeExcludes, walkLocal } = require('../lib/sync');
+const { diff, SyncManager, normalizeSettings, normalizeExcludes, walkLocal, walkCloudHybrid } = require('../lib/sync');
 
 function settingsOf(patch = {}) {
   return normalizeSettings({ direction: 'both', deletePolicy: 'mirror', concurrency: 2, ...patch });
@@ -593,5 +593,261 @@ test('同步：上次下了一半的任务会续传，不会再新增一份', as
   await manager.run(task.id);
   assert.deepEqual(retried, ['d-half'], '应该续传已有的中断任务');
   assert.deepEqual(added, [], '不该再新增一份下载任务');
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('同步提速：预览完马上点开始会复用对比结果，不再重新扫描（不再长时间准备中）', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-cache-'));
+  const local = path.join(dir, 'local');
+  await fsp.mkdir(local, { recursive: true });
+  await fsp.writeFile(path.join(local, 'new.txt'), 'hello');
+  const api = fakeApi([]);
+  const manager = makeManager(dir, { api, roots: () => [dir] });
+  await manager.load();
+  const task = manager.create({ name: '文档', localDir: local, direction: 'up' });
+
+  const preview = await manager.plan(task.id);
+  assert.equal(preview.stats.uploads, 1);
+  const listCalls = api.calls.listDir;
+
+  await manager.run(task.id);
+  const view = manager.view(manager.get(task.id));
+  assert.equal(view.progress.planReused, true, '这次开始应该复用预览算好的计划');
+  assert.equal(api.calls.listDir, listCalls, '复用计划时不该再列一遍网盘目录');
+  assert.equal(manager.get(task.id).planCache, null, '跑完这份计划就作废');
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('重启续跑：升级/重启前正在同步的任务，加载后自动接着跑（不用手动点开始）', async () => {  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-auto-'));
+  const local = path.join(dir, 'local');
+  await fsp.mkdir(local, { recursive: true });
+  await fsp.writeFile(path.join(local, 'a.txt'), 'auto');
+  const api = fakeApi([]);
+  const manager = makeManager(dir, { api, roots: () => [dir] });
+  await manager.load();
+  const task = manager.create({ name: '文档', localDir: local, direction: 'up' });
+
+  // 模拟「同步正在跑的时候被重启打断」：状态写成 running 再落盘。
+  manager.get(task.id).status = 'running';
+  await manager.flush();
+
+  const restarted = new SyncManager({
+    dir: path.join(dir, 'sync'),
+    getApi: () => api,
+    getUploader: () => ({
+      async uploadFile({ name }) {
+        return { pickCode: `pc-${name}`, id: `c-${name}` };
+      },
+    }),
+    downloads: fakeDownloads(),
+    roots: () => [dir],
+    autoResumeDelayMs: 20,
+    onError: () => {},
+  });
+  await restarted.load();
+  const restored = restarted.get(task.id);
+  assert.ok(restored, '任务要能从 tasks.json 读回来');
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && !restored.lastRunAt) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(restored.lastRunAt > 0, '重启后应该自动跑过一次同步');
+  assert.equal(restored.paused, false);
+  restarted.stopScheduler();
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('对比提速：索引只缺一层时只回源那一层，不会把整棵树重新列一遍', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-hybrid-'));
+  const local = path.join(dir, 'local');
+  await fsp.mkdir(local, { recursive: true });
+
+  // 假索引：根目录已展开（只有「电影」一个子目录），「电影」这一层没扫过。
+  const expanded = new Set(['0']);
+  const children = new Map([
+    ['0', [{ id: 'd100', name: '电影', isDir: true }]],
+    ['d100', []],
+  ]);
+  const refreshes = [];
+  const index = {
+    status: () => ({ ready: true }),
+    isExpanded: (id) => expanded.has(String(id)),
+    childrenOf: (id) => (children.get(String(id)) || []).map((item) => ({ ...item })),
+    async refreshDir(id) {
+      refreshes.push(String(id));
+      expanded.add(String(id));
+      children.set(String(id), [
+        { id: 'f200', name: 'a.mkv', isDir: false, size: 10, updatedAt: 1 },
+      ]);
+      return true;
+    },
+  };
+
+  const api = fakeApi([]);
+  const callsBefore = api.calls.listDir;
+  const result = await walkCloudHybrid(index, api, '0');
+  assert.deepEqual(refreshes, ['d100'], '只补没扫过的那一层');
+  assert.equal(api.calls.listDir, callsBefore, '补层走索引的 refreshDir，不该再按目录列表回源整棵树');
+  assert.ok(result.files.get('电影/a.mkv'), '新补进来的文件要出现在结果里');
+  assert.equal(result.source, 'api');
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('对比提速：对比过程中会汇报本地与网盘两段进度（前端不再是死数字）', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-progress-'));
+  const local = path.join(dir, 'local');
+  await fsp.mkdir(local, { recursive: true });
+  await fsp.writeFile(path.join(local, 'a.txt'), 'x');
+  const api = fakeApi([{ name: 'b.txt', id: 'c-b', size: 2, pickCode: 'pc-b' }]);
+  const manager = makeManager(dir, { api, roots: () => [dir] });
+  await manager.load();
+  const task = manager.create({ name: '文档', localDir: local });
+
+  await manager.plan(task.id);
+  const inner = manager.get(task.id);
+  assert.ok(inner.progress.scanFiles >= 1, '本地扫到的文件数要记下来');
+  assert.ok(inner.progress.cloudFiles >= 1, '网盘侧也要报扫到的文件数');
+  assert.equal(inner.progress.phase, 'idle');
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('快速开工：重启后先按上次对比结果上传，不等目录对比', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-cache-'));
+  const local = path.join(dir, 'src');
+  await fsp.mkdir(local, { recursive: true });
+  await fsp.writeFile(path.join(local, 'a.txt'), 'hello');
+
+  const stat = await fsp.stat(path.join(local, 'a.txt'));
+  const api = fakeApi([]);
+  const uploaded = [];
+  const manager = makeManager(dir, { api, uploaded });
+  await manager.load();
+  const created = manager.create({ name: 'cache', localDir: local, cloudCid: '0' });
+  const task = manager.get(created.id);
+
+  // 上次对比留下的计划：a.txt 要上传
+  await manager.savePlan(task, {
+    actions: [{ type: 'upload', rel: 'a.txt', name: 'a.txt', size: 5, mtime: Math.round(stat.mtimeMs) }],
+    stats: { uploads: 0, downloads: 0 },
+  });
+
+  let compared = 0;
+  manager.startBackgroundCompare = () => {
+    compared += 1;
+  };
+
+  await manager.resume(task.id);
+  await task.running;
+  assert.equal(uploaded.length, 1, '缓存里的上传动作要立刻执行');
+  assert.equal(api.calls.listDir, 0, '不该先扫一遍目录才开始');
+  assert.equal(task.progress.cacheStart, true, '前端要能看出这次是按上次对比开的工');
+  assert.equal(compared, 1, '后台核对仍然要发起');
+
+  manager.stopScheduler();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('后台核对：按缓存开工后新发现的文件会追加进这次任务', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-cache-add-'));
+  const local = path.join(dir, 'src');
+  await fsp.mkdir(local, { recursive: true });
+  await fsp.writeFile(path.join(local, 'a.txt'), 'aaa');
+  await fsp.writeFile(path.join(local, 'b.txt'), 'bbb');
+
+  const api = fakeApi([]);
+  const uploaded = [];
+  const manager = makeManager(dir, { api, uploaded });
+  await manager.load();
+  const created = manager.create({ name: 'cache-add', localDir: local, cloudCid: '0' });
+  const task = manager.get(created.id);
+  const stat = await fsp.stat(path.join(local, 'a.txt'));
+  await manager.savePlan(task, {
+    actions: [{ type: 'upload', rel: 'a.txt', name: 'a.txt', size: 3, mtime: Math.round(stat.mtimeMs) }],
+    stats: {},
+  });
+
+  await manager.resume(task.id);
+  await task.running;
+  const names = uploaded.map((item) => item.name || item);
+  assert.deepEqual(names.sort(), ['a.txt', 'b.txt'], 'b.txt 是核对后才发现的');
+  assert.equal(task.progress.verifyState, 'done');
+
+  manager.stopScheduler();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('缓存里的动作失效时直接丢掉，不中断同步', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-cache-stale-'));
+  const local = path.join(dir, 'src');
+  await fsp.mkdir(local, { recursive: true });
+
+  const api = fakeApi([]);
+  const uploaded = [];
+  const manager = makeManager(dir, { api, uploaded });
+  await manager.load();
+  const created = manager.create({ name: 'stale', localDir: local, cloudCid: '0' });
+  const task = manager.get(created.id);
+  await manager.savePlan(task, {
+    actions: [{ type: 'upload', rel: 'gone.txt', name: 'gone.txt', size: 3, mtime: Date.now() }],
+    stats: {},
+  });
+  manager.startBackgroundCompare = () => {};
+
+  await manager.resume(task.id);
+  await task.running;
+  assert.equal(uploaded.length, 0, '文件已经不在了，不该上传');
+  assert.equal(task.progress.staleDropped, 1);
+  assert.equal(task.status, 'idle');
+
+  manager.stopScheduler();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('缓存里的删除动作要等后台核对确认后才执行', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-cache-del-'));
+  const local = path.join(dir, 'src');
+  await fsp.mkdir(local, { recursive: true });
+  await fsp.writeFile(path.join(local, 'keep.txt'), 'keep');
+
+  const manager = makeManager(dir, { api: fakeApi([{ name: 'keep.txt', id: 'c-keep', size: 4, pickCode: 'p' }]) });
+  await manager.load();
+  const created = manager.create({ name: 'del', localDir: local, cloudCid: '0' });
+  const task = manager.get(created.id);
+  task.state.set('keep.txt', { cloudId: 'c-old', size: 4, mtime: Date.now() - 60 * 60 * 1000 });
+  await manager.savePlan(task, { actions: [{ type: 'deleteLocal', rel: 'keep.txt', name: 'keep.txt', size: 4 }] });
+
+  await manager.resume(task.id);
+  await task.running;
+  assert.equal(fs.existsSync(path.join(local, 'keep.txt')), true, '核对发现网盘还在，就不该删本地');
+  assert.equal(task.progress.staleDropped, 1);
+
+  manager.stopScheduler();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('缓存里的删除动作：核对确认网盘确实没有后才删', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-cache-del2-'));
+  const local = path.join(dir, 'src');
+  await fsp.mkdir(local, { recursive: true });
+  await fsp.writeFile(path.join(local, 'old.txt'), 'old');
+
+  const manager = makeManager(dir, { api: fakeApi([]) });
+  await manager.load();
+  const created = manager.create({ name: 'del2', localDir: local, cloudCid: '0' });
+  const task = manager.get(created.id);
+  task.state.set('old.txt', { cloudId: 'c-old', size: 3, mtime: Date.now() - 60 * 60 * 1000 });
+  await manager.savePlan(task, { actions: [{ type: 'deleteLocal', rel: 'old.txt', name: 'old.txt', size: 3 }] });
+
+  await manager.resume(task.id);
+  await task.running;
+  assert.equal(fs.existsSync(path.join(local, 'old.txt')), false, '核对确认网盘没有，才按镜像策略删本地');
+
+  manager.stopScheduler();
+  await new Promise((resolve) => setTimeout(resolve, 100));
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });

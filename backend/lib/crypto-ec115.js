@@ -57,14 +57,28 @@ class Ec115Cipher {
     this.pubKey = buildPublicKey(ecdh);
   }
 
-  /** AES-128-CBC with PKCS#7 padding (matches the reference's ECB+XOR chain). */
+  /**
+   * 与 Go 参考实现逐块对应：PKCS#7 补位后，用 AES-128-ECB 加手工 XOR 链
+   * （xorKey 初始为 iv，每块用上一块的密文做 XOR）。数学上等价于 CBC，
+   * 但这里按参考实现写，避免 Node 的 CBC 实现细节造成任何差异。
+   */
   encrypt(plainText) {
     const data = Buffer.isBuffer(plainText) ? plainText : Buffer.from(plainText);
     const padLen = 16 - (data.length % 16);
     const padded = Buffer.concat([data, Buffer.alloc(padLen, padLen)]);
-    const cipher = crypto.createCipheriv('aes-128-cbc', this.key, this.iv);
-    cipher.setAutoPadding(false);
-    return Buffer.concat([cipher.update(padded), cipher.final()]);
+    const ecb = crypto.createCipheriv('aes-128-ecb', this.key, null);
+    ecb.setAutoPadding(false);
+    let xorKey = Buffer.from(this.iv);
+    const out = [];
+    for (let offset = 0; offset < padded.length; offset += 16) {
+      const block = padded.subarray(offset, offset + 16);
+      const mixed = Buffer.alloc(16);
+      for (let i = 0; i < 16; i += 1) mixed[i] = block[i] ^ xorKey[i];
+      xorKey = ecb.update(mixed);
+      out.push(xorKey);
+    }
+    ecb.final();
+    return Buffer.concat(out);
   }
 
   /** CBC-decrypt, read the LZ4 length prefix, then decompress the block. */

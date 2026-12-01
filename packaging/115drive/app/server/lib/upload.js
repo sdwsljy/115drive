@@ -28,6 +28,20 @@ function md5hex(input) {
   return crypto.createHash('md5').update(input).digest('hex');
 }
 
+/**
+ * 115 的 sign_check 是一个字节区间，形如 "0-1048575"（含两端）。
+ * 也见过只给一个数字的写法，那种按「从 0 到该字节」处理。
+ * @returns {[number, number]}
+ */
+function parseSignCheck(value) {
+  const text = String(value || '').trim();
+  const pair = text.match(/(\d+)\s*-\s*(\d+)/);
+  if (pair) return [Number(pair[1]), Number(pair[2])];
+  const single = text.match(/^(\d+)$/);
+  if (single) return [0, Number(single[1])];
+  return [0, -1];
+}
+
 function sha1hex(input) {
   return crypto.createHash('sha1').update(input).digest('hex');
 }
@@ -78,10 +92,10 @@ function signature(userId, userKey, fileId, target) {
   return sha1hex(`${userKey}${digest}000000`).toUpperCase();
 }
 
-function uploadToken(userId, fileId, fileSize, timeStamp, signKey, signVal) {
+function uploadToken(userId, fileId, fileSize, timeStamp, signKey, signVal, appVersion = APP_VERSION) {
   const uidMd5 = md5hex(String(userId));
   return md5hex(
-    `${MD5_SALT}${fileId}${fileSize}${signKey}${signVal}${userId}${timeStamp}${uidMd5}${APP_VERSION}`
+    `${MD5_SALT}${fileId}${fileSize}${signKey}${signVal}${userId}${timeStamp}${uidMd5}${appVersion}`
   );
 }
 
@@ -102,6 +116,31 @@ class Uploader {
     } catch (err) {
       console.error('[115drive] 记录上传流量失败：' + (err && err.message ? err.message : err));
     }
+  }
+
+  /**
+   * 115 会在 token 里校验 appversion，且要求它和 UA 是同一版本。老代码写死
+   * 27.0.5.7（2024 年的版本），现在会被当成过期客户端直接判 token invalid。
+   * 这里从官方接口取当前 Windows 客户端版本号，取不到再退回常量。
+   */
+  async getClientFingerprint() {
+    if (this.fingerprint) return this.fingerprint;
+    const fallback = { appVersion: APP_VERSION, userAgent: `Mozilla/5.0 115Browser/${APP_VERSION}` };
+    try {
+      const res = await request('https://appversion.115.com/1/web/1.0/api/chrome', {
+        headers: this.api.headers({}),
+        parseJson: true,
+        timeout: 8000,
+      });
+      const win = res.json && res.json.data && res.json.data.win;
+      const code = win && String(win.version_code || '').trim();
+      this.fingerprint = /^\d+(\.\d+)+$/.test(code)
+        ? { appVersion: code, userAgent: `Mozilla/5.0 115Browser/${code}` }
+        : fallback;
+    } catch {
+      this.fingerprint = fallback;
+    }
+    return this.fingerprint;
   }
 
   async getUploadInfo(force = false) {
@@ -128,27 +167,87 @@ class Uploader {
    * @returns {{status:number, pickCode:string, bucket:string, object:string,
    *            callback:object, signKey:string, signCheck:string}}
    */
-  async initUpload({ fileName, fileSize, fileId, dirId, cipher, signKey = '', signVal = '' }) {
-    const { userId, userKey } = await this.getUploadInfo();
-    const target = `U_1_${dirId}`;
-    const form = new URLSearchParams();
-    form.set('appid', '0');
-    form.set('appversion', APP_VERSION);
-    form.set('userid', String(userId));
-    form.set('filename', fileName);
-    form.set('filesize', String(fileSize));
-    form.set('fileid', fileId);
-    form.set('target', target);
-    form.set('sig', signature(userId, userKey, fileId, target));
-    form.set('topupload', 'true');
-
-    const t = Date.now();
-    form.set('t', String(t));
-    form.set('token', uploadToken(userId, fileId, fileSize, String(t), signKey, signVal));
-    if (signKey && signVal) {
-      form.set('sign_key', signKey);
-      form.set('sign_val', signVal);
+  async initUpload(options = {}) {
+    const { timeStamp = null, cipher = null } = options;
+    // 115 的 token 里带 appversion，且会校验它属于当前客户端；再把「秒/毫秒」
+    // 两种时间戳一起试，四个组合里任意一个过了就行，全失败才把最后一个错误抛出去。
+    const prints = [await this.getClientFingerprint()];
+    if (prints[0].appVersion !== APP_VERSION) {
+      prints.push({ appVersion: APP_VERSION, userAgent: `Mozilla/5.0 115Browser/${APP_VERSION}` });
     }
+    const clocks =
+      timeStamp === null || timeStamp === undefined ? [Date.now(), Math.floor(Date.now() / 1000)] : [Number(timeStamp)];
+    const variants = [];
+    for (const print of prints) {
+      for (const clock of clocks) variants.push({ ...print, timeStamp: clock });
+    }
+    let lastError = null;
+    const tried = [];
+    for (let i = 0; i < variants.length; i += 1) {
+      const variant = variants[i];
+      tried.push(`${variant.appVersion}@${variant.timeStamp}`);
+      try {
+        return await this.initUploadOnce({
+          ...options,
+          appVersion: variant.appVersion,
+          userAgent: variant.userAgent,
+          timeStamp: variant.timeStamp,
+          cipher: i === 0 && cipher ? cipher : new Ec115Cipher(),
+        });
+      } catch (err) {
+        lastError = err;
+        const message = String((err && err.message) || err);
+        const retriable = i < variants.length - 1 && /token invalid|\(code 400\)/i.test(message);
+        if (!retriable) throw err;
+      }
+    }
+    if (lastError && /token invalid|\(code 400\)/i.test(String(lastError.message || ''))) {
+      // 四个组合全被拒：说明不是「时间戳/版本写法」的问题，把试过的组合一起报出来。
+      lastError.message += ` · tried=[${tried.join(', ')}]`;
+    }
+    throw lastError;
+  }
+
+  async initUploadOnce({
+    fileName,
+    fileSize,
+    fileId,
+    dirId,
+    cipher,
+    signKey = '',
+    signVal = '',
+    appVersion = APP_VERSION,
+    userAgent = '',
+    timeStamp = null,
+    uidOverride = '',
+  }) {
+    const { userId, userKey } = await this.getUploadInfo();
+    // uid 默认用 uploadinfo 的 user_id；自检时会换几种写法试探（Cookie 里的 UID 可能带 _P1_ 后缀）。
+    const uid = String(uidOverride || userId);
+    const target = `U_1_${dirId}`;
+    const t = timeStamp === null || timeStamp === undefined ? Math.floor(Date.now() / 1000) : Number(timeStamp);
+    const uploadTokenValue = uploadToken(uid, fileId, fileSize, String(t), signKey, signVal, appVersion);
+    const fields = {
+      appid: '0',
+      appversion: appVersion,
+      fileid: fileId,
+      filename: fileName,
+      filesize: String(fileSize),
+      sig: signature(uid, userKey, fileId, target),
+      target,
+      t: String(t),
+      token: uploadTokenValue,
+      topupload: 'true',
+      userid: uid,
+    };
+    if (signKey && signVal) {
+      fields.sign_key = signKey;
+      fields.sign_val = signVal;
+    }
+    // 参考实现用 Go 的 url.Values.Encode()，表单按 key 的字母序拼接；
+    // 服务端是按「解密后的原始字节」做校验的，顺序得完全一致。
+    const form = new URLSearchParams();
+    for (const key of Object.keys(fields).sort()) form.set(key, fields[key]);
 
     const token = cipher.encodeToken(t);
     const body = cipher.encrypt(Buffer.from(form.toString(), 'utf8'));
@@ -160,7 +259,7 @@ class Uploader {
         body,
         headers: this.api.headers({
           'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'Mozilla/5.0 115Browser/27.0.5.7',
+          'User-Agent': userAgent || `Mozilla/5.0 115Browser/${appVersion}`,
         }),
         parseJson: false,
         timeout: 120000,
@@ -176,8 +275,12 @@ class Uploader {
     }
     if (json.state === false || (json.statuscode && json.statuscode !== 0 && json.statuscode !== 701)) {
       const detail = json.statusmsg || json.message || json.error || '';
+      // 把「token 是怎么算出来的」一并带出来：token 的每个输入都来自这里的参数，
+      // 报 400 token invalid 时，一眼能看出 uid / 大小 / 时间戳对不对。
       throw new Error(
-        `initupload rejected: ${detail || 'unknown'}${json.statuscode ? ` (code ${json.statuscode})` : ''}`
+        `initupload rejected: ${detail || 'unknown'}${json.statuscode ? ` (code ${json.statuscode})` : ''}` +
+          ` · uid=${uid} fileid=${String(fileId).slice(0, 8)}… size=${fileSize} t=${t} ` +
+          `token=${uploadTokenValue.slice(0, 8)}… sign=${signKey ? 'yes' : 'no'}`
       );
     }
     return {
@@ -188,7 +291,240 @@ class Uploader {
       callback: json.callback || null,
       signKey: json.sign_key || '',
       signCheck: json.sign_check || '',
+      // 自检时要能看出「哪个组合被 115 接受了」。
+      client: { appVersion, userAgent, timeStamp: t },
+      // 原样留一份给「秒传自检」用：115 出错时原因只在 statuscode / statusmsg 里。
+      raw: {
+        status: json.status,
+        statuscode: json.statuscode,
+        statusmsg: json.statusmsg || json.message || '',
+        pickcode: json.pickcode || '',
+        errno: json.errno,
+      },
     };
+  }
+
+  /**
+   * 秒传创建文件：只依赖内容 SHA1，不读本地盘。
+   *
+   * 场景是「快速转存」——主账号上已经有的文件，用辅助账号在它的盘里凭空建一条记录。
+   * 115 的秒传按内容去重，内容在池子里就直接返回 pickCode（status 2），一个字节都不传；
+   * status 1 = 池子里没有（要真传）；status 7 = 要求校验区间 SHA1（我们没有本地文件，
+   * 只能当未命中，交给调用方回退）。
+   *
+   * @returns {Promise<{ok: boolean, status: number, pickCode?: string, reason?: string}>}
+   */
+  async rapidAdd({ fileName, fileSize, sha1, dirId, fetchRange = null, attempts = 3 } = {}) {
+    if (!fileName) throw new Error('rapidAdd: 缺少文件名');
+    const fileId = String(sha1 || '').toUpperCase();
+    if (!fileId) return { ok: false, status: 0, reason: 'no_sha1' };
+    const size = Number(fileSize) || 0;
+    let lastError = null;
+    const max = Math.max(1, Number(attempts) || 1);
+    for (let attempt = 0; attempt < max; attempt += 1) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 400 * attempt));
+      try {
+        let result = await this.initUpload({
+          fileName,
+          fileSize: size,
+          fileId,
+          dirId,
+          cipher: new Ec115Cipher(),
+        });
+        // status 6/7/8 是「二次校验」：115 给出 sign_key 和一段字节区间，
+        // 要读到那段真实字节算大写 SHA1 当 sign_val 再提交一次才认。
+        // 转存场景里文件不在本地，所以由调用方提供 fetchRange 去主账号拉这几 MB。
+        let round = 0;
+        while (
+          [6, 7, 8].includes(Number(result.status)) &&
+          result.signKey &&
+          result.signCheck &&
+          typeof fetchRange === 'function' &&
+          round < 3
+        ) {
+          round += 1;
+          const [start, end] = parseSignCheck(result.signCheck);
+          if (!(end >= start)) break;
+          const chunk = await fetchRange(start, end);
+          if (!chunk || !chunk.length) break;
+          const signVal = crypto.createHash('sha1').update(chunk).digest('hex').toUpperCase();
+          result = await this.initUpload({
+            fileName,
+            fileSize: size,
+            fileId,
+            dirId,
+            signKey: result.signKey,
+            signVal,
+            cipher: new Ec115Cipher(),
+          });
+        }
+        if (result.status === 2) {
+          return {
+            ok: true,
+            status: 2,
+            pickCode: result.pickCode,
+            name: fileName,
+            size,
+            sha1: fileId,
+            signRound: round,
+            client: result.client,
+            raw: result.raw,
+          };
+        }
+        return {
+          ok: false,
+          status: result.status,
+          reason: result.status === 7 || result.status === 6 || result.status === 8 ? 'sign_check' : 'not_deduped',
+          raw: result.raw,
+        };
+      } catch (err) {
+        lastError = err;
+        // 辅助账号的登录态失效（拉不到 uploadinfo/userkey）没法靠重试解决，
+        // 直接给调用方一个能翻译成人话的原因。
+        if (/userkey|uploadinfo|请重新登录|登录超时|未登录/i.test(String((err && err.message) || ''))) {
+          return { ok: false, status: 0, reason: 'login', error: err && err.message ? err.message : String(err) };
+        }
+      }
+    }
+    throw lastError || new Error('rapidAdd: 未知失败');
+  }
+
+  /**
+   * token 自检：用「肯定不存在的内容」做一次 initupload。
+   *
+   * 只验证 115 认不认我们的 token / sig / uid，不建任何文件：
+   * 内容哈希全 0、大小 1 字节，池子里不可能有 → token 正常时回 status 1（未命中）或 7（要求校验）。
+   * 回 400 token invalid 就说明 token 的输入和 115 的认知不一致（uid 串号 / 时间偏差 / appver）。
+   *
+   * @returns {Promise<object>} 诊断信息，绝不抛错
+   */
+  async probeToken({ dirId = '0', fileId = '', fileSize = 0 } = {}) {
+    const cookieUid = String((this.api && this.api.cookie && this.api.cookie.UID) || '');
+    let info = null;
+    try {
+      info = await this.getUploadInfo();
+    } catch (err) {
+      return {
+        ok: false,
+        stage: 'uploadinfo',
+        statuscode: 0,
+        statusmsg: String((err && err.message) || err),
+        userId: 0,
+        cookieUid,
+        userkeyLength: 0,
+      };
+    }
+    // 优先用真实内容做探针：115 对「全 0 哈希 + 1 字节」这种明显假的内容可能
+    // 直接回 400，那会伪装成 token 有问题。没有真实内容时才退化成合成探针。
+    const real = Boolean(fileId) && Number(fileSize) > 0;
+    const probeFileId = real ? String(fileId).toUpperCase() : '0'.repeat(40);
+    const probeSize = real ? Number(fileSize) : 1;
+    const base = {
+      userId: info.userId,
+      cookieUid,
+      userkeyLength: String(info.userKey || '').length,
+      uidMatch: !cookieUid || String(info.userId) === cookieUid,
+      synthetic: !real,
+    };
+    try {
+      const result = await this.initUpload({
+        fileName: real ? 'probe.mkv' : '.115drive-probe',
+        fileSize: probeSize,
+        fileId: probeFileId,
+        dirId,
+        cipher: new Ec115Cipher(),
+      });
+      return { ok: true, stage: 'initupload', status: result.status, statuscode: result.raw && result.raw.statuscode, statusmsg: result.raw && result.raw.statusmsg, ...base };
+    } catch (err) {
+      const message = String((err && err.message) || err);
+      const m = /\(code (\d+)\)/.exec(message);
+      return {
+        ok: false,
+        stage: 'initupload',
+        statuscode: m ? Number(m[1]) : 0,
+        statusmsg: message,
+        ...base,
+      };
+    }
+  }
+
+  /**
+   * 与 115 对时：读一次 web 接口响应头里的 `Date`，算本机时钟偏差（毫秒）。
+   *
+   * token 里带时间戳（115 目前认秒级，见 initUpload 的兜底），本机时间跑偏会让
+   * initupload 直接判 token invalid，所以先把「是不是时间的问题」排除掉。
+   *
+   * @returns {Promise<{skewMs:number, serverDate:string}|null>} 拿不到时返回 null，绝不抛错
+   */
+  async serverSkewMs() {
+    try {
+      const res = await request('https://webapi.115.com/files?cid=0&limit=1&offset=0', {
+        method: 'GET',
+        headers: this.api.headers({}),
+        parseJson: false,
+        timeout: 15000,
+      });
+      const header = res && res.headers && (res.headers.date || res.headers.Date);
+      if (!header) return null;
+      const server = Date.parse(header);
+      if (!Number.isFinite(server)) return null;
+      return { skewMs: server - Date.now(), serverDate: header };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * token 组合试探：真实内容 + 几种可能的写法，看 115 认哪一种。
+   *
+   * 只用「一个已有的文件（fileId/fileSize）」发 initupload，不会上传任何字节；
+   * 命中会返回 status 1/7（未命中），全部 400 就说明是 115 侧或时间的问题。
+   *
+   * @returns {Promise<object>} 每个组合的结果，绝不抛错
+   */
+  async probeTokenMatrix({ fileId, fileSize, fileName = 'probe.mkv', dirId = '0' } = {}) {
+    const info = await this.getUploadInfo();
+    const cookieUid = String((this.api && this.api.cookie && this.api.cookie.UID) || '');
+    const now = Date.now();
+    const uids = [{ label: 'uploadinfo.uid', value: String(info.userId) }];
+    if (cookieUid && cookieUid !== String(info.userId)) {
+      uids.push({ label: 'Cookie.UID', value: cookieUid });
+    }
+    const clocks = [
+      { label: '秒', value: Math.floor(now / 1000) },
+      { label: '毫秒', value: now },
+    ];
+    const apps = [APP_VERSION];
+    const results = [];
+    for (const uid of uids) {
+      for (const clock of clocks) {
+        for (const app of apps) {
+          const item = { uid: uid.label, clock: clock.label, app };
+          try {
+            const r = await this.initUpload({
+              fileName,
+              fileSize: Number(fileSize) || 1,
+              fileId: String(fileId || '0'.repeat(40)),
+              dirId,
+              cipher: new Ec115Cipher(),
+              appVersion: app,
+              timeStamp: clock.value,
+              uidOverride: uid.value,
+            });
+            item.ok = true;
+            item.status = r.status;
+            results.push(item);
+            // 认了就停：再试下去只是多打接口。
+            return { userId: info.userId, cookieUid, userkeyLength: String(info.userKey || '').length, results };
+          } catch (err) {
+            item.ok = false;
+            item.message = String((err && err.message) || err).slice(0, 120);
+            results.push(item);
+          }
+        }
+      }
+    }
+    return { userId: info.userId, cookieUid, userkeyLength: String(info.userKey || '').length, results };
   }
 
   async verify(dirId, sha1) {
@@ -346,4 +682,4 @@ function guessContentType(name) {
   return map[ext] || 'application/octet-stream';
 }
 
-module.exports = { Uploader, digestFile, signature, uploadToken, OSS_ENDPOINT };
+module.exports = { Uploader, digestFile, signature, uploadToken, parseSignCheck, OSS_ENDPOINT };

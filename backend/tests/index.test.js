@@ -406,3 +406,89 @@ test('迁移索引目录：换盘后按同一账号重新绑定并重新加载',
   assert.equal(index.nodes.size, 0, '换目录后旧数据必须清掉，等重建/重新加载');
   assert.equal(index.loaded, true);
 });
+
+test('索引留存：退出登录、换号、升级后都还能读回上次建的索引（不用白扫一遍）', async () => {
+  const { dir, index } = makeIndex({ tree: fakeTree() });
+  index.bindAccount({ UID: '777' });
+  await scan(index);
+  await index.flush();
+  assert.ok(fs.existsSync(index.file), '本账号文件要落盘');
+  assert.ok(fs.existsSync(index.mirrorFile), '镜像文件要落盘');
+
+  // 1) 退出登录（没有 UID）：文件变成 index.json，就是刚才写下的镜像。
+  const loggedOut = new DriveIndex({ dir, getApi: () => null, onError: () => {} });
+  loggedOut.bindAccount({});
+  await loggedOut.load();
+  assert.equal(loggedOut.ready, true, '退出登录后索引仍然可用');
+  assert.equal(loggedOut.status().total, index.status().total);
+
+  // 2) 重新登录成另一个账号：本账号文件不存在，沿用镜像。
+  const other = new DriveIndex({ dir, getApi: () => null, onError: () => {}, onLog: () => {} });
+  other.bindAccount({ UID: '424242' });
+  assert.ok(!fs.existsSync(path.join(dir, 'index-424242.json')));
+  await other.load();
+  assert.equal(other.ready, true, '换号后索引仍然可用');
+  assert.equal(other.status().sourceUid, '777', '沿用时要记录原索引属于哪个账号');
+
+  // 3) 原账号再登录回来：读自己的文件，不依赖镜像。
+  const back = new DriveIndex({ dir, getApi: () => null, onError: () => {}, onLog: () => {} });
+  back.bindAccount({ UID: '777' });
+  await back.load();
+  assert.equal(back.ready, true);
+  assert.equal(back.loadedFrom, back.file);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('索引留存：主文件写坏时自动退回 .bak，不会直接清空', async () => {
+  const { dir, index } = makeIndex({ tree: fakeTree() });
+  index.bindAccount({ UID: '778' });
+  await scan(index);
+  await index.flush();
+  const total = index.status().total;
+  assert.ok(fs.existsSync(`${index.file}.bak`), '保存时应留一份备份');
+
+  fs.writeFileSync(index.file, '{"version":2,"nodes":[[', 'utf8'); // 半个 JSON
+  const again = new DriveIndex({ dir, getApi: () => null, onError: () => {}, onLog: () => {} });
+  again.bindAccount({ UID: '778' });
+  await again.load();
+  assert.equal(again.ready, true);
+  assert.equal(again.status().total, total);
+  assert.ok(again.loadedFrom.endsWith('.bak'));
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('索引留存：点「清空索引」会连镜像和备份一起删掉，重启不会自己长回来', async () => {
+  const { dir, index } = makeIndex({ tree: fakeTree() });
+  index.bindAccount({ UID: '779' });
+  await scan(index);
+  await index.flush();
+  const files = [index.file, `${index.file}.bak`, index.mirrorFile].filter(Boolean);
+  for (const file of files) assert.ok(fs.existsSync(file), `应存在 ${file}`);
+
+  await index.clear();
+  for (const file of files) assert.equal(fs.existsSync(file), false, `${file} 应被删掉`);
+
+  const again = new DriveIndex({ dir, getApi: () => null, onError: () => {}, onLog: () => {} });
+  again.bindAccount({ UID: '779' });
+  await again.load();
+  assert.equal(again.ready, false, '清空后不能从镜像里复活');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('索引留存：flush 立刻落盘（升级停进程前那一次保存不会丢）', async () => {
+  const { dir, index } = makeIndex({ tree: fakeTree() });
+  index.bindAccount({ UID: '780' });
+  await scan(index);
+  // 扫描完会排一个 800ms 防抖保存；这里不等它，直接走退出流程。
+  await index.flush();
+  const again = new DriveIndex({ dir, getApi: () => null, onError: () => {}, onLog: () => {} });
+  again.bindAccount({ UID: '780' });
+  await again.load();
+  assert.equal(again.ready, true);
+  assert.equal(again.status().total, index.status().total);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -200,6 +200,11 @@ class TtlCache {
     }
   }
 
+  /** 精确删一个 key（秒传/建目录后要立刻看到变化时用）。 */
+  delete(key) {
+    this.map.delete(key);
+  }
+
   clear() {
     this.map.clear();
   }

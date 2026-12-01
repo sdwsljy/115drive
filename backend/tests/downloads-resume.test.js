@@ -517,3 +517,106 @@ test('三个任务并发后重启：第 2、3 个任务点继续也要从上次�
   await new Promise((r) => setTimeout(r, 100));
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
 });
+
+/**
+ * 416 InvalidRange：本地 .part 比远端对象还大（迁移/中断留下的脏尾巴）。
+ * 远端会回 416 + `bytes *\/<大小>`，我们要截掉多余的字节当完成，而不是判失败或从头下。
+ */
+function oversizeCdn(body) {
+  const state = { ranges: [] };
+  const server = http.createServer((req, res) => {
+    const range = req.headers.range || '';
+    state.ranges.push(range);
+    const m = /bytes=(\d+)-(\d*)/.exec(range);
+    const start = m ? Number(m[1]) : 0;
+    if (start >= body.length) {
+      res.writeHead(416, {
+        'content-type': 'application/xml',
+        'content-range': `bytes */${body.length}`,
+      });
+      res.end(
+        `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidRange</Code>` +
+          `<Message>The requested range cannot be satisfied.</Message>` +
+          `<ActualObjectSize>${body.length}</ActualObjectSize></Error>`
+      );
+      return;
+    }
+    const end = m && m[2] ? Number(m[2]) : body.length - 1;
+    const chunk = body.subarray(start, end + 1);
+    res.writeHead(206, {
+      'content-type': 'application/octet-stream',
+      'content-length': chunk.length,
+      'content-range': `bytes ${start}-${end}/${body.length}`,
+    });
+    res.end(chunk);
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ base: `http://127.0.0.1:${server.address().port}/f.bin`, state, close: () => server.close() });
+    });
+  });
+}
+
+test('416 InvalidRange：本地 .part 比远端大时截到远端大小算完成，不失败也不重下', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-416-test-'));
+  const body = Buffer.alloc(300 * 1024);
+  for (let i = 0; i < body.length; i += 1) body[i] = i % 241;
+  const cdn = await oversizeCdn(body);
+  const outDir = path.join(dir, 'out');
+  const cacheDir = path.join(dir, 'cache');
+  const stateFile = path.join(dir, 'downloads.json');
+  const partPath = path.join(cacheDir, 'd1.part');
+  await fsp.mkdir(outDir, { recursive: true });
+  await fsp.mkdir(cacheDir, { recursive: true });
+  // 正确内容后面多挂了 90KB 脏尾巴，总大小因此比远端大
+  await fsp.writeFile(partPath, Buffer.concat([body, Buffer.alloc(90 * 1024, 7)]));
+  const partSize = (await fsp.stat(partPath)).size;
+  await fsp.writeFile(
+    stateFile,
+    JSON.stringify({
+      version: 1,
+      tasks: [
+        {
+          id: 'd1',
+          name: 'f.bin',
+          total: partSize,
+          received: partSize,
+          status: 'interrupted',
+          error: '应用重启，下载已中断',
+          pickCode: 'p1',
+          target: path.join(outDir, 'f.bin'),
+          partPath,
+          createdAt: Date.now(),
+          attempts: 0,
+          mode: 'single',
+        },
+      ],
+    })
+  );
+  const api = {
+    cookieHeader: 'UID=1',
+    async downloadUrl() {
+      return { url: cdn.base, ua: 'test-ua', cookie: '' };
+    },
+  };
+  const manager = new DownloadManager({ dir: outDir, cacheDir, stateFile, getApi: () => api });
+  await manager.load();
+  manager.retry('d1');
+
+  let task = null;
+  for (let i = 0; i < 200; i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+    task = manager.get('d1');
+    if (task.status === 'done' || task.status === 'error') break;
+  }
+  assert.equal(task.status, 'done', task.error || '');
+  assert.equal(task.total, body.length, '总大小要对齐远端实际大小');
+  const saved = await fsp.readFile(path.join(outDir, 'f.bin'));
+  assert.ok(saved.equals(body), '截掉脏尾巴后内容必须完整');
+  assert.equal(cdn.state.ranges.length, 1, '只需要一次 416 探明大小，不该重下');
+  assert.ok(cdn.state.ranges[0].startsWith('bytes='), '第一次也是续传请求');
+
+  cdn.close();
+  await new Promise((r) => setTimeout(r, 50));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});

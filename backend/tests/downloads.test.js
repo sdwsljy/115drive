@@ -87,7 +87,7 @@ test('下载完成后文件内容与大小正确，任务状态为 done', async 
   await cdn.close();
 });
 
-test('同名文件自动加「 (1)」后缀，不覆盖已有文件', async () => {
+test('同名文件用原名覆盖（不再生成「 (1)」副本）', async () => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dl-'));
   await fsp.writeFile(path.join(dir, 'same.bin'), 'old');
   const body = Buffer.from('new-content');
@@ -95,9 +95,9 @@ test('同名文件自动加「 (1)」后缀，不覆盖已有文件', async () =
   const manager = makeManager(dir, { cookieHeader: '', downloadUrl: async () => ({ url: cdn.url }), getFileInfo: async () => [] });
 
   const task = await manager.add({ pickCode: 'pc2', name: 'same.bin', total: body.length });
-  assert.equal(path.basename(task.target), 'same (1).bin');
+  assert.equal(path.basename(task.target), 'same.bin');
   await waitFor(manager, task.id, ['done', 'error']);
-  assert.equal(await fsp.readFile(path.join(dir, 'same.bin'), 'utf8'), 'old');
+  assert.equal(await fsp.readFile(path.join(dir, 'same.bin'), 'utf8'), 'new-content');
   await cdn.close();
 });
 
@@ -278,12 +278,15 @@ test('并发上限生效：同时启动的任务数不超过 concurrency', async
   await new Promise((r) => slowServer.close(r));
 });
 
-test('sanitizeName / uniquePath 处理非法字符与重名', async () => {
+test('sanitizeName / uniquePath 处理非法字符与同名覆盖', async () => {
   assert.equal(sanitizeName('a/b:c*?"<>|.txt'), 'a_b_c______.txt');
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dl-'));
   await fsp.writeFile(path.join(dir, 'n.txt'), '');
-  const p = await uniquePath(dir, 'n.txt');
-  assert.equal(path.basename(p), 'n (1).txt');
+  // 同名文件：直接用原名（覆盖），保证落盘名字与网盘一致。
+  assert.equal(path.basename(await uniquePath(dir, 'n.txt')), 'n.txt');
+  // 同名的是目录：没法覆盖，才加「(1)」。
+  await fsp.mkdir(path.join(dir, 'd.txt'));
+  assert.equal(path.basename(await uniquePath(dir, 'd.txt')), 'd (1).txt');
 });
 
 test('目录浏览：列出子目录、跳过文件与隐藏目录、给出上级', async () => {
@@ -454,7 +457,10 @@ test('整理缓存：已完成任务在缓存里还留着 .part 时，reconcile 
     await assert.rejects(fsp.stat(leftover), '缓存里的临时文件应被搬走');
   } finally {
     await cdn.close();
-    await fsp.rm(dir, { recursive: true, force: true });
+    // Windows 上刚写完的文件偶尔被系统/杀软短暂占用，清理失败不该让用例变红。
+    await fsp
+      .rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      .catch(() => {});
   }
 });
 
@@ -487,5 +493,142 @@ test('同一个文件重复添加会复用队列里的任务，不会下两份',
 
   await new Promise((r) => setTimeout(r, 80));
   await manager.save();
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('限速迁移：任务切到辅助账号后从已下载的字节接着下，不从头再来', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dl-migrate-'));
+  const body = Buffer.from('migrate-'.repeat(40000)); // ~320KB
+  // 慢速 CDN：每 64KB 间隔 25ms，保证任务下到一半时还能来得及迁移。
+  const ranges = [];
+  const server = http.createServer((req, res) => {
+    ranges.push(req.headers.range || '');
+    const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range || '');
+    const start = m ? Number(m[1]) : 0;
+    const end = m && m[2] ? Math.min(Number(m[2]), body.length - 1) : body.length - 1;
+    const chunk = body.subarray(start, end + 1);
+    const headers = { 'Content-Type': 'application/octet-stream', 'Content-Length': String(chunk.length), 'Accept-Ranges': 'bytes' };
+    if (start > 0 || end < body.length - 1) headers['Content-Range'] = `bytes ${start}-${end}/${body.length}`;
+    res.writeHead(start > 0 || end < body.length - 1 ? 206 : 200, headers);
+    let at = 0;
+    const timer = setInterval(() => {
+      if (at >= chunk.length) {
+        clearInterval(timer);
+        res.end();
+        return;
+      }
+      res.write(chunk.subarray(at, at + 16384));
+      at += 16384;
+    }, 25);
+    req.on('close', () => clearInterval(timer));
+  });
+  const url = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}/move.bin`));
+  });
+
+  let auxCalls = 0;
+  const mainApi = { cookieHeader: 'UID=main', downloadUrl: async () => ({ url }), getFileInfo: async () => [] };
+  const auxApi = {
+    cookieHeader: 'UID=aux',
+    downloadUrl: async () => {
+      auxCalls += 1;
+      return { url };
+    },
+    getFileInfo: async () => [],
+  };
+  const manager = new DownloadManager({
+    dir,
+    getApi: () => mainApi,
+    getAccountApi: (id) => (id === 'a9' ? auxApi : mainApi),
+    stateFile: path.join(dir, 'downloads.json'),
+    onError: () => {},
+    concurrency: 1,
+  });
+
+  const task = await manager.add({ pickCode: 'pc-main', name: 'move.bin', total: body.length });
+  // 下到一部分再迁移（模拟限速检测触发）。
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const now = manager.get(task.id);
+    if (now && now.received > 0 && now.status === 'running') break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const beforeBytes = manager.get(task.id).received;
+  assert.ok(beforeBytes > 0, '迁移前应该已经下了一点');
+
+  const moved = await manager.migrate(task.id, { pickCode: 'pc-aux', accountId: 'a9', transferBatch: 't1' });
+  assert.equal(moved.account, 'a9');
+  assert.equal(moved.pickCode, 'pc-aux');
+  assert.equal(moved.migrated, true);
+  assert.equal(moved.transferBatch, 't1');
+  assert.ok(moved.received >= beforeBytes * 0.5, '迁移要保留已下载进度');
+
+  const done = await waitFor(manager, task.id, ['done', 'error'], 8000);
+  assert.equal(done.status, 'done', done.error);
+  assert.equal(done.account, 'a9');
+  const saved = await fsp.readFile(path.join(dir, 'move.bin'));
+  assert.ok(saved.equals(body), '迁移后内容要完整');
+  assert.ok(auxCalls >= 1, '应该用辅助账号换过链');
+  const resumed = ranges.filter((r) => /^bytes=[1-9]/.test(r));
+  assert.ok(resumed.length >= 1, `应该有续传请求，实际 ${JSON.stringify(ranges.slice(0, 5))}`);
+
+  await manager.save();
+  await new Promise((r) => server.close(r));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('换链返回「请重新登录」时任务标记 needLogin，重新登录后能自动续传', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dl-login-'));
+  const body = Buffer.from('x'.repeat(4096));
+  // 第一次换链模拟 115 的登录失效（文案与真实响应一致），第二次恢复正常。
+  let calls = 0;
+  let authed = false;
+  const cdn = await fakeCdn(body);
+  const api = {
+    cookieHeader: 'UID=1',
+    downloadUrl: async () => {
+      calls += 1;
+      if (!authed) {
+        const err = new Error('115 登录状态已失效（换链接口要求重新登录）');
+        err.code = 'LOGIN_EXPIRED';
+        err.status = 401;
+        throw err;
+      }
+      return { url: cdn.url };
+    },
+    getFileInfo: async () => [],
+  };
+  const manager = makeManager(dir, api);
+
+  const task = await manager.add({ pickCode: 'pc-login', name: 'login.bin', total: body.length });
+  const failed = await waitFor(manager, task.id, ['error', 'done']);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.needLogin, true, '登录失效要能被前端识别');
+  assert.match(failed.error, /登录/);
+
+  // 模拟「重新登录」：cookie 恢复后调用 retryLoginFailed()，任务应自动重排并下载完成。
+  authed = true;
+  assert.equal(manager.retryLoginFailed(), 1);
+  const done = await waitFor(manager, task.id, ['done', 'error']);
+  assert.equal(done.status, 'done', done.error);
+  assert.equal(done.needLogin, false);
+  assert.ok(calls >= 2);
+
+  await manager.save();
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('uniquePath：同名一律用原名覆盖，只有同名项是目录时才加后缀', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'uniq-'));
+  await fsp.writeFile(path.join(dir, 'A.mkv'), Buffer.alloc(10));
+  // 同名文件（不管大小）都直接用原名，保证「最后的名字 = 网盘里的名字」。
+  assert.equal(await uniquePath(dir, 'A.mkv', 10), path.join(dir, 'A.mkv'));
+  assert.equal(await uniquePath(dir, 'A.mkv', 11), path.join(dir, 'A.mkv'));
+  assert.equal(await uniquePath(dir, 'A.mkv', 0), path.join(dir, 'A.mkv'));
+  // 没有同名文件时用原名。
+  assert.equal(await uniquePath(dir, 'B.mkv', 0), path.join(dir, 'B.mkv'));
+  // 同名的是目录时没法覆盖，才退到「(1)」。
+  await fsp.mkdir(path.join(dir, 'C.mkv'));
+  assert.equal(await uniquePath(dir, 'C.mkv', 0), path.join(dir, 'C (1).mkv'));
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });

@@ -20,6 +20,8 @@ const { DriveIndex } = require('./lib/index');
 const { DownloadManager } = require('./lib/downloads');
 const { StrmLibrary, normalizeBase } = require('./lib/strm');
 const { TransferStats } = require('./lib/stats');
+const { AccountPool } = require('./lib/accounts');
+const { TransferPipeline } = require('./lib/transfer');
 const { SyncManager } = require('./lib/sync');
 const fnos = require('./lib/fnos');
 const { makeRouter, createHandler } = require('./lib/routes');
@@ -40,7 +42,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.0.0',
+  version: '1.3.3',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -152,7 +154,18 @@ async function moveDir(from, to) {
 }
 
 let api = null;
-function getApi() {
+// 账号池：主账号 + 辅助账号（主账号被限速时转存到辅助账号再下载）。
+let accounts = null;
+let transfer = null;
+
+/**
+ * 取某个账号的客户端。不传 = 主账号；辅助账号由账号池按需创建。
+ */
+function getApi(accountId = 'main') {
+  if (accountId && accountId !== 'main' && accounts) {
+    const aux = accounts.api(accountId);
+    if (aux) return aux;
+  }
   if (!api) {
     api = new Api115({ cookie: store.get('cookie') || {}, limits: config.limits });
   }
@@ -177,6 +190,16 @@ async function applyLimits(patch = {}, { persist = false } = {}) {
     if (Number.isFinite(n)) config.limits[key] = Math.min(max, Math.max(min, Math.round(n)));
   }
   getApi().configureLimits(config.limits);
+  // 辅助账号也是 115 的账号，限流参数要一起生效，否则会把风控额度打满。
+  if (accounts) {
+    for (const entry of accounts.auxList()) {
+      try {
+        accounts.api(entry.id).configureLimits(config.limits);
+      } catch (err) {
+        console.error(`[115drive] 辅助账号限流设置失败（${entry.name}）：${err.message}`);
+      }
+    }
+  }
   // 下载并发只认这里（风控保护 → 同时下载），不再由「下载到 NAS」单独设置。
   downloads.setConcurrency(config.limits.downloadConcurrency);
   // 索引扫描限流独立生效（只有扫描/单目录刷新走它）。
@@ -191,9 +214,14 @@ async function applyLimits(patch = {}, { persist = false } = {}) {
 
 // 注意：Uploader 必须在 store.load() 之后创建，否则 getApi() 会用一个
 // 还没有 cookie 的 Api115 实例并把它缓存下来（重启后登录态“消失”就是这个原因）。
-let uploader = null;
-function getUploader() {
-  if (!uploader) uploader = new Uploader(getApi(), { onTransfer: (kind, bytes) => stats.add(kind, bytes) });
+// 每个账号一个 Uploader：uploadinfo 的 userkey 是按账号签名的，混用会全部 sign 失败。
+const uploaders = new Map();
+function getUploader(accountId = 'main') {
+  const id = String(accountId || 'main');
+  let uploader = uploaders.get(id);
+  if (uploader) return uploader;
+  uploader = new Uploader(getApi(id), { onTransfer: (kind, bytes) => stats.add(kind, bytes) });
+  uploaders.set(id, uploader);
   return uploader;
 }
 
@@ -208,6 +236,7 @@ const index = new DriveIndex({
   dir: path.join(dataDir, 'index'),
   getApi,
   onError: (err) => console.error(`[115drive] index: ${err.message}`),
+  onLog: (msg) => console.log(`[115drive] index: ${msg}`),
 });
 
 // NAS 端下载：把 115 上的文件真正落到 NAS 的目录里，浏览器只负责发起和看进度。
@@ -215,12 +244,88 @@ const downloads = new DownloadManager({
   dir: config.downloadDir,
   stateFile: path.join(dataDir, 'downloads.json'),
   getApi,
+  getAccountApi: (id) => getApi(id),
   concurrency: 2,
   roots: allowedDownloadRoots(config.downloadDir),
   onTransfer: (kind, bytes) => stats.add(kind, bytes),
+  onAccountBytes: (accountId, kind, bytes) => {
+    if (kind === 'download' && accounts) accounts.record(accountId, bytes);
+  },
+  onTaskDone: (task) => {
+    if (transfer) transfer.onTaskDone(task);
+  },
   onLog: (entry) => console.log(`[115drive] downloads: ${entry.message}`),
   onError: (err) => console.error(`[115drive] downloads: ${err.message}`),
 });
+
+// 账号池与转存流水线的构造只依赖 store/下载器，真正的 cookie 在 main() 里 load 时读取。
+accounts = new AccountPool({
+  store,
+  getMainApi: () => getApi(),
+  onError: (err) => console.error(`[115drive] accounts: ${err.message}`),
+});
+transfer = new TransferPipeline({
+  accounts,
+  downloads,
+  store,
+  index,
+  getUploader: (id) => getUploader(id),
+  onError: (err) => console.error(`[115drive] transfer: ${err.message}`),
+  onLog: (entry) => console.log(`[115drive] transfer: ${entry.message}`),
+});
+
+/**
+ * 下载任务的账号路由：所有入口（手动下载 / 目录同步 / 文件夹批量）都走
+ * DownloadManager.add()，这里决定「用主账号下」还是「转存到辅助账号再下」。
+ *
+ * 返回 { accountId } = 换账号直接下；
+ * 返回 { task } = 已经转存、先用一个占位任务给界面看（状态「转存中」）；
+ * 返回 null = 主账号下（或转存失败，回退慢速主账号）。
+ */
+downloads.beforeAdd = async (job) => {
+  if (!accounts || !transfer) return null;
+  if (accounts.policy.mode === 'off' || accounts.policy.mode === 'manual') return null;
+  const route = accounts.route({ size: job.total });
+  if (!route.viaTransfer) {
+    return route.accountId && route.accountId !== 'main' ? { accountId: route.accountId } : null;
+  }
+  if (!job.fileId) return null; // 没有 file_id 就没法秒传，只能主账号下
+  try {
+    const info = transfer.enqueue(
+      [{ fileId: job.fileId, pickCode: job.pickCode, name: job.name, size: job.total, targetDir: job.dir }],
+      { accountId: route.accountId, reason: '主账号额度/速度受限' },
+    );
+    console.log(`[115drive] transfer: 转存批次 ${info.batchId}（${info.accountId}）${job.name}`);
+    return {
+      task: {
+        id: `x${info.batchId}`,
+        name: job.name,
+        dir: job.dir,
+        target: '',
+        total: job.total,
+        received: 0,
+        percent: 0,
+        mode: 'transfer',
+        segments: 0,
+        segmentSize: 0,
+        speed: 0,
+        status: 'transferring',
+        error: '',
+        pickCode: job.pickCode,
+        account: info.accountId,
+        transferBatch: info.batchId,
+        httpStatus: 0,
+        httpBody: '',
+        attempts: 0,
+        createdAt: Date.now(),
+        finishedAt: 0,
+      },
+    };
+  } catch (err) {
+    console.error(`[115drive] transfer: 转存失败，回退主账号：${err.message}`);
+    return null;
+  }
+};
 
 /**
  * STRM 媒体库：把索引里的视频写成 .strm，播放交给 /p/<fileId> 现场换链。
@@ -546,17 +651,21 @@ async function saveCookie(cookie) {
   await store.set({ cookie });
   await store.save();
   getApi().setCookie(cookie);
+  if (accounts) accounts.syncMainCookie();
   index.bindAccount(cookie);
   await index.load();
-  await stats.load();
-  console.log(`[115drive] stats: download total=${stats.snapshot().download.total} upload total=${stats.snapshot().upload.total}`);
+  // 统计只在启动时加载一次；切账号不影响本机流量累计，重复 load 还会把未落盘的增量丢掉。
+  if (!stats.loaded) await stats.load();
+  // 重新登录后，把因为「登录失效」失败的任务自动排回队列（已下载的部分会续传）。
+  downloads.retryLoginFailed();
 }
 
 async function clearCookie() {
   await store.set({ cookie: {} });
   await store.save();
   getApi().setCookie({});
-  index.bindAccount({});
+  // 退出登录不动本地索引：下次登录（哪怕是别的账号）还能沿用，省掉一遍全量扫描。
+  await index.flush().catch(() => {});
 }
 
 /** 索引设置默认值：默认每天 03:00 增量更新一次，只索引前 20 层（对齐 115PRO 的采集设置）。 */
@@ -675,6 +784,8 @@ const ctx = {
   store,
   getApi,
   getUploader,
+  accounts,
+  transfer,
   index,
   downloads,
   strm,
@@ -720,12 +831,87 @@ async function safeRestore(label, fn, fallback) {
   }
 }
 
+/**
+ * 每 30 秒采样一次下载速度，做两件事：
+ *   1. 按账号汇总：连续两次低于阈值 → 该账号标记「限速中」，之后的新任务直接转存到辅助账号；
+ *   2. 按任务看：某个主账号任务持续低于阈值（默认 10MB/s，约 2 分钟）→ 就地把这个任务转存到辅助账号、
+ *      从已下载的字节继续下（同步任务的下载同样适用）。
+ * 只对「有任务在跑、且总量 > 200MB」的账号判定，避免刚起速或小文件误判。
+ */
+function startThrottleWatch() {
+  let lastAt = Date.now();
+  const lastBytes = new Map();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const dt = Math.max(1, (now - lastAt) / 1000);
+    lastAt = now;
+    let running = [];
+    try {
+      running = downloads.list().filter((task) => task.status === 'running');
+    } catch {
+      return;
+    }
+    const perAccount = new Map();
+    for (const task of running) {
+      const id = String(task.account || 'main');
+      const item = perAccount.get(id) || { bytes: 0, total: 0 };
+      item.bytes += Number(task.received || 0);
+      item.total += Number(task.total || 0);
+      perAccount.set(id, item);
+    }
+    for (const [id, item] of perAccount) {
+      const prev = lastBytes.get(id) || item.bytes;
+      const speed = Math.max(0, (item.bytes - prev) / dt);
+      lastBytes.set(id, item.bytes);
+      if (item.total > 200 * 1024 * 1024 && speed > 0) {
+        accounts.observeSpeed(id, speed);
+      }
+    }
+    for (const id of [...lastBytes.keys()]) {
+      if (!perAccount.has(id)) lastBytes.delete(id);
+    }
+    // 按任务看速度：主账号某个任务持续低于阈值时，单独把它转存到辅助账号继续下。
+    // 同步任务也是走 downloads.add，所以同样适用。
+    if (transfer) {
+      try {
+        transfer.watchSpeeds(running);
+      } catch (err) {
+        console.error('[115drive] transfer watch:', (err && err.message) || err);
+      }
+    }
+  }, 30000);
+  if (timer.unref) timer.unref();
+  return timer;
+}
+
 async function main() {
   await fsp.mkdir(config.dataDir, { recursive: true });
   await fsp.mkdir(config.tmpDir, { recursive: true });
   await store.load();
   // store 里的 cookie 必须回填给 Api115：模块加载期还没读到配置。
   getApi().setCookie(store.get('cookie') || {});
+  // 流量统计必须在这里读盘：否则每次重启/升级后内存从 0 开始，
+  // 下一个任务落盘时会用 0 覆盖 stats.json（历史「更新后统计清零」就是这个）。
+  await stats.load();
+  console.log(`[115drive] stats: download total=${stats.snapshot().download.total} upload total=${stats.snapshot().upload.total}`);
+  // 登录态自检：换链接口对 cookie 的完整性比浏览更敏感（缺 KID 也会回「请重新登录」），
+  // 启动时打一行脱敏信息，出问题能对着日志判断是登录过期还是别的。
+  const cookieInfo = getApi().cookieInfo();
+  console.log(
+    `[115drive] cookie: uid=${cookieInfo.uid ? cookieInfo.uidMasked : '-'} cid=${cookieInfo.cid ? 'y' : 'n'} ` +
+      `seid=${cookieInfo.seid ? 'y' : 'n'} kid=${cookieInfo.kid ? 'y' : 'n'}`,
+  );
+  if (cookieInfo.uid && (!cookieInfo.seid || !cookieInfo.kid)) {
+    console.warn('[115drive] cookie 不完整（缺 SEID 或 KID）：浏览可能靠本地索引看不出来，但下载换链会报「请重新登录」');
+  }
+  await accounts.load();
+  await accounts.refreshAll().catch(() => {});
+  await transfer.load();
+  startThrottleWatch();
+  console.log(
+    `[115drive] accounts: aux=${accounts.auxList().length} mode=${accounts.policy.mode} ` +
+      `limit=${accounts.policy.dailyLimitGB}GB/day`,
+  );
   index.bindAccount(store.get('cookie') || {});
   await index.load();
   // 上次在设置页把索引/缓存挪到别的盘，这里按保存的路径恢复。
@@ -868,11 +1054,22 @@ async function main() {
     await listenTcp(config.port, { fatal: true });
   }
 
-  const shutdown = (signal) => {
+  const shutdown = async (signal) => {
     console.log(`[115drive] ${signal} received, shutting down`);
     for (const srv of servers) srv.close();
-    setTimeout(() => process.exit(0), 300).unref();
-    setTimeout(() => process.exit(0), 5000).unref();
+    // 升级 = 停进程再起新版：这里必须把内存里的索引/任务落到磁盘，
+    // 否则「刚扫完还没到 800ms 防抖」的那部分会丢（表现为升级后索引回到旧状态）。
+    const flushAll = Promise.all([
+      index.flush().catch((err) => console.error(`[115drive] index flush failed: ${err.message}`)),
+      downloads.save().catch((err) => console.error(`[115drive] downloads flush failed: ${err.message}`)),
+      store.save().catch((err) => console.error(`[115drive] store flush failed: ${err.message}`)),
+      // 同步任务也要落盘「停机时正在运行」这个状态：重启后要自动接着跑。
+      sync && typeof sync.flush === 'function'
+        ? sync.flush().catch((err) => console.error(`[115drive] sync flush failed: ${err.message}`))
+        : Promise.resolve(),
+    ]);
+    await Promise.race([flushAll, new Promise((r) => setTimeout(r, 2500))]);
+    process.exit(0);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));

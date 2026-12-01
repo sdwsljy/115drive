@@ -16,6 +16,7 @@ const login = require('./login');
 const { request } = require('./http');
 const { Semaphore } = require('./ratelimit');
 const junk = require('./junk');
+const { CHANGELOG } = require('./changelog');
 const { verify, normalizeBase, PLAY_PORT } = require('./strm');
 
 const MAX_JSON_BODY = 2 * 1024 * 1024;
@@ -210,6 +211,8 @@ function makeRouter(ctx) {
     moveStorage,
     getApi,
     getUploader,
+    accounts,
+    transfer,
     saveCookie,
     clearCookie,
     applyLimits,
@@ -259,8 +262,48 @@ function makeRouter(ctx) {
 
   // ---------------------------------------------------------------- 首页状态栏
 
-  add('GET', /^\/api\/overview$/, async (req, res) => {
+  // 登录态诊断：下载报「请重新登录」时，先看这里——cookie 缺哪个键、哪一步开始失败。
+  // 只回布尔值与脱敏 UID，不涉及 cookie 内容。
+  add('GET', /^\/api\/diag\/login$/, async (req, res) => {
     const api = getApi();
+    const check = async (fn) => {
+      try {
+        return { ok: true, value: await fn() };
+      } catch (err) {
+        return { ok: false, code: (err && err.code) || 0, status: (err && err.status) || 0, message: (err && err.message) || String(err) };
+      }
+    };
+    const cookie = api.cookieInfo();
+    const out = {
+      version: config.version,
+      cookie,
+      checks: {
+        login: await check(() => api.checkLogin()),
+        dir: await check(async () => ({ count: (await api.listDir(0, { refresh: true, limit: 10 })).length })),
+        user: await check(async () => {
+          const user = await api.getUser();
+          return { userId: user && user.userId, userName: user && user.userName };
+        }),
+      },
+      hint: '',
+    };
+    if (!cookie.uid) out.hint = '还没登录：用扫码或粘贴 Cookie 登录一次';
+    else if (!cookie.seid || !cookie.kid) out.hint = 'cookie 不完整（缺 SEID 或 KID）：请在设置页退出后重新登录';
+    else if (!out.checks.dir.ok) out.hint = '登录态已经失效：115 拒绝了这个 cookie，请重新登录';
+    sendJson(res, 200, out);
+  });
+
+  /** 版本号 + 更新说明：设置页「关于」用，未登录也能看。 */
+  add('GET', /^\/api\/about$/, async (req, res) => {
+    sendJson(res, 200, {
+      name: '115drive',
+      version: config.version,
+      repo: config.repo || 'https://github.com/sdwsljy/115drive',
+      changelog: CHANGELOG,
+    });
+  });
+
+  add('GET', /^\/api\/overview$/, async (req, res) => {    const api = getApi();
     if (!api.loggedIn) {
       sendJson(res, 200, { loggedIn: false, version: config.version });
       return;
@@ -283,7 +326,131 @@ function makeRouter(ctx) {
       downloads: downloads ? downloads.status() : null,
       index: index ? index.status() : null,
       transfer: stats ? stats.snapshot() : null,
+      account: accounts ? accounts.statusOf('main') : null,
     });
+  });
+
+  // ---------------------------------------------------------------- 多账号（辅助账号）
+
+  /** 账号池快照：主账号 + 辅助账号 + 今日用量 + 转存批次。cookie 只留在后端。 */
+  add('GET', /^\/api\/accounts$/, async (req, res) => {
+    if (!accounts) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    await accounts.refreshAll().catch(() => {});
+    sendJson(res, 200, {
+      ...accounts.snapshot(),
+      transfer: transfer ? transfer.snapshot() : null,
+      main: {
+        ...accounts.snapshotEntry(accounts.entries.get('main') || { id: 'main', cookie: {}, isMain: true }),
+        loggedIn: Boolean(getApi().loggedIn),
+      },
+    });
+  });
+
+  /** 添加辅助账号：粘贴辅助账号的 Cookie，后端验证通过才入库。 */
+  add('POST', /^\/api\/accounts$/, async (req, res) => {
+    if (!accounts) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    const body = await readJson(req);
+    const entry = await accounts.add(body.cookie || body.raw || '', body.name);
+    sendJson(res, 200, { ok: true, account: entry });
+  });
+
+  /** 限速策略（模式、每日上限、速度阈值、冷却、转存目录）。 */
+  add('POST', /^\/api\/accounts\/policy$/, async (req, res) => {
+    if (!accounts) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    const body = await readJson(req);
+    const policy = accounts.setPolicy(body || {});
+    sendJson(res, 200, { ok: true, policy });
+  });
+
+  /** 手动转存：{taskId} 把现有任务切到辅助账号（已下部分续传）或 {items:[...]} 批量秒传。 */
+  add('POST', /^\/api\/accounts\/transfer$/, async (req, res) => {
+    if (!accounts || !transfer) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    const body = await readJson(req);
+    const accountId = body.accountId ? String(body.accountId) : '';
+    if (body.taskId) {
+      const task = downloads.get(String(body.taskId));
+      if (!task) throw Object.assign(new Error('没有这个下载任务'), { status: 404 });
+      if (!task.fileId) {
+        throw Object.assign(
+          new Error('这个任务没有 file_id（老版本留下的），没法秒传；重新添加一次下载再转存'),
+          { status: 400 }
+        );
+      }
+      const result = transfer.enqueue(
+        [
+          {
+            fileId: task.fileId,
+            pickCode: task.pickCode,
+            name: task.name,
+            size: task.total,
+            targetDir: task.target ? path.dirname(task.target) : downloads.status().dir,
+            migrateTaskId: task.id,
+          },
+        ],
+        { accountId, reason: '手动转存' }
+      );
+      sendJson(res, 200, { ok: true, ...result, transfer: transfer.snapshot() });
+      return;
+    }
+    const list = Array.isArray(body.items) ? body.items : [];
+    const items = list
+      .map((item) => ({
+        fileId: String(item.fileId || item.id || ''),
+        pickCode: String(item.pickCode || ''),
+        name: String(item.name || ''),
+        size: Number(item.size) || 0,
+        sha1: String(item.sha1 || ''),
+        targetDir: String(item.dir || body.dir || downloads.status().dir || ''),
+      }))
+      .filter((item) => item.fileId || item.pickCode);
+    if (!items.length) throw Object.assign(new Error('没有要转存的文件'), { status: 400 });
+    const result = transfer.enqueue(items, { accountId, reason: '手动转存' });
+    sendJson(res, 200, { ok: true, ...result, transfer: transfer.snapshot() });
+  });
+
+  /** 秒传自检：把一个文件从取 SHA1 到「目录里查结果」全跑一遍，用于排查「辅助账号里没有文件」。 */
+  add('POST', /^\/api\/accounts\/diag-rapid$/, async (req, res) => {
+    if (!accounts || !transfer) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    const body = await readJson(req);
+    let fileId = String(body.fileId || '');
+    let name = String(body.name || '');
+    let size = Number(body.size) || 0;
+    if (!fileId && body.taskId) {
+      const task = downloads.get(String(body.taskId));
+      if (!task) throw Object.assign(new Error('没有这个下载任务'), { status: 404 });
+      fileId = String(task.fileId || '');
+      name = name || String(task.name || '');
+      size = size || Number(task.total) || 0;
+    }
+    if (!fileId) throw Object.assign(new Error('缺少 fileId（或在用的下载任务）'), { status: 400 });
+    const result = await transfer.diagnose(fileId, { name, size });
+    sendJson(res, 200, { ok: Boolean(result.ok), ...result, policy: accounts.policy });
+  });
+
+  /** 测试登录 / 修改名称或启用状态 / 删除 / 解除限速。 */
+  add('POST', /^\/api\/accounts\/([^/]+)\/test$/, async (req, res, url, match) => {
+    if (!accounts) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    const account = await accounts.test(decodeURIComponent(match[1]));
+    sendJson(res, 200, { ok: true, account });
+  });
+
+  add('POST', /^\/api\/accounts\/([^/]+)\/reset$/, async (req, res, url, match) => {
+    if (!accounts) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    const state = await accounts.reset(decodeURIComponent(match[1]));
+    sendJson(res, 200, { ok: true, state });
+  });
+
+  add('PATCH', /^\/api\/accounts\/([^/]+)$/, async (req, res, url, match) => {
+    if (!accounts) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    const body = await readJson(req);
+    const account = await accounts.update(decodeURIComponent(match[1]), body || {});
+    sendJson(res, 200, { ok: true, account });
+  });
+
+  add('DELETE', /^\/api\/accounts\/([^/]+)$/, async (req, res, url, match) => {
+    if (!accounts) throw Object.assign(new Error('账号池未启用'), { status: 500 });
+    await accounts.remove(decodeURIComponent(match[1]));
+    sendJson(res, 200, { ok: true, ...accounts.snapshot() });
   });
 
   add('GET', /^\/api\/debug\/quota$/, async (req, res) => {
@@ -896,7 +1063,7 @@ function makeRouter(ctx) {
   });
 
   add('GET', /^\/api\/nas\/downloads$/, async (req, res) => {
-    sendJson(res, 200, { tasks: downloads.list(), status: downloads.status() });
+    sendJson(res, 200, { tasks: downloads.list(), status: downloads.status(), transfer: transfer ? transfer.snapshot() : null });
   });
 
   /**
@@ -1545,7 +1712,8 @@ function createHandler(ctx) {
     }
 
     // 没登录就直接打 115 会拿到 405，这里提前拦成 401，前端好跳登录页。
-    const LOGIN_FREE = /^\/api\/(status|login(\/|$)|limits$)/;
+    // diag/login 例外：cookie 不完整时正是它最该能打开的时候。
+    const LOGIN_FREE = /^\/api\/(status|about$|diag\/login$|login(\/|$)|limits$)/;
     if (pathname.startsWith('/api/') && !LOGIN_FREE.test(pathname) && ctx.hasCookie && !ctx.hasCookie()) {
       // 浏览器直接导航下载时给可读页面，否则就是 {"error":"未登录"}。
       if (pathname.startsWith('/api/download/') && /text\/html/i.test(req.headers.accept || '')) {
