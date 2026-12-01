@@ -14,6 +14,10 @@ tools/fnpack.exe
 tools/snippet-dl-tabs.txt
 tools/sync-ui-block.txt
 
+# 本地回滚备份（体积大，不入库）
+backups/
+.devdata-*/
+
 # 临时脚本与日志
 tools/tmp-*.js
 .tmp-*
