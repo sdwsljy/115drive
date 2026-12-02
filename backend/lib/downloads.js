@@ -188,7 +188,9 @@ class DownloadManager {
     this.concurrency = clampConcurrency(concurrency);
     // 多账号并行：同一个文件在主/辅账号各有一份记录（file_id 不同）时，
     // 每条来源各自换链、各自最多 2 条连接，最后拼成同一个文件。
-    this.multiSource = true;
+    // 默认关闭：主账号被限速时并行会把一半连接分给限速的那条，反而不如整条走辅助账号。
+    // 打开后才是「主账号 + 辅助账号同时下同一个文件」。
+    this.multiSource = false;
     this.perSourceConnections = 2;
     // 分段上限：多来源时每条来源各 2 条连接，2 个来源就用 4 段，3 个来源 6 段。
     this.maxSegments = 8;
@@ -412,9 +414,14 @@ class DownloadManager {
     const targetDir = confine(rawDir, this.roots);
     await fsp.mkdir(targetDir, { recursive: true });
 
-    // 同一个文件已经在跑（或排队/可续传）就不再建新任务，直接复用。
+    // 同一个文件已经在跑（或排队/可续传）就不再建新任务，直接复用；
+    // 但如果这次带了新的来源（辅助账号里的副本），要把它并到已有任务上，
+    // 否则「手动转存」会变成一个悄悄失败：任务还在，但只有一条来源、没有加速。
     const duplicate = this.findActive({ pickCode: String(pickCode), dir: targetDir });
-    if (duplicate) return duplicate;
+    if (duplicate) {
+      const merged = this.addSources(duplicate.id, sources);
+      return merged || duplicate;
+    }
 
     const id = `d${Date.now().toString(36)}${(this.seq += 1)}`;
     const target = await uniquePath(targetDir, name || pickCode, toNumber(total));
@@ -898,6 +905,43 @@ class DownloadManager {
     return list;
   }
 
+  /**
+   * 给已有任务补来源（辅助账号副本）：手动转存时目标文件已经在队列里，
+   * 只需要把第二条来源挂上去，下一轮换链就会两条来源一起下。
+   */
+  addSources(id, extra = []) {
+    const task = this.tasks.get(String(id));
+    if (!task) return null;
+    const before = this.sourcesOf(task).length;
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...this.sourcesOf(task), ...(Array.isArray(extra) ? extra : [])]) {
+      const pickCode = String((item && item.pickCode) || '');
+      if (!pickCode) continue;
+      const accountId = String((item && item.accountId) || 'main');
+      const key = `${accountId}|${pickCode}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ accountId, pickCode });
+    }
+    task.sources = merged;
+    // 已经有来源在新清单里了，说明这次补上了镜像：要重新起跑才会用上。
+    if (merged.length > before && task.status === 'running') {
+      this.scheduleSave(0);
+      this.onLog?.({
+        level: 'info',
+        message: `补充来源 ${task.name}：现在 ${merged.length} 个账号并行（下一次换链生效）`,
+      });
+      task.restartForSources = true;
+      this.cancel(task.id)
+        .then(() => this.retry(task.id))
+        .catch((err) => this.onError(err));
+    } else {
+      this.scheduleSave(0);
+    }
+    return this.view(task);
+  }
+
   /** 记一次真实传输的字节数（含重试与失败前已传的部分），同时记到账号头上。 */
   recordWire(kind, bytes, accountId = 'main') {
     const size = Number(bytes) || 0;
@@ -1262,7 +1306,8 @@ class DownloadManager {
 
   /** 多账号并行开关：关掉就只用主来源（排查风控/兼容问题时用）。 */
   setMultiSource(value) {
-    this.multiSource = value === undefined ? true : Boolean(value);
+    // 默认关：转存加速（整条走辅助账号）；打开后主账号 + 辅助账号并行下同一个文件。
+    this.multiSource = value === undefined ? false : Boolean(value);
     return this.multiSource;
   }
 

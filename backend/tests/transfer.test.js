@@ -103,7 +103,7 @@ function fakeIndex({ sha1 = '', names = [], nodeName = '' } = {}) {
   };
 }
 
-function fakeDownloads() {
+function fakeDownloads({ migrateFails = false, multiSource = true } = {}) {
   const added = [];
   const migrated = [];
   const tasks = new Map();
@@ -111,6 +111,8 @@ function fakeDownloads() {
     added,
     migrated,
     tasks,
+    // 并行下载开关：开着才把主账号那份也当一条来源。
+    multiSource,
     // 用来模拟「建任务时就已结束」和「结束后回调丢了」两种情况。
     nextStatus: 'running',
     status: () => ({ dir: '/vol2/1000/下载' }),
@@ -124,6 +126,9 @@ function fakeDownloads() {
       return task;
     },
     async migrate(id, opts) {
+      // 手动转存时任务可能已经被删/已经下完，迁移会抛错；
+      // 这时不能把这次转存扔掉，要退成「新建一个用辅助账号下载的任务」。
+      if (migrateFails) throw new Error('任务不在队列里，没法迁移');
       migrated.push({ id, ...opts });
       const task = { id, status: 'queued', account: opts.accountId };
       tasks.set(task.id, task);
@@ -783,4 +788,43 @@ test('重启后遗留的「下载中」批次也会被对账收尾，不会一�
   const snap = pipeline.snapshot();
   assert.equal(snap.batches[0].state, 'done', '下载任务已完成，批次必须收尾');
   assert.equal(snap.batches[0].items[0].state, 'done');
+});
+
+test('手动转存：迁移下载任务失败时退成新建任务，转存不会白做', async () => {
+  const aux = fakeAuxApi();
+  const downloads = fakeDownloads({ migrateFails: true });
+  const uploader = fakeUploader(aux);
+  const index = fakeIndex({ sha1: 'abc123', names: ['电影'] });
+  const pipeline = makePipeline({ aux, downloads, uploader, index });
+
+  pipeline.enqueue(
+    [{ fileId: 'f1', pickCode: 'm1', name: 'A.mkv', size: 2048, targetDir: '/vol2/1000/下载', migrateTaskId: 'd-gone' }],
+    { accountId: 'a9', reason: '手动转存' }
+  );
+
+  await waitFor(() => downloads.added.length === 1);
+  assert.equal(downloads.migrated.length, 0, '迁移失败，不该记成成功');
+  assert.equal(downloads.added[0].accountId, 'a9', '退成新建任务时要用辅助账号下载');
+  assert.equal(downloads.added[0].pickCode, 'pc1', '用辅助账号副本的下载码');
+  assert.equal(downloads.added[0].sources.length, 2, '主账号 + 辅助账号两条来源，才能并行加速');
+});
+
+test('并行下载关着时（默认）：只建一条辅助账号来源，整条走辅助账号', async () => {
+  const aux = fakeAuxApi();
+  const downloads = fakeDownloads({ multiSource: false });
+  const uploader = fakeUploader(aux);
+  const index = fakeIndex({ sha1: 'abc123', names: ['电影'] });
+  const pipeline = makePipeline({ aux, downloads, uploader, index });
+
+  pipeline.enqueue(
+    [{ fileId: 'f1', pickCode: 'm1', name: 'A.mkv', size: 2048, targetDir: '/vol2/1000/下载' }],
+    { accountId: 'a9', reason: '手动转存' }
+  );
+
+  await waitFor(() => downloads.added.length === 1);
+  const job = downloads.added[0];
+  assert.equal(job.accountId, 'a9');
+  assert.equal(job.sources.length, 1, '并行关着时不能把限速的主账号也拉进来');
+  assert.equal(job.sources[0].accountId, 'a9');
+  assert.equal(job.sources[0].pickCode, 'pc1');
 });

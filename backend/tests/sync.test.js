@@ -142,7 +142,7 @@ function fakeDownloads() {
   };
 }
 
-function makeManager(dir, { api, downloads, roots, uploaded = [] } = {}) {
+function makeManager(dir, { api, downloads, roots, uploaded = [], getTransferSnapshot } = {}) {
   return new SyncManager({
     dir: path.join(dir, 'sync'),
     getApi: () => api,
@@ -153,6 +153,7 @@ function makeManager(dir, { api, downloads, roots, uploaded = [] } = {}) {
       },
     }),
     downloads: downloads || fakeDownloads(),
+    getTransferSnapshot,
     roots: roots || (() => [dir]),
     onError: (err) => {
       throw err;
@@ -846,6 +847,157 @@ test('缓存里的删除动作：核对确认网盘确实没有后才删', async
   await manager.resume(task.id);
   await task.running;
   assert.equal(fs.existsSync(path.join(local, 'old.txt')), false, '核对确认网盘没有，才按镜像策略删本地');
+
+  manager.stopScheduler();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('目录同步：下载任务最多 6 个在路上（3 个下载中 + 3 个排队），下完一个补一个', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-window-'));
+  const localDir = path.join(dir, 'local');
+  await fsp.mkdir(localDir, { recursive: true });
+  const files = Array.from({ length: 10 }, (_, i) => ({
+    id: `c${i}`,
+    name: `f${i}.bin`,
+    isDir: false,
+    size: 10,
+    updatedAt: 9,
+    pickCode: `pc${i}`,
+  }));
+  const api = fakeApi(files);
+  const statuses = new Map();
+  const added = [];
+  const downloads = {
+    async add(input) {
+      const id = `d${added.length + 1}`;
+      added.push({ id, ...input });
+      statuses.set(id, 'queued');
+      return { id };
+    },
+    get(id) {
+      return added.find((item) => item.id === id) || null;
+    },
+    view(task) {
+      return { status: statuses.get(task.id) || 'queued', received: 0 };
+    },
+  };
+  const manager = makeManager(dir, { api, downloads });
+  await manager.load();
+  const created = manager.create({ name: '窗口', localDir, cloudCid: '88' });
+  const running = manager.run(created.id, { dryRun: false });
+
+  const waitUntil = async (predicate, timeout = 4000) => {
+    const started = Date.now();
+    while (Date.now() - started < timeout) {
+      if (predicate()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return false;
+  };
+
+  assert.equal(await waitUntil(() => added.length >= 6), true, '应该能排到 6 个');
+  // 再等一会儿：剩下的 4 个不该被塞进去，队列里就是 6 个（3 个下载 + 3 个排队）。
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(added.length, 6, '一次最多只能有 6 个下载任务在路上');
+
+  // 下完两个 → 补两个。
+  statuses.set('d1', 'done');
+  statuses.set('d2', 'done');
+  assert.equal(await waitUntil(() => added.length >= 8), true, '空出名额后要接着补任务');
+
+  for (const item of added) statuses.set(item.id, 'done');
+  // 后面补进来的任务也让它立刻下完（否则它们会一直排队等到 1 小时超时）。
+  const finisher = setInterval(() => {
+    for (const item of added) statuses.set(item.id, 'done');
+  }, 20);
+  const result = await running;
+  clearInterval(finisher);
+  assert.equal(result.stats.downloads, 10, '十个文件最后都要下完');
+
+  manager.stopScheduler();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test('转存模式：占位任务交出真实任务后，名额会释放、下一批继续加入', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-window-x-'));
+  const localDir = path.join(dir, 'local');
+  await fsp.mkdir(localDir, { recursive: true });
+  const files = Array.from({ length: 10 }, (_, i) => ({
+    id: `c${i}`,
+    name: `g${i}.bin`,
+    isDir: false,
+    size: 10,
+    updatedAt: 9,
+    pickCode: `pc${i}`,
+  }));
+  const api = fakeApi(files);
+
+  // 模拟转存模式：add() 返回占位任务（'x'+批次 id），downloads 里查不到它；
+  // 60ms 后批次交出真实任务，再 60ms 后这个真实任务下完。
+  const real = new Map();
+  const batches = new Map();
+  let seq = 0;
+  const downloads = {
+    added: [],
+    async add(input) {
+      seq += 1;
+      const batchId = `b${seq}`;
+      downloads.added.push(batchId);
+      batches.set(batchId, { id: batchId, state: 'running', items: [{ state: 'pending', taskId: '' }] });
+      setTimeout(() => {
+        const taskId = `d${seq}`;
+        real.set(taskId, { id: taskId, status: 'queued', transferBatch: batchId });
+        const batch = batches.get(batchId);
+        if (batch) {
+          batch.state = 'downloading';
+          batch.items = [{ state: 'downloading', taskId }];
+        }
+        setTimeout(() => {
+          const task = real.get(taskId);
+          if (task) task.status = 'done';
+          const done = batches.get(batchId);
+          if (done) {
+            done.state = 'done';
+            done.items = [{ state: 'done', taskId }];
+          }
+        }, 60);
+      }, 60);
+      return { id: `x${batchId}` };
+    },
+    get(id) {
+      return real.get(id) || null;
+    },
+    view(task) {
+      return { status: task.status, received: 0, error: task.error || '' };
+    },
+    list() {
+      return [...real.values()];
+    },
+  };
+  const manager = makeManager(dir, {
+    api,
+    downloads,
+    getTransferSnapshot: () => ({ batches: [...batches.values()] }),
+  });
+  await manager.load();
+  const created = manager.create({ name: '转存窗口', localDir, cloudCid: '89' });
+  const running = manager.run(created.id, { dryRun: false });
+
+  const waitUntil = async (predicate, timeout = 8000) => {
+    const started = Date.now();
+    while (Date.now() - started < timeout) {
+      if (predicate()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return false;
+  };
+
+  assert.equal(await waitUntil(() => downloads.added.length >= 6), true, '应该先排 6 个');
+  assert.equal(await waitUntil(() => downloads.added.length >= 10), true, '前面的下完后要自动补下一批');
+  const result = await running;
+  assert.equal(result.stats.downloads, 10, '十个文件最后都要下完');
 
   manager.stopScheduler();
   await new Promise((resolve) => setTimeout(resolve, 100));

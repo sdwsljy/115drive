@@ -23,9 +23,10 @@ const MAIN_ID = 'main';
 const GB = 1024 * 1024 * 1024;
 
 const DEFAULT_POLICY = Object.freeze({
-  // auto：自动判断并转存；manual：只在手动点「转存下载」时用辅助账号；
+  // always：每个新下载都先转存到辅助账号，再用辅助账号下载（转存加速，不等检测）；
+  // auto：主账号被检测到限速后才转存；manual：只在手动点「转存」时用辅助账号；
   // off：只用主账号；wait：主账号限速时排队等，不转存。
-  mode: 'auto',
+  mode: 'always',
   // 每日上限只作为「用量参考」展示，不再当硬门槛：是否换账号由速度决定（见 startThrottleWatch）。
   dailyLimitGB: 600,
   // 速度低于这个值（MB/s）持续约 2 分钟就判定限速，换辅助账号。
@@ -416,9 +417,17 @@ class AccountPool {
    * @returns {{accountId: string, viaTransfer: boolean, reason: string, wait?: boolean}}
    */
   route({ size = 0 } = {}) {
-    const mode = String(this.policy.mode || 'auto');
+    const mode = String(this.policy.mode || 'always');
     if (mode === 'off' || mode === 'manual') {
       return { accountId: MAIN_ID, viaTransfer: false, reason: 'policy-off' };
+    }
+    // always：不等速度检测，新任务一律先转存到辅助账号再用辅助账号下。
+    if (mode === 'always') {
+      const auto = this.auxList()
+        .filter((entry) => this.usable(entry.id, size))
+        .sort((a, b) => this.usage(a.id) - this.usage(b.id))[0];
+      if (auto) return { accountId: auto.id, viaTransfer: true, reason: 'always' };
+      return { accountId: MAIN_ID, viaTransfer: false, reason: 'no-aux' };
     }
     if (this.usable(MAIN_ID, size)) {
       return { accountId: MAIN_ID, viaTransfer: false, reason: 'main-ok' };
@@ -491,7 +500,7 @@ class AccountPool {
     const next = { ...this.policy };
     if (patch.mode !== undefined) {
       const mode = String(patch.mode);
-      if (['auto', 'manual', 'off', 'wait'].includes(mode)) next.mode = mode;
+      if (['always', 'auto', 'manual', 'off', 'wait'].includes(mode)) next.mode = mode;
     }
     if (patch.dailyLimitGB !== undefined) {
       next.dailyLimitGB = clamp(Math.round(toNumber(patch.dailyLimitGB, 600)), 0, 10000);

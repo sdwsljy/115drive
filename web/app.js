@@ -1804,6 +1804,45 @@ function fmtSize(bytes) {
     return list.some((a) => a && a.enabled !== false);
   }
 
+  /**
+   * 手动转存是后台跑批次：盯一段时间，把结果显示出来。
+   * 以前失败只写进批次里，界面上看不出来，用户只会觉得「点了没反应」。
+   */
+  async function watchTransfer(taskId) {
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1500));
+      let data = null;
+      try {
+        data = await api('/api/accounts');
+      } catch (err) {
+        continue;
+      }
+      state.accounts = data;
+      if (data && data.transfer) state.transfers = data.transfer;
+      const batches = (data && data.transfer && data.transfer.batches) || [];
+      for (const batch of batches) {
+        const item = (batch.items || []).find(
+          (it) => it.migrateTaskId === taskId || (it.taskId && it.taskId === taskId)
+        );
+        if (!item) continue;
+        if (item.state === 'failed') {
+          toast(`转存失败：${item.name}（${item.error || '未知原因'}）`, 'err');
+          return;
+        }
+        if (item.state === 'downloading' || item.state === 'done') {
+          const how = item.mode === 'share' ? '分享转存' : '秒传';
+          const parallel = dlEls.multiSource && dlEls.multiSource.value === '1';
+          const tail = parallel ? '现在多账号并行下载' : '现在整条走辅助账号下载';
+          toast(`转存成功：${item.name} 已用${how}建好副本，${tail}`, 'ok');
+          loadDownloads();
+          return;
+        }
+      }
+    }
+    toast('转存还在进行：稍后到「设置 → 多账号（辅助账号）」看批次状态', 'info');
+  }
+
   function renderDownloads() {
     const el = $('#content');
     const tasks = [...(state.downloads || []), ...transferRows()];
@@ -1997,18 +2036,20 @@ function fmtSize(bytes) {
           <h3>多账号（辅助账号） <span class="small muted" id="accDay" style="font-weight:400"></span></h3>
           <p class="small muted" style="margin:0 0 10px">
             115 对单账号每天能下多少有隐性上限（大约 600GB，超了会把速度压到 20MB/s 左右）。
-            主账号额度吃紧或被限速时，把要下的文件「秒传」到辅助账号（按内容哈希直接建记录，
-            一个字节都不用传），再从辅助账号下载。辅助账号的 Cookie 只留在后端，不会下发到浏览器。
+            默认就是「始终转存加速」：新下载先「秒传」到辅助账号（按内容哈希直接建记录，
+            一个字节都不用传），再用辅助账号整条下载，不等限速检测。辅助账号的 Cookie 只留在后端，不会下发到浏览器。
           </p>
           <div class="limits-grid">
             <div class="field">
               <label>策略</label>
               <select id="accMode">
-                <option value="auto">自动：受限时转存到辅助账号</option>
+                <option value="always">始终转存加速：每个新下载都先转存到辅助账号，不等检测（推荐）</option>
+                <option value="auto">自动：检测到主账号限速后才转存</option>
                 <option value="manual">手动：只在下载页点「转存下载」</option>
                 <option value="wait">等待：受限时暂停，等额度恢复</option>
                 <option value="off">关闭：始终用主账号</option>
               </select>
+              <div class="hint">「始终」= 不再等速度检测，新任务直接走辅助账号下载；「自动」= 主账号连续两分钟低于阈值才转存。</div>
             </div>
             <div class="field">
               <label>每日用量参考 (GB)</label>
@@ -2143,7 +2184,7 @@ function fmtSize(bytes) {
             </div>
             <div class="field">
               <label>同时下载</label>
-              <div class="hint" style="margin-top:6px">由「风控保护 → 同时下载」统一控制（全局生效）</div>
+              <div class="hint" style="margin-top:6px">由「风控保护 → 同时下载」统一控制（全局生效，默认 3 个任务）</div>
             </div>
             <div class="field">
               <label>单文件分段数</label>
@@ -2161,16 +2202,16 @@ function fmtSize(bytes) {
               <div class="hint">小于这个大小的文件不分段，避免小文件多开连接。</div>
             </div>
             <div class="field">
-              <label>多账号并行</label>
+              <label>并行下载</label>
               <select id="dlMultiSource">
-                <option value="1">开启（主/辅助账号同时下同一个文件）</option>
-                <option value="0">关闭（只用这条任务所在的账号）</option>
+                <option value="0">关闭（转存加速：整条走辅助账号，推荐）</option>
+                <option value="1">开启（主账号 + 辅助账号同时下同一个文件）</option>
               </select>
-              <div class="hint">同一个文件在辅助账号里也有一份时，两个账号各自换链、各自下不同分段，用来突破单账号的单文件限速。</div>
+              <div class="hint">默认关闭：主账号被限速时，秒传/转存到辅助账号后整条连接只走辅助账号，速度才干净。只有两个账号都没被限速时才建议打开并行——打开后主账号也会分走一半连接，主账号限速时反而更慢。</div>
             </div>
             <div class="field"><label>夜间开始（HH:MM，可空）</label><input id="dlNight" placeholder="02:00" /></div>
           </div>
-          <div class="hint">单个文件最多 4 段（115 单链接只稳定支持 2 条连接，3 段以上有被掐断的风险）；连接预算 = 同时下载的任务总共能用多少条连接，多任务时按任务数均分，某个任务分到的连接不足 2 条时自动走单连接。分段被拒或字节不符时也会退回单连接，断点续传与失败换链仍然有效。</div>
+          <div class="hint">单个文件最多 8 段（115 单链接只稳定支持 2 条连接；开了多账号并行时，主/辅账号各自 2 条，合成 4 条以上）；连接预算 = 同时下载的任务总共能用多少条连接，多任务时按任务数均分，某个任务分到的连接不足 2 条时自动走单连接。分段被拒或字节不符时也会退回单连接，断点续传与失败换链仍然有效。</div>
           <div class="limits-usage small muted" id="dlUsage">加载中…</div>
           <div class="row" style="margin-top:10px; justify-content:flex-end">
             <button class="btn primary" id="dlSave">保存</button>
@@ -2572,7 +2613,7 @@ function fmtSize(bytes) {
           if (dlEls.segments && document.activeElement !== dlEls.segments) dlEls.segments.value = st.segments || 2;
           if (dlEls.budget && document.activeElement !== dlEls.budget) dlEls.budget.value = st.connBudget || 4;
           if (dlEls.segMin && document.activeElement !== dlEls.segMin) dlEls.segMin.value = Math.round((st.segmentMinBytes || 0) / 1048576);
-          if (dlEls.multiSource) dlEls.multiSource.value = st.multiSource === false ? '0' : '1';
+          if (dlEls.multiSource) dlEls.multiSource.value = st.multiSource === true ? '1' : '0';
           if (dlEls.usage) {
             const perTask = Math.max(1, Math.floor((st.connBudget || 4) / Math.max(1, st.running || 1)));
             dlEls.usage.textContent = `当前目录 ${st.dir || '-'} · 缓存 ${st.cacheDir || '-'} · 同时 ${st.concurrency || 3} 个 · 连接预算 ${st.connBudget || 4} 条 · 当前每任务 ${st.running ? perTask : st.segments || 2} 段 · 多账号并行 ${st.multiSource === false ? '关' : '开'} · 运行中 ${st.running || 0} · 排队 ${st.queued || 0}`;
@@ -2612,7 +2653,7 @@ function fmtSize(bytes) {
           if (!Number.isFinite(segmentMinMB) || segmentMinMB < 0) return toast('分段阈值不能为负', 'error');
           const connBudget = Number(dlEls.budget ? dlEls.budget.value : 4);
           if (!Number.isFinite(connBudget) || connBudget < 1 || connBudget > 8) return toast('连接预算请填 1–8', 'error');
-          const multiSource = dlEls.multiSource ? dlEls.multiSource.value !== '0' : true;
+          const multiSource = dlEls.multiSource ? dlEls.multiSource.value !== '0' : false;
           const body = { nightStart, cacheDir, segments, segmentMinMB, connBudget, multiSource };
           // 系统选择器模式下目录已经授权并保存过，不再把手输值提交上去。
           if (!hostPicker) body.dir = dlEls.dir.value.trim();
@@ -3455,8 +3496,9 @@ function fmtSize(bytes) {
             <input id="edSyncInterval" type="number" min="5" max="1440" value="${Number(merged.intervalMinutes) || 30}" />
           </div>
           <div class="field">
-            <label>同时处理</label>
-            <div class="hint" style="margin-top:6px">跟随「风控保护 → 同时下载」（全局生效）</div>
+            <label>同时处理（目录/文件）</label>
+            <input id="edSyncConcurrency" type="number" min="1" max="4" step="1" value="${Number(merged.concurrency) || 2}" />
+            <div class="hint">默认 2，上限 4；同时下载的任务总数仍受「风控保护 → 同时下载」约束</div>
           </div>
           <div class="field">
             <label>最大文件（MB，0 不限）</label>
@@ -3544,7 +3586,8 @@ function fmtSize(bytes) {
       direction: syncFieldValue('#edSyncDirection') || 'both',
       deletePolicy: syncFieldValue('#edSyncDeletePolicy') || 'mirror',
       intervalMinutes: Number(syncFieldValue('#edSyncInterval')) || 30,
-            maxFileMB: Number(syncFieldValue('#edSyncMaxFile')) || 0,
+      concurrency: Math.max(1, Math.min(4, Number(syncFieldValue('#edSyncConcurrency')) || 2)),
+      maxFileMB: Number(syncFieldValue('#edSyncMaxFile')) || 0,
       excludes: syncFieldValue('#edSyncExcludes'),
       enabled: Boolean($('#edSyncEnabled') && $('#edSyncEnabled').checked),
     };
@@ -3559,7 +3602,8 @@ function fmtSize(bytes) {
       direction: syncFieldValue('#edSyncDirection') || 'both',
       deletePolicy: syncFieldValue('#edSyncDeletePolicy') || 'mirror',
       intervalMinutes: Number(syncFieldValue('#edSyncInterval')) || 30,
-            maxFileMB: Number(syncFieldValue('#edSyncMaxFile')) || 0,
+      concurrency: Math.max(1, Math.min(4, Number(syncFieldValue('#edSyncConcurrency')) || 2)),
+      maxFileMB: Number(syncFieldValue('#edSyncMaxFile')) || 0,
       excludes: syncFieldValue('#edSyncExcludes'),
       enabled: Boolean($('#edSyncEnabled') && $('#edSyncEnabled').checked),
     };
@@ -4317,12 +4361,11 @@ function fmtSize(bytes) {
         e.target.disabled = true;
         api('/api/accounts/transfer', { method: 'POST', body: { taskId: id } })
           .then((data) => {
-            toast(
-              `已提交秒传：辅助账号建好记录后会用辅助账号接着下（已下载的部分续传）`,
-              'ok'
-            );
+            toast('已提交秒传：辅助账号建好记录后会用辅助账号接着下（已下载的部分续传）', 'ok');
             if (data && data.transfer) state.transfers = data.transfer;
             loadDownloads();
+            // 转存失败以前只写在批次里，界面上看不出来；这里盯 25 秒，把结果显示出来。
+            watchTransfer(id);
           })
           .catch((err) => {
             e.target.disabled = false;

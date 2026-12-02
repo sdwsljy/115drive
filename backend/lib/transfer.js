@@ -41,8 +41,9 @@ class TransferPipeline {
     getUploader = null,
     onLog = null,
     onError = null,
-    claimIntervalMs = 400,
-    claimTimeoutMs = 8000,
+    claimIntervalMs = 800,
+    // 115 建好记录后列表有 1~3 秒延迟，并发高时更久；8 秒太短会把「其实成功了」判成失败。
+    claimTimeoutMs = 30000,
   } = {}) {
     this.accounts = accounts;
     this.downloads = downloads;
@@ -267,6 +268,7 @@ class TransferPipeline {
           error: i.error,
           mode: i.mode || '',
           taskId: i.taskId || '',
+          migrateTaskId: i.migrateTaskId || '',
         })),
       })),
     };
@@ -478,7 +480,24 @@ class TransferPipeline {
       item.auxFileId = shared.auxFileId;
       item.mode = 'share';
     } else {
-      const found = await this.locate(auxApi, cid, meta);
+      let found = await this.locate(auxApi, cid, meta);
+      if (!found.id) {
+        // 列表延迟很常见：再发一次 initupload（同样的内容再秒传一次是幂等的），
+        // 然后再找一遍；还是找不到才算失败。
+        this.log(`秒传成功但目录里暂时没查到，重发一次再找：${meta.name}（cid=${cid}）`);
+        try {
+          await uploader.rapidAdd({
+            fileName: meta.name,
+            fileSize: meta.size,
+            sha1: meta.sha1,
+            dirId: cid,
+            fetchRange: (start, end) => this.fetchRangeChunk(item, meta, start, end),
+          });
+        } catch (err) {
+          this.log(`重发秒传失败：${meta.name}（${err && err.message ? err.message : err}）`);
+        }
+        found = await this.locate(auxApi, cid, meta);
+      }
       if (!found.id) {
         // 不能装作成功：115 说「已秒传」，但目录里查不到这条记录，下载一定会失败。
         this.failItem(
@@ -489,17 +508,21 @@ class TransferPipeline {
         this.log(`秒传成功但目录里没有文件：${meta.name}（cid=${cid}，列表 ${found.listing} 项）`);
         return;
       }
+      this.log(`秒传完成：${meta.name}（pickcode=${rapid.pickCode || '空'}，cid=${cid}）`);
       item.pickCode = rapid.pickCode || '';
       item.auxFileId = found.id;
       item.mode = 'rapid';
       if (found.cid !== String(cid)) item.auxDirId = found.cid;
     }
 
-    // 多账号并行：辅助账号里的副本（item.pickCode）是第二来源，主账号那份
-    // （建任务前记下的 mainPickCode）是第一来源。两条来源各自换链、各自 2 条连接，
-    // 对 115 来说是两个独立下载会话，可以同时跑同一个文件的不同分段。
+    // 两种加速方式，由设置里的「并行下载」开关决定：
+    //   关（默认，转存加速）：只用辅助账号这条来源整条下，速度干净的辅助账号全速跑；
+    //   开（并行）：辅助账号副本 + 主账号那份各自换链、各自 2 条连接，对 115 来说是
+    //   两个独立下载会话，可以同时跑同一个文件的不同分段。
+    // 主账号被限速时「并行」会把一半连接分给限速的主账号，反而慢，所以默认关。
     const sources = [];
-    if (mainPickCode) sources.push({ accountId: 'main', pickCode: mainPickCode });
+    const parallel = this.downloads.multiSource === true;
+    if (parallel && mainPickCode) sources.push({ accountId: 'main', pickCode: mainPickCode });
     if (item.pickCode) sources.push({ accountId: batch.accountId, pickCode: item.pickCode });
 
     const job = {
@@ -515,16 +538,22 @@ class TransferPipeline {
 
     let task = null;
     if (item.migrateTaskId && typeof this.downloads.migrate === 'function') {
-      task = await this.downloads.migrate(item.migrateTaskId, {
-        pickCode: item.pickCode,
-        accountId: batch.accountId,
-        transferBatch: batch.id,
-        sources,
-      });
-      this.log(`限速迁移：${meta.name} 已切到辅助账号继续下载（已下载部分保留）`);
-    } else {
-      task = await this.downloads.add(job);
+      try {
+        task = await this.downloads.migrate(item.migrateTaskId, {
+          pickCode: item.pickCode,
+          accountId: batch.accountId,
+          transferBatch: batch.id,
+          sources,
+        });
+        this.log(`限速迁移：${meta.name} 已切到辅助账号继续下载（已下载部分保留）`);
+      } catch (err) {
+        // 迁移失败（任务已被删、已经下完、正在收尾…）不能让这次转存白做：
+        // 退成「新建一个用辅助账号下载的任务」，文件一样能加速下。
+        this.log(`迁移下载任务失败，改成新建任务：${meta.name}（${err && err.message ? err.message : err}）`);
+        task = null;
+      }
     }
+    if (!task || !task.id) task = await this.downloads.add(job);
     if (!task || !task.id) throw new Error('建下载任务失败');
     item.taskId = task.id;
     item.state = 'downloading';

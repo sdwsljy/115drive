@@ -1,7 +1,7 @@
 # 依赖与本地数据（不入库）
 node_modules/
-.devdata/
-.devdata-stats/
+.devdata*/
+backups/
 
 # 打包产物（体积大，放 Release 或本地留档）
 dist/
@@ -13,10 +13,6 @@ dist/
 tools/fnpack.exe
 tools/snippet-dl-tabs.txt
 tools/sync-ui-block.txt
-
-# 本地回滚备份（体积大，不入库）
-backups/
-.devdata-*/
 
 # 临时脚本与日志
 tools/tmp-*.js

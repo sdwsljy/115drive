@@ -34,7 +34,8 @@ const DEFAULT_LIMITS = Object.freeze({
   concurrency: 2,
   minIntervalMs: 400,
   maxPerMinute: 60,
-  downloadConcurrency: 2,
+  // 同时下载数：默认 3 个任务并行（下载任务本身不再单独设置，统一走这里）。
+  downloadConcurrency: 3,
   // 本地索引扫描单独一套更慢的节奏：长任务不该吃光用户的请求预算。
   indexConcurrency: 4,
   indexIntervalMs: 0,
@@ -42,7 +43,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.4.0',
+  version: '1.4.7',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -293,7 +294,7 @@ downloads.beforeAdd = async (job) => {
   try {
     const info = transfer.enqueue(
       [{ fileId: job.fileId, pickCode: job.pickCode, name: job.name, size: job.total, targetDir: job.dir }],
-      { accountId: route.accountId, reason: '主账号额度/速度受限' },
+      { accountId: route.accountId, reason: route.reason === 'always' ? '转存加速（默认）' : '主账号额度/速度受限' },
     );
     console.log(`[115drive] transfer: 转存批次 ${info.batchId}（${info.accountId}）${job.name}`);
     return {
@@ -453,6 +454,8 @@ const sync = new SyncManager({
   getIndex: () => index,
   // 同步的下载并发同样跟随全局（风控保护 → 同时下载）
   getConcurrency: () => config.limits.downloadConcurrency,
+  // 转存模式下同步的下载先是个占位任务：同步要能看到批次进度，才能等它真正交出下载任务
+  getTransferSnapshot: () => (transfer && typeof transfer.snapshot === 'function' ? transfer.snapshot() : null),
   onError: (err) => console.error(`[115drive] sync: ${err.message}`),
 });
 
@@ -472,6 +475,43 @@ function allowedSyncRoots(current) {
   }
 
   return [...roots].filter(Boolean);
+}
+
+/** 1.4.1 调整默认值：老安装里存下来的「同时下载 2 / 连接预算 4」升级到「3 / 6」。只做一次。 */
+async function migrateConcurrencyDefaults() {
+  if (store.get('concurrencyDefaultsV141')) return;
+  const limits = { ...(store.get('limits') || {}) };
+  const settings = { ...(store.get('downloadSettings') || {}) };
+  let limitsChanged = false;
+  let settingsChanged = false;
+  if (Number(limits.downloadConcurrency) === 2) {
+    limits.downloadConcurrency = 3;
+    limitsChanged = true;
+  }
+  if (Number(settings.connBudget) === 4) {
+    settings.connBudget = 6;
+    settingsChanged = true;
+  }
+  if (limitsChanged) await applyLimits(limits, { persist: true });
+  if (settingsChanged) await applyDownloads(settings, { persist: true });
+  store.set({ concurrencyDefaultsV141: true });
+  await store.save().catch(() => {});
+  if (limitsChanged || settingsChanged) {
+    console.log('[115drive] 默认值升级：同时下载 3 个任务、连接预算 6 条（旧值可在设置里改回）');
+  }
+}
+
+/** 1.4.4 默认改成「转存加速」（不并行）：老安装里若还开着并行下载，关掉一次。
+ * 只做一次——之后用户自己在设置里打开就不会再被改回去。 */
+async function migrateMultiSourceDefault() {
+  if (store.get('multiSourceDefaultsV144')) return;
+  const settings = { ...(store.get('downloadSettings') || {}) };
+  if (settings.multiSource === true) {
+    await applyDownloads({ ...settings, multiSource: false }, { persist: true });
+    console.log('[115drive] 默认策略调整：并行下载已关闭，改成「转存加速」（可在设置里手动打开）');
+  }
+  store.set({ multiSourceDefaultsV144: true });
+  await store.save().catch(() => {});
 }
 
 /** 早期版本把同步设置存在 store.syncSettings 里：启动时迁移成第一个任务。 */
@@ -509,9 +549,12 @@ async function migrateSyncSettings() {
   segments: 2,
   segmentMinMB: 256,
   // 全局连接预算：同时下载 N 个任务时每个任务分到 floor(connBudget / N) 条连接。
-  connBudget: 4,
-  // 多账号并行：主/辅账号各有同一份文件记录时，两边各自换链、各自下不同分段。
-  multiSource: true,
+  // 默认 6 条 = 同时下 3 个任务时每个任务 2 条（115 单会话的稳定上限）。
+  connBudget: 6,
+  // 多账号并行下载：默认关闭。关着时是「转存加速」——秒传/转存到辅助账号后
+  // 整条连接只走辅助账号（主账号被限速时这样才快）；打开后主账号也出一半连接，
+  // 两边同时下同一个文件的不同分段（两个账号都没限速时才更快）。
+  multiSource: false,
   nightStart: '',
 });
 
@@ -910,6 +953,15 @@ async function main() {
     console.warn('[115drive] cookie 不完整（缺 SEID 或 KID）：浏览可能靠本地索引看不出来，但下载换链会报「请重新登录」');
   }
   await accounts.load();
+  // 1.4.5：默认改成「始终转存加速」——老安装里存着的 auto（等检测到限速才转）升一次。
+  if (!store.get('transferFirstV145')) {
+    if (accounts.policy.mode === 'auto') {
+      accounts.setPolicy({ mode: 'always' });
+      console.log('[115drive] 默认策略调整：多账号模式改为「始终转存加速」（不等限速检测，可在设置里改回自动）');
+    }
+    store.set({ transferFirstV145: true });
+    await store.save().catch(() => {});
+  }
   await accounts.refreshAll().catch(() => {});
   await transfer.load();
   startThrottleWatch();
@@ -976,6 +1028,8 @@ async function main() {
   }
   await sync.load();
   await migrateSyncSettings();
+  await migrateConcurrencyDefaults();
+  await migrateMultiSourceDefault();
   const syncTasks = [...sync.tasks.values()];
   console.log(
     `[115drive] sync: tasks=${syncTasks.length} running=${sync.runningCount} ` +

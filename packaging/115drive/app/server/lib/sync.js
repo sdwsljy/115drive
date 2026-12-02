@@ -549,6 +549,10 @@ const PLAN_CACHE_MS = 3 * 60 * 1000;
 /** 落盘的对比结果能用多久：重启后先按它开跑，再把「真对比」放后台。 */
 const PLAN_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_PLAN_ACTIONS = 5000;
+// 同步往下载队列里塞任务的上限：3 个下载中 + 3 个排队，下完一个补一个。
+// 一次把几百个文件全加进队列，会让「暂停同步」之外的所有任务都在排队，
+// 手动下载的任务也被挤到后面。
+const MAX_PENDING_DOWNLOADS = 6;
 
 /** 影响对比结果的设置项：变了就不能复用上次的计划。 */
 function planCacheKey(settings = {}) {
@@ -566,7 +570,19 @@ function planCacheKey(settings = {}) {
  * 多个同步任务的管理器：任务元数据存 tasks.json，每个任务的同步基线存 <id>.state.json。
  */
 class SyncManager {
-  constructor({ dir, getApi, getUploader, downloads, onError, roots, getIndex, getConcurrency, autoResumeDelayMs = 3000 } = {}) {
+  constructor({
+    dir,
+    getApi,
+    getUploader,
+    downloads,
+    onError,
+    roots,
+    getIndex,
+    getConcurrency,
+    getTransferSnapshot,
+    getTransfer,
+    autoResumeDelayMs = 3000,
+  } = {}) {
     this.dir = path.resolve(String(dir || 'sync'));
     this.getApi = getApi;
     this.getUploader = getUploader;
@@ -575,6 +591,16 @@ class SyncManager {
     this.roots = typeof roots === 'function' ? roots : () => (Array.isArray(roots) ? roots : []);
     this.getIndex = typeof getIndex === 'function' ? getIndex : () => null;
     this.getConcurrency = typeof getConcurrency === 'function' ? getConcurrency : () => 0;
+    // 转存模式靠这个查「占位任务」对应的批次（以前漏了这一句，占位任务永远等不到结果）。
+    this.getTransferSnapshot =
+      typeof getTransferSnapshot === 'function'
+        ? getTransferSnapshot
+        : typeof getTransfer === 'function'
+          ? () => {
+              const pipeline = getTransfer();
+              return pipeline && typeof pipeline.snapshot === 'function' ? pipeline.snapshot() : null;
+            }
+          : null;
     this.tasks = new Map();
     this.loaded = false;
     this.schedTimer = null;
@@ -749,6 +775,9 @@ class SyncManager {
       comparing: false,
       compareDone: false,
       comparePromise: null,
+      // 正在排队/下载的下载任务（id -> Promise）。最多 MAX_PENDING_DOWNLOADS 个在路上，
+      // 这样下载队列里是这个任务自己的 3 个下载中 + 3 个排队，而不是几百个一次全塞进去。
+      downloadWaits: new Map(),
     };
   }
 
@@ -1190,6 +1219,7 @@ class SyncManager {
       // 缓存开工时，删除动作一律压后：等后台真对比确认「它确实该删」再执行，
       // 免得拿几小时前的旧清单把文件删了。
       task.executed = new Set();
+      task.downloadWaits = new Map();
       task.queue = [];
       task.deferred = [];
       for (const action of planned) {
@@ -1271,6 +1301,7 @@ class SyncManager {
                   }
                 }
               }
+              await this.acquireDownloadSlot(task);
               const dl = running || await this.downloads.add({
                 pickCode: action.pickCode,
                 fileId: action.id,
@@ -1278,10 +1309,25 @@ class SyncManager {
                 total: action.size,
                 dir: targetDir,
               });
-              await this.waitDownload(task, dl.id);
-              task.progress.downloaded += 1;
-              task.state.set(action.rel, { cloudId: action.id, size: action.size, mtime: Date.now() });
-              this.scheduleSave(task, 1500);
+              // 不在这里等它下完：最多留 6 个在路上（3 个下载中 + 3 个排队），
+              // 下完一个再补一个，下载队列不会被一次几百个任务灌满。
+              const entry = { promise: null, done: false, at: Date.now() };
+              const wait = this.waitDownload(task, dl.id, action.rel)
+                .then(() => {
+                  task.progress.downloaded += 1;
+                  task.state.set(action.rel, { cloudId: action.id, size: action.size, mtime: Date.now() });
+                  this.scheduleSave(task, 1500);
+                })
+                .catch((err) => {
+                  task.progress.failed += 1;
+                  this.log(`同步下载失败：${action.rel}（${err && err.message ? err.message : err}）`);
+                });
+              entry.promise = wait;
+              task.downloadWaits.set(dl.id, entry);
+              wait.finally(() => {
+                entry.done = true;
+                task.downloadWaits.delete(dl.id);
+              });
               return;
             }
             if (action.type === 'deleteCloud') {
@@ -1335,9 +1381,11 @@ class SyncManager {
           }
         };
 
-        // 并发统一走「风控保护 → 同时下载」（没有全局值时才用任务自己的）
+        // 并发优先用任务自己的（新建任务默认 2）；任务没设置时再跟「风控保护 → 同时下载」。
         const globalLimit = Number(this.getConcurrency()) || 0;
-        const workers = Array.from({ length: Math.max(1, Math.min(4, globalLimit || settings.concurrency)) }, async () => {
+        const taskLimit = Number(settings.concurrency) || 0;
+        const workerCount = Math.max(1, Math.min(4, taskLimit || globalLimit || 1));
+        const workers = Array.from({ length: workerCount }, async () => {
           for (;;) {
             const action = await nextAction();
             if (!action) return;
@@ -1354,6 +1402,17 @@ class SyncManager {
             this.onError(err);
           }
         }
+      }
+
+      // 收尾前把还在路上的下载等完：它们的完成/失败要算进这次的统计，
+      // 也不能让「最后 6 个」跑在任务收尾之后还偷偷改状态。
+      if (task.downloadWaits && task.downloadWaits.size) {
+        await Promise.race([
+          Promise.allSettled(
+            [...task.downloadWaits.values()].filter((entry) => entry && entry.promise).map((entry) => entry.promise),
+          ),
+          new Promise((resolve) => setTimeout(resolve, 15 * 60 * 1000)),
+        ]);
       }
 
       task.lastRunAt = Date.now();
@@ -1376,24 +1435,119 @@ class SyncManager {
       task.queue = [];
       task.deferred = [];
       task.executed = new Set();
+      task.downloadWaits = new Map();
       return { ok: true, dryRun, stats, actions: planned.slice(0, 200), total: planned.length };
     })();
 
     return task.running;
   }
 
-  async waitDownload(task, id) {
+  /** 在途下载数（只算还没结束的）。 */
+  pendingDownloads(task) {
+    if (!task.downloadWaits) return 0;
+    let count = 0;
+    for (const entry of task.downloadWaits.values()) {
+      if (entry && entry.done === false) count += 1;
+    }
+    return count;
+  }
+
+  /** 等一个下载名额：最多 MAX_PENDING_DOWNLOADS 个任务在排队/下载中。 */
+  async acquireDownloadSlot(task) {
+    if (!task.downloadWaits) task.downloadWaits = new Map();
+    const deadline = Date.now() + 30 * 60 * 1000;
+    for (;;) {
+      // 先把已经结束的挑出去：不能指望 finally 一定比这里先跑。
+      for (const [key, entry] of task.downloadWaits) {
+        if (!entry || entry.done !== false) task.downloadWaits.delete(key);
+      }
+      if (this.pendingDownloads(task) < MAX_PENDING_DOWNLOADS) return;
+      if (task.cancelled) throw new Error('cancelled');
+      // 兜底：在途任务 5 分钟一个都没动过（外部删了任务、转存批次丢了之类），
+      // 不能就这么把整个同步卡死——放掉一批继续跑。
+      const oldest = Math.min(
+        ...[...task.downloadWaits.values()]
+          .filter((entry) => entry && entry.done === false && entry.at)
+          .map((entry) => entry.at),
+      );
+      if (Number.isFinite(oldest) && Date.now() - oldest > 5 * 60 * 1000) {
+        this.log(`在途下载 ${task.downloadWaits.size} 个已 5 分钟没有进展，强制放掉一批继续`);
+        task.downloadWaits.clear();
+        return;
+      }
+      // 兜底：真有等不回来的（外部把任务删了之类），别让整个同步永远卡在这。
+      if (Date.now() > deadline) {
+        task.downloadWaits.clear();
+        this.log('下载名额等待超过 30 分钟，强制放行一批');
+        return;
+      }
+      const waits = [...task.downloadWaits.values()]
+        .filter((entry) => entry && entry.done === false && entry.promise)
+        .map((entry) => entry.promise);
+      if (!waits.length) return;
+      await Promise.race([...waits, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    }
+  }
+
+  /** 转存批次快照（转存模式下下载任务先是个占位任务 x<批次 id>）。 */
+  transferBatch(batchId) {
+    if (typeof this.getTransferSnapshot !== 'function') return null;
+    let snap = null;
+    try {
+      snap = this.getTransferSnapshot();
+    } catch {
+      return null;
+    }
+    const list = (snap && snap.batches) || [];
+    return list.find((batch) => batch && batch.id === batchId) || null;
+  }
+
+  async waitDownload(task, id, rel = '') {
     const started = Date.now();
     const limit = 60 * 60 * 1000;
+    // 转存模式下 add() 返回的是占位任务（id = 'x' + 批次 id），真实下载任务要等
+    // 秒传/转存完成才出现；这里要能等到批次收尾，而不是立刻报「任务丢失」。
+    const batchId = String(id).startsWith('x') ? String(id).slice(1) : '';
+    const findOwnTask = () => {
+      const list = this.downloads.list() || [];
+      // 先按批次号认，落不到就按「目标文件名」认（批次号丢了也能接上）。
+      const byBatch = list.filter((t) => t && String(t.transferBatch || '') === batchId);
+      if (byBatch.length) return byBatch[byBatch.length - 1];
+      if (!rel) return null;
+      const tail = path.sep + rel.split('/').join(path.sep);
+      return list.find((t) => t && String(t.target || '').endsWith(tail)) || null;
+    };
     for (;;) {
       if (task.cancelled) throw new Error('cancelled');
       const dl = this.downloads.get(id);
-      if (!dl) throw new Error('下载任务丢失');
-      const view = this.downloads.view(dl);
-      task.progress.currentReceived = Number(view.received) || 0;
-      if (view.status === 'done') return view;
-      if (['error', 'cancelled', 'interrupted'].includes(view.status)) {
-        throw new Error(view.error || `下载失败（${view.status}）`);
+      if (dl) {
+        const view = this.downloads.view(dl);
+        task.progress.currentReceived = Number(view.received) || 0;
+        if (view.status === 'done') return view;
+        if (['error', 'cancelled', 'interrupted'].includes(view.status)) {
+          throw new Error(view.error || `下载失败（${view.status}）`);
+        }
+      } else if (batchId) {
+        const batch = this.transferBatch(batchId);
+        if (batch && batch.state === 'failed') throw new Error(batch.error || '转存失败');
+        if (batch && batch.state === 'done') return { status: 'done' };
+        // 批次已经把真实任务交出来了：盯住那个任务。
+        const item = ((batch && batch.items) || []).find((it) => it && it.taskId);
+        if (item && item.taskId && item.taskId !== id) {
+          return this.waitDownload(task, item.taskId, rel);
+        }
+        // 批次在快照里查不到（应用重启后历史批次被清掉）：看看下载列表里有没有它交出来的任务。
+        if (!batch) {
+          const own = findOwnTask();
+          if (own) {
+            return this.waitDownload(task, own.id, rel);
+          }
+          if (Date.now() - started > 120000) {
+            throw new Error('转存批次查不到了（可能应用重启清空了队列）');
+          }
+        }
+      } else {
+        throw new Error('下载任务丢失');
       }
       if (Date.now() - started > limit) throw new Error('下载超时（1 小时）');
       await new Promise((resolve) => setTimeout(resolve, 1000));

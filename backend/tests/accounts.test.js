@@ -124,7 +124,27 @@ test('多账号：连续两次低速度才判定限速，冷却期结束后恢�
   assert.equal(pool.throttled('main'), false);
 });
 
-test('多账号：route() 优先主账号，被限速后再挑辅助账号', async () => {
+test('多账号：默认「始终转存加速」——新下载直接走辅助账号，不等限速检测', () => {
+  const { pool } = makePool({
+    accounts: [
+      { id: 'a2002', uid: '2002', name: '小号B', cookie: { UID: '2002', SEID: 's2' }, enabled: true, createdAt: 1 },
+    ],
+  });
+  assert.equal(pool.policy.mode, 'always', '新装默认应该是始终转存加速');
+  const route = pool.route({ size: 10 });
+  assert.equal(route.viaTransfer, true);
+  assert.equal(route.accountId, 'a2002');
+  assert.equal(route.reason, 'always');
+
+  // 没有可用的辅助账号时退回主账号，不会卡住。
+  pool.update('a2002', { enabled: false });
+  const solo = pool.route({ size: 10 });
+  assert.equal(solo.accountId, 'main');
+  assert.equal(solo.viaTransfer, false);
+  assert.equal(solo.reason, 'no-aux');
+});
+
+test('多账号：切回「自动」后仍是主账号优先，被限速才转存', async () => {
   const { pool } = makePool({
     accounts: [
       { id: 'a2002', uid: '2002', name: '小号B', cookie: { UID: '2002', SEID: 's2' }, enabled: true, createdAt: 1 },

@@ -199,6 +199,7 @@ test('多账号并行：主/辅账号各自换链、各自拿分段，拼回同�
   );
   manager.setSegments(4);
   manager.setSegmentThreshold(1024);
+  manager.setMultiSource(true);
 
   const task = await manager.add({
     pickCode: 'main-pc',
@@ -222,6 +223,40 @@ test('多账号并行：主/辅账号各自换链、各自拿分段，拼回同�
   assert.equal(view.multiSource, true);
   assert.equal(view.sources.length, 2);
   assert.ok(view.sources.every((item) => item.received > 0), '两条来源都应该有字节进账');
+
+  await mainCdn.close();
+  await auxCdn.close();
+});
+
+test('并行下载关着时（默认）：只走任务自己那条来源，辅助账号不参与', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dl-solo-'));
+  const body = Buffer.from('single-source-download-'.repeat(2048));
+  const mainCdn = await fakeCdn(body);
+  const auxCdn = await fakeCdn(body);
+  const manager = makeManager(
+    dir,
+    {
+      cookieHeader: '',
+      downloadUrl: async () => ({ url: mainCdn.url }),
+      getFileInfo: async () => [],
+    },
+    { getAccountApi: () => ({ cookieHeader: 'CK=aux', downloadUrl: async () => ({ url: auxCdn.url }) }) },
+  );
+  manager.setSegments(4);
+  manager.setSegmentThreshold(1024);
+  assert.equal(manager.multiSource, false, '默认就是关');
+
+  const task = await manager.add({
+    pickCode: 'main-pc',
+    name: 'solo.bin',
+    total: body.length,
+    sources: [{ accountId: 'a9', pickCode: 'aux-pc' }],
+  });
+  const done = await waitFor(manager, task.id, ['done', 'error']);
+  assert.equal(done.status, 'done', done.error);
+  assert.equal(done.multiSource, false);
+  assert.equal(done.sources.length, 1, '并行关着时不该混入辅助账号那条来源');
+  assert.equal(auxCdn.state.ranges.length, 0, '辅助账号不应该收到任何分段请求');
 
   await mainCdn.close();
   await auxCdn.close();
