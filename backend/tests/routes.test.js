@@ -340,7 +340,8 @@ function fakeCtx(options = {}) {
     if (patch.cacheDir !== undefined) dlState.cacheDir = patch.cacheDir;
     if (patch.dir !== undefined && patch.dir !== '') dlState.dir = patch.dir;
     if (patch.concurrency) dlState.concurrency = patch.concurrency;
-    return { dir: dlState.dir, concurrency: dlState.concurrency };
+    if (patch.multiSource !== undefined) dlState.multiSource = Boolean(patch.multiSource);
+    return { dir: dlState.dir, concurrency: dlState.concurrency, multiSource: dlState.multiSource };
   };
   state.dl = dlState;
   // 飞牛系统接口的替身：默认不可用（本地开发就是这样）。
@@ -711,6 +712,18 @@ test('NAS 下载：可以修改保存目录，并发只由「风控保护」统�
     assert.equal(state.dl.concurrency, before);
     const got = JSON.parse((await get(base, '/api/nas/settings')).body);
     assert.equal(got.dir, '/vol2/media');
+  });
+});
+
+test('NAS 下载：并行下载开关可以单独切换并立即生效', async () => {
+  await withServer(async (base, state) => {
+    const on = await postJson(base, '/api/nas/settings', { multiSource: true });
+    assert.equal(on.status, 200);
+    assert.equal(JSON.parse(on.body).multiSource, true);
+    assert.equal(state.dl.multiSource, true);
+    const off = await postJson(base, '/api/nas/settings', { multiSource: false });
+    assert.equal(JSON.parse(off.body).multiSource, false);
+    assert.equal(state.dl.multiSource, false);
   });
 });
 

@@ -82,6 +82,15 @@ class DriveIndex {
     this.saveChain = Promise.resolve();
     this.saveSeq = 0;
     this.dirtyDirs = new Set();
+    // 目录级元信息：这个目录最后一次被完整列举的时间（增量更新按“最久没扫”排序）。
+    this.dirMeta = new Map(); // cid -> { scannedAt, count }
+    this.lastFullAt = 0;
+    this.scanMode = ''; // rebuild | full | incremental
+    // 增量更新：默认关闭（还要配合设置页两档定时，下个版本再开）；
+    // 打开后每 hours 小时扫 dirs 个「最久没扫」的目录。
+    this.incremental = { enabled: false, hours: 2, dirs: 200 };
+    this.incNextAt = 0;
+    this.incTimer = null;
     // 定时更新：schedule 由设置页下发，实际生效靠 schedTimer。
     this.schedule = normalizeSchedule({ enabled: false });
     this.nextScanAt = 0;
@@ -130,6 +139,9 @@ class DriveIndex {
     this.nodes.clear();
     this.children.clear();
     this.expanded.clear();
+    this.dirMeta.clear();
+    this.lastFullAt = 0;
+    this.scanMode = '';
     this.loaded = keepFile ? false : true;
     this.built = false;
     this.state = 'idle';
@@ -218,6 +230,14 @@ class DriveIndex {
       this.sourceUid = String(data.uid || '');
       this.built = this.nodes.size > 0;
       this.scannedAt = num(data.scannedAt);
+      this.lastFullAt = num(data.lastFullAt);
+      this.dirMeta.clear();
+      if (Array.isArray(data.dirMeta)) {
+        for (const row of data.dirMeta) {
+          if (!Array.isArray(row) || !row.length) continue;
+          this.dirMeta.set(String(row[0]), { scannedAt: num(row[1]), count: num(row[2]) });
+        }
+      }
       this.progress = { dirs: 0, files: this.nodes.size, queue: 0, current: '' };
       this.rebuildChildren();
       // 展开状态：新版直接存 dirs；旧文件按“有子节点的目录视为已展开”兜底。
@@ -281,7 +301,9 @@ class DriveIndex {
         version: FILE_VERSION,
         uid: this.uid || '',
         scannedAt: this.scannedAt,
+        lastFullAt: this.lastFullAt,
         dirs: [...this.expanded],
+        dirMeta: [...this.dirMeta.entries()].map(([cid, meta]) => [cid, num(meta.scannedAt), num(meta.count)]),
         nodes,
       });
       await fsp.mkdir(path.dirname(this.file), { recursive: true });
@@ -465,6 +487,17 @@ class DriveIndex {
 
   /** 下发定时更新配置；拿到下一次运行时间并启动计时器。 */
   setSchedule(schedule = {}) {
+    // 增量：{ enabled, hours, dirs }；全量沿用扁平字段 { enabled, mode, time, hours }
+    if (schedule.incremental && typeof schedule.incremental === 'object') {
+      const inc = schedule.incremental;
+      const hours = Number(inc.hours);
+      const dirs = Number(inc.dirs);
+      this.incremental = {
+        enabled: inc.enabled === undefined ? this.incremental.enabled : Boolean(inc.enabled),
+        hours: Number.isFinite(hours) ? Math.min(72, Math.max(1, Math.round(hours))) : this.incremental.hours,
+        dirs: Number.isFinite(dirs) ? Math.min(5000, Math.max(10, Math.round(dirs))) : this.incremental.dirs,
+      };
+    }
     this.schedule = normalizeSchedule({ ...this.schedule, ...schedule });
     this.scheduleNext();
     return this.scheduleStatus();
@@ -473,25 +506,40 @@ class DriveIndex {
   scheduleStatus() {
     return {
       ...this.schedule,
+      incremental: { ...this.incremental, nextAt: this.incNextAt },
       nextScanAt: this.nextScanAt,
       description: describeSchedule(this.schedule),
       maxDepth: this.maxDepth,
+      lastFullAt: this.lastFullAt,
+      dirsTracked: this.dirMeta.size,
     };
   }
 
   /** 计算下一次运行时间并重置计时器（扫描结束后也会调用）。 */
   scheduleNext() {
     this.stopScheduler();
+    if (!this.incremental.enabled) {
+      this.incNextAt = 0;
+    } else {
+      const at = Date.now() + this.incremental.hours * 3600 * 1000;
+      this.incNextAt = at;
+      const delay = Math.max(1000, Math.min(at - Date.now(), 0x7fffffff));
+      this.incTimer = setTimeout(() => {
+        this.incTimer = null;
+        this.runScheduled('incremental');
+      }, delay);
+      if (this.incTimer.unref) this.incTimer.unref();
+    }
     if (!this.schedule.enabled) {
       this.nextScanAt = 0;
-      return 0;
+      return this.incNextAt;
     }
     const at = nextRunAt(this.schedule, Date.now());
     this.nextScanAt = at;
     const delay = Math.max(1000, Math.min(at - Date.now(), 0x7fffffff));
     this.schedTimer = setTimeout(() => {
       this.schedTimer = null;
-      this.runScheduled();
+      this.runScheduled('full');
     }, delay);
     if (this.schedTimer.unref) this.schedTimer.unref();
     return at;
@@ -502,28 +550,39 @@ class DriveIndex {
       clearTimeout(this.schedTimer);
       this.schedTimer = null;
     }
+    if (this.incTimer) {
+      clearTimeout(this.incTimer);
+      this.incTimer = null;
+    }
   }
 
   /** 定时触发：没登录、正在扫描或没有索引时跳过，但要把下一次排上。 */
-  runScheduled() {
+  runScheduled(kind = 'incremental') {
     const api = this.getApi();
     if (!api || !api.loggedIn || this.state === 'scanning' || this.task) {
       this.scheduleNext();
       return null;
     }
-    const task = this.scan({ start: '0' });
+    const task = this.scan({ start: '0', mode: kind });
     task.finally(() => this.scheduleNext());
     return task;
   }
 
   // -------------------------------------------------------------- 扫描/同步
 
-  /** 全量扫描（BFS）。重复调用时返回进行中的任务。 */
-  scan({ start = '0' } = {}) {
+  /**
+   * 扫描入口。
+   * @param {'incremental'|'full'|'rebuild'} opts.mode
+   *   incremental：只挑最久没扫的一批目录，逐个比对补丁（默认）
+   *   full：遍历所有目录做比对补丁，成功后清掉孤儿节点（兜底，低频）
+   *   rebuild：与 full 相同，但强制从根重新遍历（「重建索引」按钮）
+   */
+  scan({ start = '0', mode = 'incremental' } = {}) {
     if (this.task) return this.task;
     this.cancelled = false;
     this.built = true;
     this.staleReason = '';
+    this.scanMode = String(mode || 'incremental');
     this.state = 'scanning';
     this.error = '';
     this.progress = { dirs: 0, files: this.nodes.size, queue: 1, current: '', speed: 0, etaSec: 0, failedDirs: 0 };
@@ -567,7 +626,7 @@ class DriveIndex {
     const task = async (item) => {
       if (this.cancelled) return;
       this.progress.current = grow(item.cid);
-      const files = await this.fetchAll(api, item.cid);
+      const { files, complete } = await this.fetchAll(api, item.cid);
       if (this.cancelled) return;
       const kept = new Set();
       for (const file of files) {
@@ -584,7 +643,19 @@ class DriveIndex {
           }
         }
       }
-      this.replaceChildren(item.cid, kept);
+      // 列表不完整（分页被截断）时只补不删，也不标「已展开」，
+      // 否则浏览这个目录会读到半截、还会把没扫到的子项删掉。
+      if (complete) {
+        this.replaceChildren(item.cid, kept);
+      } else {
+        this.mergeChildren(item.cid, kept);
+        this.progress.partialDirs = (this.progress.partialDirs || 0) + 1;
+      }
+      this.dirMeta.set(String(item.cid), {
+        scannedAt: Date.now(),
+        count: kept.size,
+        complete: complete ? 1 : 0,
+      });
       this.progress.dirs += 1;
       this.progress.files = this.nodes.size;
       this.progress.skippedDeep = skippedDeep;
@@ -629,37 +700,47 @@ class DriveIndex {
     this.progress.current = '';
   }
 
-  /** 拉完一个目录的所有分页（首页拿到 total 后，其余页并发拉）。 */
+  /**
+   * 拉完一个目录的所有分页。
+   * 关键：下一页的 offset 用「实际已经拿到的条数」推进，不能按请求的 limit 跳步——
+   * 115 有时会返回比 limit 少得多的条数（风控/上限/分页服务端限流），
+   * 按 limit 跳步会漏掉中间的整段，索引里就会「少一截」。
+   * @returns {{files: object[], total: number, complete: boolean}}
+   */
   async fetchAll(api, cid) {
-    const first = await this.readPage(api, cid, 0);
-    const firstFiles = (first && first.files) || [];
-    const total = num(first && first.total);
-    const out = firstFiles.slice();
-    if (!firstFiles.length) return out;
-    if (total && total > out.length) {
-      const pageWorkers = Math.min(4, Math.max(1, Number(this.scanLimiter.options.concurrency) || 4));
-      const offsets = [];
-      for (let offset = out.length; offset < total; offset += PAGE_LIMIT) offsets.push(offset);
-      for (let i = 0; i < offsets.length; i += pageWorkers) {
-        const batch = offsets.slice(i, i + pageWorkers).map((offset) => this.readPage(api, cid, offset));
-        const pages = await Promise.all(batch);
-        for (const page of pages) out.push(...((page && page.files) || []));
-        if (this.cancelled) break;
-      }
-      return out;
-    }
-    // 服务端没给 total：只能按“本页是否满”继续翻。
-    let offset = out.length;
-    while (firstFiles.length >= PAGE_LIMIT) {
-      const page = await this.readPage(api, cid, offset);
+    const out = [];
+    let total = 0;
+    let complete = false;
+    let lastLen = -1;
+    for (let guard = 0; guard < 500; guard += 1) {
+      const page = await this.readPage(api, cid, out.length);
       const files = (page && page.files) || [];
-      if (!files.length) break;
+      const pageTotal = num(page && page.total);
+      if (pageTotal > total) total = pageTotal;
+      if (!files.length) {
+        complete = total === 0 || out.length >= total;
+        break;
+      }
       out.push(...files);
-      offset += files.length;
-      if (files.length < PAGE_LIMIT) break;
       if (this.cancelled) break;
+      if (total > 0 && out.length >= total) {
+        complete = true;
+        break;
+      }
+      // 服务端没给 total，或给的 total 偏小：靠「拿到空页」判断结束。
+      // 连续两页条数不增说明服务端在返回重复页，直接停，别再耗请求。
+      if (out.length === lastLen) break;
+      lastLen = out.length;
     }
-    return out;
+    if (total === 0) complete = true; // 没给 total 时按「翻到空页」算完整
+    return { files: out, total: total || out.length, complete };
+  }
+
+  /** 只补不删：拿到的是不完整列表时用，避免把没扫到的子项误删。 */
+  mergeChildren(pid, ids) {
+    const current = new Set(this.children.get(String(pid)) || []);
+    for (const id of ids) current.add(id);
+    this.children.set(String(pid), Array.from(current));
   }
 
   /** 单页请求走扫描专用限流（叠加在全局风控限流之上）。 */
@@ -705,13 +786,19 @@ class DriveIndex {
     }
     const files = await this.fetchAll(api, String(cid));
     const kept = new Set();
-    for (const file of files) {
+    for (const file of files.files) {
       const child = toNode(file, cid);
       if (!child.id) continue;
       kept.add(child.id);
       this.nodes.set(child.id, child);
     }
-    this.replaceChildren(String(cid), kept);
+    if (files.complete) this.replaceChildren(String(cid), kept);
+    else this.mergeChildren(String(cid), kept);
+    this.dirMeta.set(String(cid), {
+      scannedAt: Date.now(),
+      count: kept.size,
+      complete: files.complete ? 1 : 0,
+    });
     this.progress.files = this.nodes.size;
     this.scannedAt = Date.now();
     this.scheduleSave(400);

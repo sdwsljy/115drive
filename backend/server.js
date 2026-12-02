@@ -43,7 +43,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.4.7',
+  version: '1.4.10',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),

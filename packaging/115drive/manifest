@@ -1,5 +1,5 @@
 appname                = 115drive
-version                = 1.4.7
+version                = 1.4.10
 display_name           = 115网盘
 desc                   = 115 网盘客户端：本地目录索引、文件浏览、上传、下载到 NAS、离线下载与分享转存。
 source                 = thirdparty
@@ -12,4 +12,4 @@ ctl_stop               = true
 micro_app              = true
 desktop_uidir          = ui
 desktop_applaunchname  = 115drive.main
-changelog              = 1.4.7 修复目录同步第一批下完后不再自动补下一批
+changelog              = 1.4.10 缓存目录只留一个入口；并行下载开关即时生效

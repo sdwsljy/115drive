@@ -588,7 +588,11 @@ function makeRouter(ctx) {
     const asc = url.searchParams.get('asc') === '1';
     // 只有“完整列举过”的目录才能直接读本地：深度限制/刚安装时未展开的目录
     // 在索引里没有子项，直接返回会被误当成空文件夹。
-    if (index.ready && index.isExpanded(cid)) {
+    // 另外，上次扫描分页被截断的目录（dirMeta.complete === 0）要回源，
+    // 否则会一直显示半截列表，看起来像「网盘里少了文件」。
+    const meta = index.dirMeta ? index.dirMeta.get(String(cid)) : null;
+    const partial = Boolean(meta && meta.complete === 0);
+    if (index.ready && index.isExpanded(cid) && !partial) {
       const files = index.childrenOf(cid, { offset, limit, order, asc }).map((n) => index.toFileView(n));
       const total = index.childCount(cid);
       sendJson(res, 200, {
@@ -612,6 +616,32 @@ function makeRouter(ctx) {
     const { cid = '0' } = await readJson(req);
     await index.refreshDir(String(cid));
     sendJson(res, 200, { ok: true, ...index.status() });
+  });
+
+  /** 对比一个目录：本地索引有几项、云端有几项（只发 1 个请求，取 total）。 */
+  add('GET', /^\/api\/index\/check$/, async (req, res, url) => {
+    const cid = url.searchParams.get('cid') || '0';
+    const local = index.childCount(cid);
+    const meta = index.dirMeta ? index.dirMeta.get(String(cid)) : null;
+    const expanded = index.isExpanded(cid);
+    let cloud = 0;
+    let error = '';
+    try {
+      const page = await getApi().listDir(cid, { offset: 0, limit: 1, refresh: true });
+      cloud = Number(page.total) || 0;
+    } catch (err) {
+      error = err.message || String(err);
+    }
+    sendJson(res, 200, {
+      cid: String(cid),
+      local,
+      cloud,
+      same: !error && local === cloud,
+      expanded,
+      complete: meta ? meta.complete !== 0 : null,
+      scannedAt: meta ? meta.scannedAt : 0,
+      error,
+    });
   });
 
   /** 搜索：本地索引就绪时即时返回，否则回源 115 搜索。 */

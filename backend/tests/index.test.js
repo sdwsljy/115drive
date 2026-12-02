@@ -363,21 +363,15 @@ test('并发扫描：同时在飞的目录数不超过并发设置，且全部�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('分页并发：一个目录超过一页时，后续页会并行拉取并合并', async () => {
+test('分页：一个目录超过一页时会翻完所有页（2500 个文件）', async () => {
   const totalFiles = 2500; // 1150 + 1150 + 200，三页
   const tree = { 0: [] };
   for (let i = 1; i <= totalFiles; i += 1) {
     tree[0].push({ id: 'x' + i, name: 'x' + i, isDir: false, size: i });
   }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'idx-'));
-  let inflight = 0;
-  let peak = 0;
   const api = {
     async listDir(cid, opts = {}) {
-      inflight += 1;
-      peak = Math.max(peak, inflight);
-      await new Promise((r) => setTimeout(r, 10));
-      inflight -= 1;
       const all = tree[String(cid)] || [];
       const offset = opts.offset || 0;
       const limit = Math.min(opts.limit || 1150, 1150); // 服务端单页上限 1150
@@ -389,7 +383,33 @@ test('分页并发：一个目录超过一页时，后续页会并行拉取并�
   await scan(index);
 
   assert.equal(index.status().files, totalFiles, '三页文件都应进索引');
-  assert.ok(peak >= 2, '多页应并行拉取，实际峰值 ' + peak);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('分页：服务端每页只回 100 条时，要按实际条数推进，不能按请求的 1150 跳步', async () => {
+  const totalFiles = 250;
+  const tree = { 0: [] };
+  for (let i = 1; i <= totalFiles; i += 1) {
+    tree[0].push({ id: 'y' + i, name: 'y' + i, isDir: false, size: i });
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'idx-'));
+  let calls = 0;
+  const api = {
+    async listDir(cid, opts = {}) {
+      calls += 1;
+      const all = tree[String(cid)] || [];
+      const offset = opts.offset || 0;
+      const limit = Math.min(opts.limit || 1150, 100); // 服务端偷偷把单页压到 100
+      return { cid: String(cid), total: all.length, files: all.slice(offset, offset + limit) };
+    },
+  };
+  const index = new DriveIndex({ dir, getApi: () => api, limits: { concurrency: 4, minIntervalMs: 0, maxPerMinute: 600 } });
+  index.bindAccount({ UID: '998' });
+  await scan(index);
+
+  assert.equal(index.status().files, totalFiles, '每页只有 100 条也要把 250 个文件都收进来');
+  assert.equal(index.childCount('0'), totalFiles, '根目录子项数要等于云端总数');
+  assert.ok(calls >= 3, '应该按实际条数多次翻页，实际 ' + calls);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

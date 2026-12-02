@@ -995,9 +995,16 @@ test('转存模式：占位任务交出真实任务后，名额会释放、下�
   };
 
   assert.equal(await waitUntil(() => downloads.added.length >= 6), true, '应该先排 6 个');
+  // 真·下载列表里也不该超过 6 个（转存批次逐个交出真实任务时最容易多塞）。
+  let peak = 0;
+  const sampler = setInterval(() => {
+    peak = Math.max(peak, real.size);
+  }, 10);
   assert.equal(await waitUntil(() => downloads.added.length >= 10), true, '前面的下完后要自动补下一批');
   const result = await running;
+  clearInterval(sampler);
   assert.equal(result.stats.downloads, 10, '十个文件最后都要下完');
+  assert.equal(peak <= 6, true, `下载列表里最多 6 个任务，实际峰值 ${peak}`);
 
   manager.stopScheduler();
   await new Promise((resolve) => setTimeout(resolve, 100));

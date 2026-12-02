@@ -51,6 +51,8 @@
     downloads: [],
     dlFilter: 'all',
     downloadStatus: null,
+    // 并行下载开关刚被手动切换、还没从服务端确认回来时，轮询刷新不要覆盖它。
+    multiSourceDirty: false,
     overview: null,
     strm: null,
     sync: null,
@@ -663,6 +665,29 @@ function fmtSize(bytes) {
     loadFiles(state.cid, { append: true });
   }
 
+  /** 对比当前目录：本地索引有几项、云端有几项；缺了就先回源补齐再刷新页面。 */
+  async function verifyDir() {
+    const cid = state.cid;
+    try {
+      const data = await api(`/api/index/check?cid=${enc(cid)}`);
+      const local = Number(data.local) || 0;
+      const cloud = Number(data.cloud) || 0;
+      if (!cloud && !local) return toast('本地和云端都是 0 项（空目录）', 'info');
+      if (cloud > local) {
+        toast(`本地 ${local} 项 / 云端 ${cloud} 项，正在补齐这个目录…`, 'info');
+        await api('/api/index/refresh', { method: 'POST', body: { cid } }).catch(() => null);
+        return loadFiles(cid);
+      }
+      if (local > cloud) {
+        toast(`本地 ${local} 项比云端 ${cloud} 项多（云端有文件被删了），点「刷新」可对齐`, 'info');
+        return undefined;
+      }
+      return toast(`一致：本地和云端都是 ${cloud} 项`, 'ok');
+    } catch (err) {
+      return handleError(err);
+    }
+  }
+
   function refreshCurrent() {
     if (state.search) return doSearch(state.search);
     const cid = state.cid;
@@ -748,6 +773,7 @@ function fmtSize(bytes) {
       <button class="btn primary" data-action="upload">⬆️ 上传文件</button>
       <button class="btn" data-action="mkdir">＋ 新建文件夹</button>
       <button class="btn" data-action="refresh">⟳ 刷新</button>
+      <button class="btn" data-action="verify" title="只查这个目录：本地索引有几项、云端有几项">对比云端</button>
       ${sourceChip}
       <span class="small muted">共 ${Number(total) || 0} 项</span>
       <div class="spacer" style="flex:1"></div>
@@ -1587,7 +1613,7 @@ function fmtSize(bytes) {
    * （CACHE_OUT_OF_SCOPE）而不是假装成功。
    */
   async function pickCacheDir() {
-    const input = $('#dlCache');
+    const input = $('#strgCache');
     const picked = await pickDownloadDir(input ? input.value : '');
     if (!picked) return;
     const target = /[/\\]cache$/.test(picked) ? picked : picked + '/cache';
@@ -2174,14 +2200,6 @@ function fmtSize(bytes) {
               </div>
               <div class="hint" id="dlDirHint">留空则使用默认目录（数据共享盘下的 115drive/downloads）</div>
             </div>
-            <div class="field" style="grid-column: span 2">
-              <label>缓存目录</label>
-              <div class="row" style="gap:8px">
-                <input id="dlCache" placeholder="留空 = 应用数据目录下的 cache" style="flex:1" />
-                <button class="btn" id="dlCachePick" hidden>选择目录…</button>
-              </div>
-              <div class="hint">下载过程先写在这里，下完自动移动到上面的下载目录；缓存在另一块盘时会自动复制后再删除。</div>
-            </div>
             <div class="field">
               <label>同时下载</label>
               <div class="hint" style="margin-top:6px">由「风控保护 → 同时下载」统一控制（全局生效，默认 3 个任务）</div>
@@ -2211,7 +2229,7 @@ function fmtSize(bytes) {
             </div>
             <div class="field"><label>夜间开始（HH:MM，可空）</label><input id="dlNight" placeholder="02:00" /></div>
           </div>
-          <div class="hint">单个文件最多 8 段（115 单链接只稳定支持 2 条连接；开了多账号并行时，主/辅账号各自 2 条，合成 4 条以上）；连接预算 = 同时下载的任务总共能用多少条连接，多任务时按任务数均分，某个任务分到的连接不足 2 条时自动走单连接。分段被拒或字节不符时也会退回单连接，断点续传与失败换链仍然有效。</div>
+          <div class="hint">单个文件最多 8 段（115 单链接只稳定支持 2 条连接；开了多账号并行时，主/辅账号各自 2 条，合成 4 条以上）；连接预算 = 同时下载的任务总共能用多少条连接，多任务时按任务数均分，某个任务分到的连接不足 2 条时自动走单连接。分段被拒或字节不符时也会退回单连接，断点续传与失败换链仍然有效。缓存目录在下面的「数据位置」里设置（那里有目录选择器和迁移按钮）。</div>
           <div class="limits-usage small muted" id="dlUsage">加载中…</div>
           <div class="row" style="margin-top:10px; justify-content:flex-end">
             <button class="btn primary" id="dlSave">保存</button>
@@ -2577,10 +2595,10 @@ function fmtSize(bytes) {
     }
 
     // ------------------------------------------------------------ NAS 下载
+    // 缓存目录只在「数据位置」卡片里设置（那里有飞牛目录选择器和迁移按钮），
+    // 这里不再重复一份，避免两处不同步、改了一处另一处又改回去。
     const dlEls = {
       dir: $('#dlDir'),
-      cache: $('#dlCache'),
-    cachePick: $('#dlCachePick'),
       night: $('#dlNight'),
     segments: $('#dlSegments'),
     budget: $('#dlBudget'),
@@ -2603,17 +2621,17 @@ function fmtSize(bytes) {
             dlEls.dir.readOnly = true;
             dlEls.dir.placeholder = '点「选择目录…」在文件管理器里选';
             if (dlEls.pick) dlEls.pick.hidden = false;
-            const cachePickBtn = $('#dlCachePick');
-            if (cachePickBtn) cachePickBtn.hidden = false;
             if (dlEls.hint) dlEls.hint.textContent = '用飞牛自带的目录选择器选择，选中后系统会自动授权给本应用。';
           }
-          if (dlEls.cache && document.activeElement !== dlEls.cache) dlEls.cache.value = st.cacheDir || '';
           if (document.activeElement !== dlEls.dir) dlEls.dir.value = st.dir || '';
           if (dlEls.night && document.activeElement !== dlEls.night) dlEls.night.value = st.nightStart || '';
           if (dlEls.segments && document.activeElement !== dlEls.segments) dlEls.segments.value = st.segments || 2;
           if (dlEls.budget && document.activeElement !== dlEls.budget) dlEls.budget.value = st.connBudget || 4;
           if (dlEls.segMin && document.activeElement !== dlEls.segMin) dlEls.segMin.value = Math.round((st.segmentMinBytes || 0) / 1048576);
-          if (dlEls.multiSource) dlEls.multiSource.value = st.multiSource === true ? '1' : '0';
+          // 开关是即时生效的：轮询回来时不要把手动刚切的值顶回去（否则看起来像「自动关闭」）。
+          if (dlEls.multiSource && document.activeElement !== dlEls.multiSource && !state.multiSourceDirty) {
+            dlEls.multiSource.value = st.multiSource === true ? '1' : '0';
+          }
           if (dlEls.usage) {
             const perTask = Math.max(1, Math.floor((st.connBudget || 4) / Math.max(1, st.running || 1)));
             dlEls.usage.textContent = `当前目录 ${st.dir || '-'} · 缓存 ${st.cacheDir || '-'} · 同时 ${st.concurrency || 3} 个 · 连接预算 ${st.connBudget || 4} 条 · 当前每任务 ${st.running ? perTask : st.segments || 2} 段 · 多账号并行 ${st.multiSource === false ? '关' : '开'} · 运行中 ${st.running || 0} · 排队 ${st.queued || 0}`;
@@ -2637,11 +2655,26 @@ function fmtSize(bytes) {
           }
         });
       }
+      // 并行下载开关：切了就立刻生效并写盘，不依赖下面「保存」按钮。
+      // 以前只在保存时提交，轮询刷回服务端旧值，看起来就是「切了没反应、自己关掉」。
+      if (dlEls.multiSource) {
+        dlEls.multiSource.addEventListener('change', async () => {
+          const multiSource = dlEls.multiSource.value === '1';
+          state.multiSourceDirty = true;
+          try {
+            const st = await api('/api/nas/settings', { method: 'POST', body: { multiSource } });
+            toast(multiSource ? '已开启并行下载：主账号和辅助账号各下一部分' : '已关闭并行下载：整条走辅助账号（推荐）', 'ok');
+            state.multiSourceDirty = false;
+            dlEls.multiSource.value = st.multiSource === true ? '1' : '0';
+            loadNas();
+          } catch (err) {
+            state.multiSourceDirty = false;
+            dlEls.multiSource.value = multiSource ? '0' : '1';
+            handleError(err);
+          }
+        });
+      }
       dlEls.save.addEventListener('click', async () => {
-        const cacheDir = String((dlEls.cache && dlEls.cache.value) || '').trim();
-        if (cacheDir && !cacheDir.startsWith('/')) {
-          return toast('缓存目录请填绝对路径，或留空使用默认值', 'error');
-        }
         const nightStart = String(dlEls.night.value || '').trim();
         if (nightStart && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(nightStart)) {
           return toast('夜间开始时间请用 HH:MM 格式，例如 02:00', 'error');
@@ -2654,7 +2687,7 @@ function fmtSize(bytes) {
           const connBudget = Number(dlEls.budget ? dlEls.budget.value : 4);
           if (!Number.isFinite(connBudget) || connBudget < 1 || connBudget > 8) return toast('连接预算请填 1–8', 'error');
           const multiSource = dlEls.multiSource ? dlEls.multiSource.value !== '0' : false;
-          const body = { nightStart, cacheDir, segments, segmentMinMB, connBudget, multiSource };
+          const body = { nightStart, segments, segmentMinMB, connBudget, multiSource };
           // 系统选择器模式下目录已经授权并保存过，不再把手输值提交上去。
           if (!hostPicker) body.dir = dlEls.dir.value.trim();
           const st = await api('/api/nas/settings', { method: 'POST', body });
@@ -3278,7 +3311,7 @@ function fmtSize(bytes) {
            ${totalBytes ? ` · ${fmtSize(bytes)} / ${fmtSize(totalBytes)}` : ''}
            ${speed ? ` · ${fmtSpeed(speed)}` : ''}
            ${eta ? ` · 剩余 ${fmtDuration(eta)}` : ''}
-           · 失败 ${Number(progress.failed) || 0}
+           · 失败 ${Number(progress.failed) || 0}${Number(progress.pending) ? ` · 在途 ${Number(progress.pending)} 个下载` : ''}
          </div>
          <div class="small" style="margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(progress.current || '')}">
            ${task.paused
@@ -4182,9 +4215,9 @@ function fmtSize(bytes) {
   // ------------------------------------------------------------------ shell
 
   function bindShell() {
-    // 缓存目录的「选择目录…」「修改…」按钮在不同卡片里，统一在这里委派。
+    // 缓存目录只有「数据位置」卡片一个入口（#strgCachePick），这里统一委派。
     document.addEventListener('click', (event) => {
-      const btn = event.target.closest('#dlCachePick, #strgCachePick');
+      const btn = event.target.closest('#strgCachePick');
       if (!btn) return;
       event.preventDefault();
       pickCacheDir();
@@ -4233,6 +4266,7 @@ function fmtSize(bytes) {
       if (name === 'upload') $('#filePicker').click();
       else if (name === 'mkdir') mkdir();
       else if (name === 'refresh') refreshCurrent();
+      else if (name === 'verify') verifyDir();
       else if (name === 'remove') removeSelected();
       else if (name === 'rename') renameSelected();
       else if (name === 'move') moveSelected(false);

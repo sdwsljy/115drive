@@ -778,6 +778,9 @@ class SyncManager {
       // 正在排队/下载的下载任务（id -> Promise）。最多 MAX_PENDING_DOWNLOADS 个在路上，
       // 这样下载队列里是这个任务自己的 3 个下载中 + 3 个排队，而不是几百个一次全塞进去。
       downloadWaits: new Map(),
+      // 这次跑出去的真实下载任务 / 转存批次，用来按下载列表判断是否真的塞满了。
+      downloadIds: new Set(),
+      downloadBatches: new Set(),
     };
   }
 
@@ -932,6 +935,8 @@ class SyncManager {
         : 0;
     progress.etaSec =
       progress.speed > 0 && totalBytes > bytes ? Math.round((totalBytes - bytes) / progress.speed) : 0;
+    // 界面上能看到「在途几个下载」，也方便判断有没有一次塞太多。
+    progress.pending = this.pendingDownloads(task);
     return {
       id: task.id,
       settings: { ...task.settings },
@@ -1220,6 +1225,8 @@ class SyncManager {
       // 免得拿几小时前的旧清单把文件删了。
       task.executed = new Set();
       task.downloadWaits = new Map();
+      task.downloadIds = new Set();
+      task.downloadBatches = new Set();
       task.queue = [];
       task.deferred = [];
       for (const action of planned) {
@@ -1309,6 +1316,14 @@ class SyncManager {
                 total: action.size,
                 dir: targetDir,
               });
+              // 记下这个动作对应的下载任务 / 转存批次，后面按真实队列算「在路上」的数量。
+              if (dl && dl.id) {
+                const dlId = String(dl.id);
+                if (!task.downloadIds) task.downloadIds = new Set();
+                if (!task.downloadBatches) task.downloadBatches = new Set();
+                task.downloadIds.add(dlId);
+                if (dlId.startsWith('x')) task.downloadBatches.add(dlId.slice(1));
+              }
               // 不在这里等它下完：最多留 6 个在路上（3 个下载中 + 3 个排队），
               // 下完一个再补一个，下载队列不会被一次几百个任务灌满。
               const entry = { promise: null, done: false, at: Date.now() };
@@ -1442,6 +1457,27 @@ class SyncManager {
     return task.running;
   }
 
+  /** 这个同步任务真正还在下载列表里跑的任务数（转存占位任务交出真实任务后也算）。 */
+  activeDownloads(task) {
+    if (typeof this.downloads.list !== 'function') return 0;
+    const ids = task.downloadIds || new Set();
+    const batches = task.downloadBatches || new Set();
+    if (!ids.size && !batches.size) return 0;
+    let count = 0;
+    for (const item of this.downloads.list() || []) {
+      if (!item) continue;
+      if (!['queued', 'running', 'transferring'].includes(String(item.status || ''))) continue;
+      const id = String(item.id || '');
+      if (ids.has(id)) {
+        count += 1;
+        continue;
+      }
+      const batch = String(item.transferBatch || '');
+      if (batch && batches.has(batch)) count += 1;
+    }
+    return count;
+  }
+
   /** 在途下载数（只算还没结束的）。 */
   pendingDownloads(task) {
     if (!task.downloadWaits) return 0;
@@ -1456,12 +1492,25 @@ class SyncManager {
   async acquireDownloadSlot(task) {
     if (!task.downloadWaits) task.downloadWaits = new Map();
     const deadline = Date.now() + 30 * 60 * 1000;
+    const started = Date.now();
+    let warned = false;
     for (;;) {
       // 先把已经结束的挑出去：不能指望 finally 一定比这里先跑。
       for (const [key, entry] of task.downloadWaits) {
         if (!entry || entry.done !== false) task.downloadWaits.delete(key);
       }
-      if (this.pendingDownloads(task) < MAX_PENDING_DOWNLOADS) return;
+      if (
+        this.pendingDownloads(task) < MAX_PENDING_DOWNLOADS &&
+        this.activeDownloads(task) < MAX_PENDING_DOWNLOADS
+      ) {
+        return;
+      }
+      if (!warned && Date.now() - started > 15000) {
+        warned = true;
+        this.log(
+          `已达到同时 ${MAX_PENDING_DOWNLOADS} 个下载的上限，暂停补充（列表里 ${this.activeDownloads(task)} 个在跑，等前面下完再接着加）`,
+        );
+      }
       if (task.cancelled) throw new Error('cancelled');
       // 兜底：在途任务 5 分钟一个都没动过（外部删了任务、转存批次丢了之类），
       // 不能就这么把整个同步卡死——放掉一批继续跑。
