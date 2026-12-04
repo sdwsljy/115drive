@@ -34,10 +34,10 @@ const MAX_ATTEMPTS = 3;
  */
 const ACTIVE_STATUS = new Set(['queued', 'running']);
 
-/** 任务并发夹到 1–5（对齐 115PRO 的下载并发范围）。 */
+/** 任务并发夹到 1–6（1.5.0 起上限从 5 提到 6：以前设 6 实际只跑 5 个）。 */
 function clampConcurrency(value) {
   const n = toNumber(value, 3) || 3;
-  return Math.max(1, Math.min(5, n));
+  return Math.max(1, Math.min(6, n));
 }
 
 function sanitizeName(name) {
@@ -711,7 +711,7 @@ class DownloadManager {
 
   setConcurrency(n) {
     const v = Math.round(toNumber(n));
-    if (Number.isFinite(v) && v > 0) this.concurrency = Math.min(5, Math.max(1, v));
+    if (Number.isFinite(v) && v > 0) this.concurrency = Math.min(6, Math.max(1, v));
     this.pump();
     return this.concurrency;
   }
@@ -728,6 +728,9 @@ class DownloadManager {
       queued: this.queue.length,
       total: this.tasks.size,
       nightStart: this.nightStart,
+      // 1.5.1：这个字段以前漏在设置接口的返回里，页面刷新时会把「并行下载」
+      // 开关刷回关闭（后端明明开着，看起来像自己变回去了）。
+      multiSource: this.multiSource,
     };
   }
 

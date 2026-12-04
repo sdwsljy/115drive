@@ -74,6 +74,10 @@ function fakeCtx(options = {}) {
     async remove(ids) {
       state.removed.push(...ids.map(String));
     },
+    async rename(id, name) {
+      state.renamed = state.renamed || [];
+      state.renamed.push({ id: String(id), name: String(name) });
+    },
     async getUser() {
       return { userId: 10086, userName: '胖啥胖', vip: 1, face: '' };
     },
@@ -142,6 +146,14 @@ function fakeCtx(options = {}) {
     removeNodes: (ids) => {
       state.removedNodes.push(...ids.map(String));
     },
+    renameNode: (id, name) => {
+      state.renamedNodes = state.renamedNodes || [];
+      state.renamedNodes.push({ id: String(id), name: String(name) });
+    },
+    insertDir: () => {},
+    moveNodes: () => {},
+    // 自动核对用的本地快照指纹（内容由测试按需覆盖）。
+    snapshotFingerprint: () => 'local-fingerprint',
     scheduleSave: () => {},
     toFileView: (node) => ({ id: node.id, name: node.name, isDir: node.isDir, size: node.size, pickCode: '' }),
     pathOf: (cid) => FAKE_PATHS[String(cid)] || [],
@@ -169,6 +181,7 @@ function fakeCtx(options = {}) {
         return { ok: true };
       },
       plan: async () => ({ created: [], updated: [], removed: [], unchanged: [], stats: {} }),
+      reset: async () => true,
     },
     onError: (err) => { if (process.env.TEST_DEBUG) console.error('[test] ctx error:', err); },
     // 首页传输统计：固定值，只验证 /api/overview 透出（真实累加见 stats.test.js）。
@@ -198,6 +211,8 @@ function fakeCtx(options = {}) {
       prefix: '',
       webDir: path.join(__dirname, '..', '..', 'web'),
       limits: { downloadConcurrency: 2 },
+      // 自动核对间隔（前端轮询用；0 = 关闭）。
+      indexSettings: { watchSeconds: 15 },
       strm: {
         mode: options.strmMode || 'auto',
         secret: 'test-secret',
@@ -231,10 +246,17 @@ function fakeCtx(options = {}) {
     login: {},
     index,
   };
-  const dlState = { added: [], tasks: [], dir: '/vol1/115drive/downloads', concurrency: 2 };
+  const dlState = { added: [], tasks: [], dir: '/vol1/115drive/downloads', concurrency: 2, multiSource: false };
   state.dlAdded = dlState.added;
   ctx.downloads = {
-    status: () => ({ dir: dlState.dir, concurrency: dlState.concurrency, running: 0, queued: 0, total: dlState.tasks.length }),
+    status: () => ({
+      dir: dlState.dir,
+      concurrency: dlState.concurrency,
+      multiSource: dlState.multiSource,
+      running: 0,
+      queued: 0,
+      total: dlState.tasks.length,
+    }),
     list: () => dlState.tasks,
     async add(input) {
       dlState.added.push(input);
@@ -727,6 +749,59 @@ test('NAS 下载：并行下载开关可以单独切换并立即生效', async (
   });
 });
 
+test('NAS 下载：1.5.1 设置接口也会返回并行下载开关（刷新不再刷回关闭）', async () => {
+  await withServer(async (base, state) => {
+    await postJson(base, '/api/nas/settings', { multiSource: true });
+    assert.equal(state.dl.multiSource, true);
+    // 关键：GET 也要带 multiSource，否则页面一刷新就按 undefined 显示成「关闭」。
+    const got = JSON.parse((await get(base, '/api/nas/settings')).body);
+    assert.equal(got.multiSource, true);
+  });
+});
+
+test('自动核对：只查当前目录，每次只发 1 个请求', async () => {
+  await withServer(async (base, state) => {
+    const before = state.listDirs.length;
+    const res = await get(base, '/api/index/watch?cid=11');
+    assert.equal(res.status, 200);
+    const data = JSON.parse(res.body);
+    assert.equal(data.cid, '11');
+    // 11 号目录在假索引里没展开过：必须判成「有变化」，页面才会回源刷新。
+    assert.equal(data.changed, true);
+    assert.equal(data.local, 1);
+    assert.equal(data.cloud, 1);
+    assert.equal(state.listDirs.length - before, 1, '核对只发一个目录请求');
+  });
+});
+
+test('文件列表实时推送：自己的写操作通过 SSE 通知页面刷新', async () => {
+  await withServer(async (base) => {
+    const chunks = [];
+    let ready = false;
+    const req = http.get(`${base}/api/events`, (res) => {
+      assert.match(res.headers['content-type'] || '', /text\/event-stream/);
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        chunks.push(chunk);
+        if (String(chunk).includes('event: ready')) ready = true;
+      });
+    });
+    req.on('error', () => {});
+    for (let i = 0; i < 40 && !ready; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(ready, true, 'SSE 连接应先收到 ready');
+
+    await postJson(base, '/api/rename', { id: '10', name: '改名了.mkv' });
+    await new Promise((r) => setTimeout(r, 150));
+    req.destroy();
+
+    const text = chunks.join('');
+    assert.match(text, /event: files/);
+    assert.match(text, /"action":"rename"/);
+    // 事件里要带父目录，页面据此判断该刷新哪一层。
+    assert.match(text, /"cids":\["11"\]/);
+  });
+});
+
 test('NAS 下载：删除任务与清空已完成', async () => {
   await withServer(async (base, state) => {
     await postJson(base, '/api/nas/download', { pickCode: 'pcX', name: 'c.bin' });
@@ -1044,6 +1119,20 @@ test('STRM 设置：地址没变就不重写', async () => {
     const body = JSON.parse(res.body);
     assert.equal(body.regenerating, false);
     assert.equal(state.strmScans.length, 0);
+  });
+});
+
+test('STRM 按钮：增量生成只比索引（incremental），全量重建走 full', async () => {
+  await withServer(async (base, state) => {
+    // 1.6.1：「增量生成」= 只读本地索引的增量模式，不请求 115。
+    const scan = await postJson(base, '/api/strm/scan', { mode: 'incremental', baseUrl: 'http://nas:8099' });
+    assert.equal(scan.status, 200);
+    assert.equal(state.strmScans.at(-1).mode, 'incremental');
+    assert.equal(state.strmScans.at(-1).dryRun, false);
+    // 「全量重建」= 清空清单后 full。
+    const rebuild = await postJson(base, '/api/strm/rebuild', {});
+    assert.equal(rebuild.status, 200);
+    assert.equal(state.strmScans.at(-1).mode, 'full');
   });
 });
 

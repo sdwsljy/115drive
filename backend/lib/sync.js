@@ -549,10 +549,8 @@ const PLAN_CACHE_MS = 3 * 60 * 1000;
 /** 落盘的对比结果能用多久：重启后先按它开跑，再把「真对比」放后台。 */
 const PLAN_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_PLAN_ACTIONS = 5000;
-// 同步往下载队列里塞任务的上限：3 个下载中 + 3 个排队，下完一个补一个。
-// 一次把几百个文件全加进队列，会让「暂停同步」之外的所有任务都在排队，
-// 手动下载的任务也被挤到后面。
-const MAX_PENDING_DOWNLOADS = 6;
+// 1.5.0：同步不再自己塞 6 个下载，也不再有固定上限——同步产生的下载和手动下载
+// 一样受全局「同时下载数」（设置 → 下载与转存）约束，改设置立刻生效。
 
 /** 影响对比结果的设置项：变了就不能复用上次的计划。 */
 function planCacheKey(settings = {}) {
@@ -775,8 +773,8 @@ class SyncManager {
       comparing: false,
       compareDone: false,
       comparePromise: null,
-      // 正在排队/下载的下载任务（id -> Promise）。最多 MAX_PENDING_DOWNLOADS 个在路上，
-      // 这样下载队列里是这个任务自己的 3 个下载中 + 3 个排队，而不是几百个一次全塞进去。
+      // 正在排队/下载的下载任务（id -> Promise）。在途数量跟随全局「同时下载数」，
+      // 不再写死 6 个；这样同步不会绕过设置里的并发，也不会一次把几百个塞进队列。
       downloadWaits: new Map(),
       // 这次跑出去的真实下载任务 / 转存批次，用来按下载列表判断是否真的塞满了。
       downloadIds: new Set(),
@@ -1308,7 +1306,8 @@ class SyncManager {
                   }
                 }
               }
-              await this.acquireDownloadSlot(task);
+              // 1.5.0：不再自己限制「最多 6 个在路上」。下载统一进全局队列，
+              // 实际同时跑几个由「设置 → 下载与转存 → 同时下载数」决定。
               const dl = running || await this.downloads.add({
                 pickCode: action.pickCode,
                 fileId: action.id,
@@ -1324,8 +1323,8 @@ class SyncManager {
                 task.downloadIds.add(dlId);
                 if (dlId.startsWith('x')) task.downloadBatches.add(dlId.slice(1));
               }
-              // 不在这里等它下完：最多留 6 个在路上（3 个下载中 + 3 个排队），
-              // 下完一个再补一个，下载队列不会被一次几百个任务灌满。
+              // 不在这里等它下完：任务已经交给全局下载队列，那边按同时下载数执行；
+              // 这里只记一个 promise，用于统计进度和结束时收尾。
               const entry = { promise: null, done: false, at: Date.now() };
               const wait = this.waitDownload(task, dl.id, action.rel)
                 .then(() => {
@@ -1396,7 +1395,7 @@ class SyncManager {
           }
         };
 
-        // 并发优先用任务自己的（新建任务默认 2）；任务没设置时再跟「风控保护 → 同时下载」。
+        // 并发优先用任务自己的（新建任务默认 2）；任务没设置时再跟「下载与转存 → 同时下载数」。
         const globalLimit = Number(this.getConcurrency()) || 0;
         const taskLimit = Number(settings.concurrency) || 0;
         const workerCount = Math.max(1, Math.min(4, taskLimit || globalLimit || 1));
@@ -1420,7 +1419,7 @@ class SyncManager {
       }
 
       // 收尾前把还在路上的下载等完：它们的完成/失败要算进这次的统计，
-      // 也不能让「最后 6 个」跑在任务收尾之后还偷偷改状态。
+      // 也不能让最后几个跑在任务收尾之后还偷偷改状态。
       if (task.downloadWaits && task.downloadWaits.size) {
         await Promise.race([
           Promise.allSettled(
@@ -1486,56 +1485,6 @@ class SyncManager {
       if (entry && entry.done === false) count += 1;
     }
     return count;
-  }
-
-  /** 等一个下载名额：最多 MAX_PENDING_DOWNLOADS 个任务在排队/下载中。 */
-  async acquireDownloadSlot(task) {
-    if (!task.downloadWaits) task.downloadWaits = new Map();
-    const deadline = Date.now() + 30 * 60 * 1000;
-    const started = Date.now();
-    let warned = false;
-    for (;;) {
-      // 先把已经结束的挑出去：不能指望 finally 一定比这里先跑。
-      for (const [key, entry] of task.downloadWaits) {
-        if (!entry || entry.done !== false) task.downloadWaits.delete(key);
-      }
-      if (
-        this.pendingDownloads(task) < MAX_PENDING_DOWNLOADS &&
-        this.activeDownloads(task) < MAX_PENDING_DOWNLOADS
-      ) {
-        return;
-      }
-      if (!warned && Date.now() - started > 15000) {
-        warned = true;
-        this.log(
-          `已达到同时 ${MAX_PENDING_DOWNLOADS} 个下载的上限，暂停补充（列表里 ${this.activeDownloads(task)} 个在跑，等前面下完再接着加）`,
-        );
-      }
-      if (task.cancelled) throw new Error('cancelled');
-      // 兜底：在途任务 5 分钟一个都没动过（外部删了任务、转存批次丢了之类），
-      // 不能就这么把整个同步卡死——放掉一批继续跑。
-      const oldest = Math.min(
-        ...[...task.downloadWaits.values()]
-          .filter((entry) => entry && entry.done === false && entry.at)
-          .map((entry) => entry.at),
-      );
-      if (Number.isFinite(oldest) && Date.now() - oldest > 5 * 60 * 1000) {
-        this.log(`在途下载 ${task.downloadWaits.size} 个已 5 分钟没有进展，强制放掉一批继续`);
-        task.downloadWaits.clear();
-        return;
-      }
-      // 兜底：真有等不回来的（外部把任务删了之类），别让整个同步永远卡在这。
-      if (Date.now() > deadline) {
-        task.downloadWaits.clear();
-        this.log('下载名额等待超过 30 分钟，强制放行一批');
-        return;
-      }
-      const waits = [...task.downloadWaits.values()]
-        .filter((entry) => entry && entry.done === false && entry.promise)
-        .map((entry) => entry.promise);
-      if (!waits.length) return;
-      await Promise.race([...waits, new Promise((resolve) => setTimeout(resolve, 1000))]);
-    }
   }
 
   /** 转存批次快照（转存模式下下载任务先是个占位任务 x<批次 id>）。 */

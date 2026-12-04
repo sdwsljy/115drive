@@ -43,7 +43,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.4.10',
+  version: '1.6.1',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -201,7 +201,7 @@ async function applyLimits(patch = {}, { persist = false } = {}) {
       }
     }
   }
-  // 下载并发只认这里（风控保护 → 同时下载），不再由「下载到 NAS」单独设置。
+  // 下载并发只认这里（下载与转存 → 同时下载数），不再由「下载到 NAS」单独设置。
   downloads.setConcurrency(config.limits.downloadConcurrency);
   // 索引扫描限流独立生效（只有扫描/单目录刷新走它）。
   index.setScanLimits({
@@ -452,7 +452,7 @@ const sync = new SyncManager({
   roots: () => allowedSyncRoots(''),
   // 网盘侧对比优先读本机索引，只有没被完整列举的目录才回源 115
   getIndex: () => index,
-  // 同步的下载并发同样跟随全局（风控保护 → 同时下载）
+  // 同步的下载并发同样跟随全局（下载与转存 → 同时下载数）
   getConcurrency: () => config.limits.downloadConcurrency,
   // 转存模式下同步的下载先是个占位任务：同步要能看到批次进度，才能等它真正交出下载任务
   getTransferSnapshot: () => (transfer && typeof transfer.snapshot === 'function' ? transfer.snapshot() : null),
@@ -499,19 +499,6 @@ async function migrateConcurrencyDefaults() {
   if (limitsChanged || settingsChanged) {
     console.log('[115drive] 默认值升级：同时下载 3 个任务、连接预算 6 条（旧值可在设置里改回）');
   }
-}
-
-/** 1.4.4 默认改成「转存加速」（不并行）：老安装里若还开着并行下载，关掉一次。
- * 只做一次——之后用户自己在设置里打开就不会再被改回去。 */
-async function migrateMultiSourceDefault() {
-  if (store.get('multiSourceDefaultsV144')) return;
-  const settings = { ...(store.get('downloadSettings') || {}) };
-  if (settings.multiSource === true) {
-    await applyDownloads({ ...settings, multiSource: false }, { persist: true });
-    console.log('[115drive] 默认策略调整：并行下载已关闭，改成「转存加速」（可在设置里手动打开）');
-  }
-  store.set({ multiSourceDefaultsV144: true });
-  await store.save().catch(() => {});
 }
 
 /** 早期版本把同步设置存在 store.syncSettings 里：启动时迁移成第一个任务。 */
@@ -624,7 +611,7 @@ async function applyDownloads(patch = {}, { persist = false } = {}) {
   // 缓存目录：留空 = 应用数据目录下的 cache；只允许应用数据目录或已授权的目录范围。
   const wantCache = String(next.cacheDir || '').trim();
   const cacheWanted = wantCache ? path.resolve(wantCache) : defaultCacheDir();
-  // 并发统一由「风控保护 → 同时下载」决定（limits.downloadConcurrency），这里只为兼容旧配置保留字段。
+  // 并发统一由「下载与转存 → 同时下载数」决定（limits.downloadConcurrency），这里只为兼容旧配置保留字段。
   const concurrency = config.limits.downloadConcurrency;
   // 目录可能来自旧配置/被删掉的授权目录：越界时退回默认目录，绝不让启动失败。
   // 注意不能把候选目录塞进白名单，否则白名单就形同虚设。
@@ -716,19 +703,32 @@ async function clearCookie() {
   await index.flush().catch(() => {});
 }
 
-/** 索引设置默认值：默认每天 03:00 增量更新一次，只索引前 20 层（对齐 115PRO 的采集设置）。 */
+/** 索引设置默认值：默认每天 03:00 增量更新一次，只索引前 20 层（对齐 115PRO 的采集设置）。
+ *  watchSeconds：正在浏览的目录多久自动核对一次（0 = 关闭，默认 15 秒）。 */
 const DEFAULT_INDEX_SETTINGS = Object.freeze({
   enabled: true,
   mode: 'daily',
   time: '03:00',
   hours: 24,
   maxDepth: 20,
+  watchSeconds: 15,
 });
 
-/** 索引设置（深度 + 定时更新）落盘并立即生效。 */
+// 内存里的当前索引设置（启动恢复前先用默认值；/api/index 会把它带给前端）。
+config.indexSettings = { ...DEFAULT_INDEX_SETTINGS };
+
+/** 索引设置（深度 + 定时更新 + 自动核对间隔）落盘并立即生效。 */
 async function applyIndexSettings(patch = {}, { persist = false } = {}) {
   const current = { ...DEFAULT_INDEX_SETTINGS, ...(store.get('index') || {}) };
   const next = { ...current, ...patch };
+  // 自动核对：0 关闭；否则夹到 5–600 秒（太密会白白消耗 115 的请求预算）。
+  const watchRaw = Number(next.watchSeconds);
+  next.watchSeconds = Number.isFinite(watchRaw)
+    ? watchRaw <= 0
+      ? 0
+      : Math.min(600, Math.max(5, Math.round(watchRaw)))
+    : DEFAULT_INDEX_SETTINGS.watchSeconds;
+  config.indexSettings = { ...next };
   index.setOptions({ maxDepth: next.maxDepth });
   index.setSchedule(next);
   if (persist) {
@@ -740,10 +740,11 @@ async function applyIndexSettings(patch = {}, { persist = false } = {}) {
         time: snap.time,
         hours: snap.hours,
         maxDepth: snap.maxDepth,
+        watchSeconds: next.watchSeconds,
       },
     });
   }
-  return index.scheduleStatus();
+  return { ...index.scheduleStatus(), watchSeconds: next.watchSeconds };
 }
 
 /** 探测 unix socket 上是否已有进程在 listen。 */
@@ -1029,7 +1030,8 @@ async function main() {
   await sync.load();
   await migrateSyncSettings();
   await migrateConcurrencyDefaults();
-  await migrateMultiSourceDefault();
+  // 1.5.1：不再强制老安装关闭「并行下载」。以前这里有一条一次性迁移会把开关
+  // 改回关闭，导致用户自己打开后升级又被关掉；现在只认设置里保存的值。
   const syncTasks = [...sync.tasks.values()];
   console.log(
     `[115drive] sync: tasks=${syncTasks.length} running=${sync.runningCount} ` +

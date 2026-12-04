@@ -18,6 +18,7 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const { RateLimiter } = require('./ratelimit');
 const { nextRunAt, normalizeSchedule, describeSchedule } = require('./schedule');
@@ -235,7 +236,10 @@ class DriveIndex {
       if (Array.isArray(data.dirMeta)) {
         for (const row of data.dirMeta) {
           if (!Array.isArray(row) || !row.length) continue;
-          this.dirMeta.set(String(row[0]), { scannedAt: num(row[1]), count: num(row[2]) });
+          // 第 4 列是「这个目录有没有列全」。老索引没存这一列：complete 留空表示
+          // 不知道，不能当成完整（否则上次没列全的目录重启后会被当完整目录读）。
+          const complete = row.length > 3 ? (num(row[3]) === 0 ? 0 : 1) : undefined;
+          this.dirMeta.set(String(row[0]), { scannedAt: num(row[1]), count: num(row[2]), complete });
         }
       }
       this.progress = { dirs: 0, files: this.nodes.size, queue: 0, current: '' };
@@ -244,8 +248,14 @@ class DriveIndex {
       this.expanded.clear();
       if (Array.isArray(data.dirs)) {
         for (const id of data.dirs) this.expanded.add(String(id));
+      } else {
+        for (const [pid, list] of this.children) if (list.length) this.expanded.add(pid);
       }
-      for (const [pid, list] of this.children) if (list.length) this.expanded.add(pid);
+      // 明确没列全（分页被截断）的目录一律不算已展开：重启后浏览要回源，
+      // 不能拿半截本地列表冒充完整目录。这一条必须放在旧格式兜底之后。
+      for (const [cid, meta] of this.dirMeta) {
+        if (meta && meta.complete === 0) this.expanded.delete(cid);
+      }
       return true;
     } catch (err) {
       this.onError(err);
@@ -303,7 +313,13 @@ class DriveIndex {
         scannedAt: this.scannedAt,
         lastFullAt: this.lastFullAt,
         dirs: [...this.expanded],
-        dirMeta: [...this.dirMeta.entries()].map(([cid, meta]) => [cid, num(meta.scannedAt), num(meta.count)]),
+        // 第 4 列 complete：0 = 上次没列全。必须落盘，否则重启后又当成完整目录读。
+        dirMeta: [...this.dirMeta.entries()].map(([cid, meta]) => [
+          cid,
+          num(meta.scannedAt),
+          num(meta.count),
+          meta.complete === 0 ? 0 : 1,
+        ]),
         nodes,
       });
       await fsp.mkdir(path.dirname(this.file), { recursive: true });
@@ -418,6 +434,15 @@ class DriveIndex {
 
   childCount(cid) {
     return (this.children.get(String(cid)) || []).length;
+  }
+
+  /**
+   * 这个目录本地快照的指纹：自动核对时和云端一页列表比，内容没变就不用刷新。
+   * 只读内存，不发请求。
+   */
+  snapshotFingerprint(cid) {
+    const nodes = this.childrenOf(cid, { limit: Number.MAX_SAFE_INTEGER });
+    return fingerprintFiles(nodes);
   }
 
   childrenOf(cid, { offset = 0, limit = 100, order = '', asc = false } = {}) {
@@ -793,7 +818,11 @@ class DriveIndex {
       this.nodes.set(child.id, child);
     }
     if (files.complete) this.replaceChildren(String(cid), kept);
-    else this.mergeChildren(String(cid), kept);
+    else {
+      this.mergeChildren(String(cid), kept);
+      // 本次没列全：撤销「已展开」，之后浏览这个目录会回源，而不是读半截本地列表。
+      this.expanded.delete(String(cid));
+    }
     this.dirMeta.set(String(cid), {
       scannedAt: Date.now(),
       count: kept.size,
@@ -899,6 +928,18 @@ class DriveIndex {
 // 中文名按拼音序、数字按大小（file10 排在 file2 之后），和 115 网页端的 o=file_name 一致。
 const nameCollator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
 
+/**
+ * 目录列表指纹：按 id 排序后把「名字 + 大小 + 修改时间」拼起来做 SHA1。
+ * 只用来判断「有没有变」，不是安全校验。
+ */
+function fingerprintFiles(files) {
+  const rows = (Array.isArray(files) ? files : [])
+    .filter((file) => file && file.id)
+    .map((file) => `${String(file.id)}\u0001${String(file.name || '')}\u0001${num(file.size)}\u0001${num(file.updatedAt)}`)
+    .sort();
+  return crypto.createHash('sha1').update(rows.join('\n')).digest('hex').slice(0, 16);
+}
+
 function sortFiles(files, order, asc) {
   const dir = asc ? 1 : -1;
   const compare = (a, b) => {
@@ -911,4 +952,4 @@ function sortFiles(files, order, asc) {
   return files;
 }
 
-module.exports = { DriveIndex, toNode };
+module.exports = { DriveIndex, toNode, fingerprintFiles };

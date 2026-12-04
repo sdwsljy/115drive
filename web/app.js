@@ -53,6 +53,15 @@
     downloadStatus: null,
     // 并行下载开关刚被手动切换、还没从服务端确认回来时，轮询刷新不要覆盖它。
     multiSourceDirty: false,
+    // 1.6.0：文件列表实时更新 + 当前目录自动核对。
+    // indexWatch = 自动核对间隔（秒，0 = 关闭，默认 15）；watchNextAt 控制下一次核对时间。
+    indexWatch: 15,
+    watchNextAt: 0,
+    watchBusy: false,
+    watchTimer: null,
+    events: null,
+    sseReady: false,
+    pendingReload: false,
     overview: null,
     strm: null,
     sync: null,
@@ -343,6 +352,10 @@ function fmtSize(bytes) {
       await loadOverview();
       loadAbout();
       startOverviewTimer();
+      // 实时文件列表 + 当前目录自动核对：登录后就开始，切到别的页面会自动暂停。
+      startFileEvents();
+      startIndexWatch();
+      loadWatchSetting();
       // 支持 ?view=files|downloads|offline|share|settings 直接落到对应页面
       const wantedDl = new URLSearchParams(location.search).get('dl');
       if (wantedDl && DL_GROUPS[wantedDl]) state.dlFilter = wantedDl;
@@ -612,10 +625,11 @@ function fmtSize(bytes) {
 
   let filesSeq = 0;
 
-  async function loadFiles(cid, { append = false } = {}) {
+  async function loadFiles(cid, { append = false, preserve = false } = {}) {
     const seq = ++filesSeq;
     state.view = 'files';
-    if (!append) {
+    // preserve：后台自动刷新（SSE / 自动核对）用，别把用户正在勾选的多选清掉。
+    if (!append && !preserve) {
       state.search = '';
       state.searchResults = null;
       state.selection.clear();
@@ -633,6 +647,11 @@ function fmtSize(bytes) {
       state.files = append ? state.files.concat(page.files) : page.files;
       state.total = Number(page.total) || state.files.length;
       state.hasMore = state.files.length < state.total;
+      if (preserve && !append) {
+        // 文件被删/移走后，勾选集合里可能留下已经不在列表里的 id。
+        const alive = new Set(state.files.map((file) => String(file.id)));
+        for (const id of [...state.selection]) if (!alive.has(String(id))) state.selection.delete(id);
+      }
       if (!append) {
         // 索引里有完整路径（含根节点），直接用；否则回源查一次目录信息。
         if (Array.isArray(page.path) && page.path.length) {
@@ -656,6 +675,11 @@ function fmtSize(bytes) {
       if (seq === filesSeq) {
         state.loading = false;
         render();
+        // 加载期间又收到推送：等这次渲染完再补一次，避免错过变化。
+        if (state.pendingReload) {
+          state.pendingReload = false;
+          loadFiles(state.cid, { preserve: true });
+        }
       }
     }
   }
@@ -699,6 +723,103 @@ function fmtSize(bytes) {
         .then(() => loadFiles(cid));
     }
     return loadFiles(cid);
+  }
+
+  // ------------------------------------------- 1.6.0 实时列表 + 自动核对
+
+  /** 自动核对间隔（秒，0 = 关闭）：后端设置里保存，换设备/重启都跟着走。 */
+  async function loadWatchSetting() {
+    try {
+      const data = await api('/api/index');
+      state.indexWatch = Number(data && data.watchSeconds) || 0;
+    } catch {
+      // 读不到就用默认 15 秒，不影响浏览
+    }
+    state.watchNextAt = Date.now() + Math.max(1, state.indexWatch) * 1000;
+  }
+
+  /** SSE：自己的上传/删除/改名等写操作完成后，服务端推一条「本地索引已更新」。 */
+  function startFileEvents() {
+    if (state.events || typeof EventSource !== 'function') return;
+    try {
+      state.events = new EventSource(`${ROOT}api/events`);
+    } catch {
+      state.events = null;
+      return;
+    }
+    state.events.addEventListener('ready', () => {
+      state.sseReady = true;
+    });
+    state.events.addEventListener('files', (event) => {
+      let data = null;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      onFilesPushed(data);
+    });
+    state.events.onerror = () => {
+      // 断线后浏览器会自己重连（retry: 3000），这里只记状态。
+      state.sseReady = false;
+    };
+  }
+
+  function onFilesPushed(data) {
+    if (!data || state.view !== 'files' || state.search) return;
+    const cids = Array.isArray(data.cids) ? data.cids.map(String) : [];
+    const ids = Array.isArray(data.ids) ? data.ids.map(String) : [];
+    const touchesCurrent =
+      cids.includes(String(state.cid)) || ids.some((id) => state.files.some((file) => String(file.id) === id));
+    if (!touchesCurrent) return;
+    if (state.loading) {
+      state.pendingReload = true;
+      return;
+    }
+    // 索引已经由服务端更新：直接读本地，不再请求 115。
+    loadFiles(state.cid, { preserve: true }).then(() => {
+      state.watchNextAt = 0;
+    });
+  }
+
+  function startIndexWatch() {
+    if (state.watchTimer) return;
+    state.watchTimer = setInterval(indexWatchTick, 1000);
+  }
+
+  /**
+   * 自动核对：只查正在看的这个目录，每次 1 个请求；没变就结束，变了才补索引并刷新。
+   * 别人（手机端、网页端）改了目录时，默认 15 秒内发现。
+   */
+  async function indexWatchTick() {
+    if (!state.loggedIn || state.view !== 'files' || state.search || state.loading) return;
+    // 只有本地索引在供列表时才核对：没建索引时列表本来就走云端，不需要再查。
+    if (!state.local) return;
+    if (document.visibilityState === 'hidden') return;
+    const seconds = Number(state.indexWatch) || 0;
+    if (seconds <= 0) return;
+    const now = Date.now();
+    if (now < state.watchNextAt || state.watchBusy) return;
+    state.watchNextAt = now + seconds * 1000;
+    state.watchBusy = true;
+    const cid = String(state.cid);
+    try {
+      const result = await api(`/api/index/watch?cid=${enc(cid)}`);
+      if (cid !== String(state.cid)) return;
+      if (result && result.changed) {
+        // 变了才多花几个请求：先把这个目录补进索引，再重读本地。
+        await api('/api/index/refresh', { method: 'POST', body: { cid } }).catch(() => null);
+        if (cid === String(state.cid)) {
+          await loadFiles(cid, { preserve: true });
+          toast('目录有变化，已自动刷新', 'info');
+        }
+      }
+    } catch (err) {
+      // 核对失败不打扰用户（断网/风控时下一轮再试）；登录失效就慢一点再试。
+      if (err && err.needLogin) state.watchNextAt = Date.now() + 60000;
+    } finally {
+      state.watchBusy = false;
+    }
   }
 
   async function doSearch(keyword) {
@@ -769,12 +890,16 @@ function fmtSize(bytes) {
     const sourceChip = searching
       ? `<span class="chip ${fromIndex ? 'ok' : ''}">${fromIndex ? '本地索引搜索' : '云端搜索'}</span>`
       : `<span class="chip ${fromIndex ? 'ok' : ''}">${fromIndex ? '本地索引' : '云端列表'}</span>`;
+    const watchChip = !searching && Number(state.indexWatch) > 0
+      ? `<span class="chip" title="正在看的目录每 ${Number(state.indexWatch)} 秒自动核对一次，没变不刷新；可在 设置 → 本地索引 关闭">自动核对 ${Number(state.indexWatch)}s</span>`
+      : '';
     el.innerHTML = `
       <button class="btn primary" data-action="upload">⬆️ 上传文件</button>
       <button class="btn" data-action="mkdir">＋ 新建文件夹</button>
       <button class="btn" data-action="refresh">⟳ 刷新</button>
       <button class="btn" data-action="verify" title="只查这个目录：本地索引有几项、云端有几项">对比云端</button>
       ${sourceChip}
+      ${watchChip}
       <span class="small muted">共 ${Number(total) || 0} 项</span>
       <div class="spacer" style="flex:1"></div>
       ${hasSelection ? `
@@ -2051,7 +2176,6 @@ function fmtSize(bytes) {
             <div class="field"><label>接口并发</label><input id="limConcurrency" type="number" min="1" max="8" step="1" /></div>
             <div class="field"><label>请求间隔 (ms)</label><input id="limInterval" type="number" min="0" max="10000" step="50" /></div>
             <div class="field"><label>每分钟上限</label><input id="limPerMinute" type="number" min="6" max="3000" step="6" /></div>
-            <div class="field"><label>同时下载</label><input id="limDownloads" type="number" min="1" max="6" step="1" /></div>
           </div>
           <div class="limits-usage small muted" id="limitsUsage">加载中…</div>
           <div class="row" style="margin-top:10px; justify-content:flex-end">
@@ -2177,6 +2301,16 @@ function fmtSize(bytes) {
             </div>
             <div class="field" id="idxHoursWrap"><label>间隔（小时）</label><input id="idxHours" type="number" min="1" max="168" step="1" /></div>
             <div class="field" id="idxTimeWrap" hidden><label>每天几点</label><input id="idxTime" type="time" step="60" /></div>
+            <div class="field">
+              <label>自动核对（正在看的目录）</label>
+              <select id="idxWatch">
+                <option value="0">关闭</option>
+                <option value="15">每 15 秒（默认）</option>
+                <option value="30">每 30 秒</option>
+                <option value="60">每 60 秒</option>
+              </select>
+              <div class="hint">只查当前目录，每次 1 个请求；没变就结束，发现变化自动刷新（别人在手机端改了也看得到）。</div>
+            </div>
           </div>
           <div class="limits-usage small muted" id="idxSchedule">定时更新：读取中…</div>
           <div class="limits-usage small muted" id="indexUsage">加载中…</div>
@@ -2189,7 +2323,7 @@ function fmtSize(bytes) {
           </div>
         </div>
         <div class="card wide">
-          <h3>下载到 NAS</h3>
+          <h3>下载与转存</h3>
           <p class="small muted" style="margin:0 0 10px">下载的文件直接存到 NAS 的目录里（浏览器不参与传输）。中断的任务可以从「下载任务」页点「继续」，会从已下载的位置断点续传。</p>
           <div class="limits-grid">
             <div class="field" style="grid-column: span 2">
@@ -2201,8 +2335,9 @@ function fmtSize(bytes) {
               <div class="hint" id="dlDirHint">留空则使用默认目录（数据共享盘下的 115drive/downloads）</div>
             </div>
             <div class="field">
-              <label>同时下载</label>
-              <div class="hint" style="margin-top:6px">由「风控保护 → 同时下载」统一控制（全局生效，默认 3 个任务）</div>
+              <label>同时下载数</label>
+              <input id="dlConcurrency" type="number" min="1" max="6" step="1" />
+              <div class="hint">全局唯一入口，改完立即生效（1–6，默认 3）。手动下载、批量下载、目录同步都按这个数排队。</div>
             </div>
             <div class="field">
               <label>单文件分段数</label>
@@ -2335,7 +2470,6 @@ function fmtSize(bytes) {
           concurrency: $('#limConcurrency'),
           interval: $('#limInterval'),
           perMinute: $('#limPerMinute'),
-          downloads: $('#limDownloads'),
           idxConcurrency: $('#idxConcurrency'),
           idxInterval: $('#idxInterval'),
           idxPerMinute: $('#idxPerMinute'),
@@ -2347,7 +2481,6 @@ function fmtSize(bytes) {
         if (l.concurrency) fields.concurrency.value = l.concurrency;
         if (l.minIntervalMs !== undefined) fields.interval.value = l.minIntervalMs;
         if (l.maxPerMinute) fields.perMinute.value = l.maxPerMinute;
-        if (l.downloadConcurrency) fields.downloads.value = l.downloadConcurrency;
         if (fields.idxConcurrency) {
           if (l.indexConcurrency) fields.idxConcurrency.value = l.indexConcurrency;
           if (l.indexIntervalMs !== undefined) fields.idxInterval.value = l.indexIntervalMs;
@@ -2375,7 +2508,6 @@ function fmtSize(bytes) {
           concurrency: Number(($('#limConcurrency') || {}).value),
           minIntervalMs: Number(($('#limInterval') || {}).value),
           maxPerMinute: Number(($('#limPerMinute') || {}).value),
-          downloadConcurrency: Number(($('#limDownloads') || {}).value),
           indexConcurrency: Number(($('#idxConcurrency') || {}).value),
           indexIntervalMs: Number(($('#idxInterval') || {}).value),
           indexPerMinute: Number(($('#idxPerMinute') || {}).value),
@@ -2603,6 +2735,7 @@ function fmtSize(bytes) {
     segments: $('#dlSegments'),
     budget: $('#dlBudget'),
     segMin: $('#dlSegMin'),
+    concurrency: $('#dlConcurrency'),
     multiSource: $('#dlMultiSource'),
       usage: $('#dlUsage'),
       save: $('#dlSave'),
@@ -2628,6 +2761,8 @@ function fmtSize(bytes) {
           if (dlEls.segments && document.activeElement !== dlEls.segments) dlEls.segments.value = st.segments || 2;
           if (dlEls.budget && document.activeElement !== dlEls.budget) dlEls.budget.value = st.connBudget || 4;
           if (dlEls.segMin && document.activeElement !== dlEls.segMin) dlEls.segMin.value = Math.round((st.segmentMinBytes || 0) / 1048576);
+          // 同时下载数：唯一入口就在这张卡片里，值来自 limits.downloadConcurrency。
+          if (dlEls.concurrency && document.activeElement !== dlEls.concurrency) dlEls.concurrency.value = st.concurrency || 3;
           // 开关是即时生效的：轮询回来时不要把手动刚切的值顶回去（否则看起来像「自动关闭」）。
           if (dlEls.multiSource && document.activeElement !== dlEls.multiSource && !state.multiSourceDirty) {
             dlEls.multiSource.value = st.multiSource === true ? '1' : '0';
@@ -2655,6 +2790,24 @@ function fmtSize(bytes) {
           }
         });
       }
+      // 同时下载数：改完立即写盘并生效，不等「保存」按钮（这是全局唯一入口）。
+      if (dlEls.concurrency) {
+        dlEls.concurrency.addEventListener('change', async () => {
+          const value = Number(dlEls.concurrency.value);
+          if (!Number.isFinite(value) || value < 1 || value > 6) {
+            dlEls.concurrency.value = (state.downloadStatus && state.downloadStatus.concurrency) || 3;
+            return toast('同时下载数请填 1–6', 'error');
+          }
+          try {
+            const res = await api('/api/limits', { method: 'POST', body: { downloadConcurrency: value } });
+            toast(`已改为同时下载 ${res.limits.downloadConcurrency} 个，立即生效`, 'ok');
+            loadNas();
+          } catch (err) {
+            toast(`同时下载数没有保存成功：${err.message}`, 'error');
+            loadNas();
+          }
+        });
+      }
       // 并行下载开关：切了就立刻生效并写盘，不依赖下面「保存」按钮。
       // 以前只在保存时提交，轮询刷回服务端旧值，看起来就是「切了没反应、自己关掉」。
       if (dlEls.multiSource) {
@@ -2668,9 +2821,10 @@ function fmtSize(bytes) {
             dlEls.multiSource.value = st.multiSource === true ? '1' : '0';
             loadNas();
           } catch (err) {
+            // 1.5.1：服务端没存成功时直接说清楚，并把开关恢复到实际生效的值（不再静默回滚）。
             state.multiSourceDirty = false;
-            dlEls.multiSource.value = multiSource ? '0' : '1';
-            handleError(err);
+            toast(`并行下载没有保存成功：${err.message}（开关已恢复）`, 'error');
+            loadNas();
           }
         });
       }
@@ -2717,6 +2871,7 @@ function fmtSize(bytes) {
       mode: $('#idxMode'),
       hours: $('#idxHours'),
       time: $('#idxTime'),
+      watch: $('#idxWatch'),
       hoursWrap: $('#idxHoursWrap'),
       timeWrap: $('#idxTimeWrap'),
       saveSchedule: $('#idxScheduleSave'),
@@ -2725,7 +2880,7 @@ function fmtSize(bytes) {
 
     // 定时更新的编辑态：只在用户没在编辑时用服务端数据回填，避免轮询打断输入。
     const editingSchedule = () =>
-      [indexEls.depth, indexEls.auto, indexEls.mode, indexEls.hours, indexEls.time].includes(document.activeElement);
+      [indexEls.depth, indexEls.auto, indexEls.mode, indexEls.hours, indexEls.time, indexEls.watch].includes(document.activeElement);
 
     const syncModeFields = () => {
       const daily = indexEls.mode.value === 'daily';
@@ -2762,6 +2917,7 @@ function fmtSize(bytes) {
         };
         if (payload.mode === 'daily') payload.time = indexEls.time.value || '03:00';
         else payload.hours = Number(indexEls.hours.value);
+        if (indexEls.watch) payload.watchSeconds = Number(indexEls.watch.value);
         if (payload.mode === 'interval' && (!Number.isFinite(payload.hours) || payload.hours < 1 || payload.hours > 168)) {
           return toast('间隔请填 1..168 小时', 'error');
         }
@@ -2787,6 +2943,14 @@ function fmtSize(bytes) {
       if (!indexEls.usage || !indexEls.usage.isConnected) return;
       state.index = data || {};
       paintSchedule(data.schedule);
+      // 自动核对间隔（0 = 关闭）：全局只影响「正在看的目录」这一条轮询。
+      state.indexWatch = Number(data.watchSeconds) || 0;
+      if (state.indexWatch > 0) state.watchNextAt = Date.now() + state.indexWatch * 1000;
+      if (indexEls.watch && document.activeElement !== indexEls.watch) {
+        const allowed = ['0', '15', '30', '60'];
+        const value = String(state.indexWatch);
+        indexEls.watch.value = allowed.includes(value) ? value : '15';
+      }
       const scanning = data.state === 'scanning';
       const p = data.progress || {};
       if (scanning) {
@@ -3013,11 +3177,12 @@ function fmtSize(bytes) {
           <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
             <button class="btn primary" id="strmSave">保存设置</button>
             <button class="btn" id="strmPreview">预览变更</button>
-            <button class="btn" id="strmScan" ${running ? 'disabled' : ''}>开始生成</button>
+            <button class="btn primary" id="strmScan" ${running ? 'disabled' : ''} title="只和本地索引比，不请求 115">增量生成</button>
+            <button class="btn" id="strmRebuild" ${running ? 'disabled' : ''} title="清空清单后全量重来，会清理网盘上已删文件对应的 strm">全量重建</button>
             <button class="btn" id="strmCancel" ${running ? '' : 'disabled'}>取消</button>
-            <button class="btn" id="strmRebuild">重建全部</button>
             <button class="btn" id="strmRotate">更换密钥</button>
           </div>
+          <div class="hint" style="margin-top:8px">「增量生成」只比本地索引、不请求 115，日常加片点一下就好；「全量重建」清空清单后重来，能清掉网盘上已删除文件对应的 strm。生成中两个按钮都会禁用。</div>
           <div class="hint" style="margin-top:8px">${esc(secretTip)}</div>
         </div>
 
@@ -3064,7 +3229,7 @@ function fmtSize(bytes) {
     const preview = $('#strmPreview');
     if (preview) preview.addEventListener('click', previewStrm);
     const scan = $('#strmScan');
-    if (scan) scan.addEventListener('click', () => startStrm(false));
+    if (scan) scan.addEventListener('click', () => startStrm(false, 'incremental'));
     const cancel = $('#strmCancel');
     if (cancel) cancel.addEventListener('click', cancelStrm);
     const rebuild = $('#strmRebuild');
@@ -3199,7 +3364,7 @@ function fmtSize(bytes) {
       if (confirm) {
         confirm.addEventListener('click', () => {
           closeModal(null);
-          startStrm(false);
+          startStrm(false, 'incremental');
         });
       }
     } catch (err) {
@@ -3212,11 +3377,11 @@ function fmtSize(bytes) {
     }
   }
 
-  async function startStrm(dryRun) {
+  async function startStrm(dryRun, mode = 'incremental') {
     const values = strmFormValues();
     try {
-      await api('/api/strm/scan', { method: 'POST', body: { dryRun: Boolean(dryRun), baseUrl: values.baseUrl } });
-      toast(dryRun ? '试运行完成（没有写文件）' : '已开始生成，可以离开这个页面');
+      await api('/api/strm/scan', { method: 'POST', body: { dryRun: Boolean(dryRun), baseUrl: values.baseUrl, mode } });
+      toast(dryRun ? '试运行完成（没有写文件）' : '已开始增量生成，可以离开这个页面');
       await loadStrm();
     } catch (err) {
       toast(`生成失败：${err.message}`, 'error');
@@ -3234,14 +3399,14 @@ function fmtSize(bytes) {
   }
 
   async function rebuildStrm() {
-    const ok = await confirmDialog('重建 STRM', '重建会先清空已生成的清单，再全量重新生成；已经存在的 strm 文件会被覆盖或删除。继续吗？');
+    const ok = await confirmDialog('全量重建 STRM', '全量重建会先清空已生成的清单，再按本地索引重新生成；已经存在的 strm 文件会被覆盖或删除。继续吗？');
     if (!ok) return;
     try {
       await api('/api/strm/rebuild', { method: 'POST' });
-      toast('已开始重建');
+      toast('已开始全量重建');
       await loadStrm();
     } catch (err) {
-      toast(`重建失败：${err.message}`, 'error');
+      toast(`全量重建失败：${err.message}`, 'error');
     }
   }
 
@@ -3335,7 +3500,7 @@ function fmtSize(bytes) {
       <tr>
         <td>
           <div class="mono">${esc(s.name || '同步任务')}</div>
-          <div class="small muted">${esc(s.direction === 'up' ? '只上传' : s.direction === 'down' ? '只下载' : '双向')} · ${esc(s.deletePolicy === 'keep' ? '保守' : '镜像')} · 并发 ${Number(s.concurrency) || 2}</div>
+          <div class="small muted">${esc(s.direction === 'up' ? '只上传' : s.direction === 'down' ? '只下载' : '双向')} · ${esc(s.deletePolicy === 'keep' ? '保守' : '镜像')} · 同时处理 ${Number(s.concurrency) || 2} 个目录</div>
         </td>
         <td class="mono">${esc(syncDirText(s.localDir))}</td>
         <td class="mono">${esc(syncDirText(s.cloudPath || (s.cloudCid && s.cloudCid !== '0' ? `#${s.cloudCid}` : '/（全部文件）')))}</td>
@@ -3529,9 +3694,9 @@ function fmtSize(bytes) {
             <input id="edSyncInterval" type="number" min="5" max="1440" value="${Number(merged.intervalMinutes) || 30}" />
           </div>
           <div class="field">
-            <label>同时处理（目录/文件）</label>
+            <label>同时处理的目录数</label>
             <input id="edSyncConcurrency" type="number" min="1" max="4" step="1" value="${Number(merged.concurrency) || 2}" />
-            <div class="hint">默认 2，上限 4；同时下载的任务总数仍受「风控保护 → 同时下载」约束</div>
+            <div class="hint">默认 2，上限 4；它只管处理速度，下载数由「设置 → 下载与转存 → 同时下载数」统一控制</div>
           </div>
           <div class="field">
             <label>最大文件（MB，0 不限）</label>

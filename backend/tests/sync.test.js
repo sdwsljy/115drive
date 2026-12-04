@@ -853,7 +853,7 @@ test('缓存里的删除动作：核对确认网盘确实没有后才删', async
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
-test('目录同步：下载任务最多 6 个在路上（3 个下载中 + 3 个排队），下完一个补一个', async () => {
+test('目录同步：下载直接交给全局队列，不再自己限制 6 个窗口', async () => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-window-'));
   const localDir = path.join(dir, 'local');
   await fsp.mkdir(localDir, { recursive: true });
@@ -896,18 +896,12 @@ test('目录同步：下载任务最多 6 个在路上（3 个下载中 + 3 个�
     return false;
   };
 
-  assert.equal(await waitUntil(() => added.length >= 6), true, '应该能排到 6 个');
-  // 再等一会儿：剩下的 4 个不该被塞进去，队列里就是 6 个（3 个下载 + 3 个排队）。
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  assert.equal(added.length, 6, '一次最多只能有 6 个下载任务在路上');
+  // 1.5.0：同步不再自己塞固定 6 个窗口，所有下载动作都交给下载队列，
+  // 实际同时跑几个由「设置 → 下载与转存 → 同时下载数」决定。
+  assert.equal(await waitUntil(() => added.length >= 10), true, '十个下载都应交给全局队列');
+  assert.equal(added.length, 10, '同步不再按 6 个窗口截断');
 
-  // 下完两个 → 补两个。
-  statuses.set('d1', 'done');
-  statuses.set('d2', 'done');
-  assert.equal(await waitUntil(() => added.length >= 8), true, '空出名额后要接着补任务');
-
-  for (const item of added) statuses.set(item.id, 'done');
-  // 后面补进来的任务也让它立刻下完（否则它们会一直排队等到 1 小时超时）。
+  // 让队列里的任务依次完成，任务最终统计要覆盖全部 10 个。
   const finisher = setInterval(() => {
     for (const item of added) statuses.set(item.id, 'done');
   }, 20);
@@ -994,17 +988,10 @@ test('转存模式：占位任务交出真实任务后，名额会释放、下�
     return false;
   };
 
-  assert.equal(await waitUntil(() => downloads.added.length >= 6), true, '应该先排 6 个');
-  // 真·下载列表里也不该超过 6 个（转存批次逐个交出真实任务时最容易多塞）。
-  let peak = 0;
-  const sampler = setInterval(() => {
-    peak = Math.max(peak, real.size);
-  }, 10);
-  assert.equal(await waitUntil(() => downloads.added.length >= 10), true, '前面的下完后要自动补下一批');
+  // 1.5.0 起不再按 6 个窗口截断：十个动作都会交给下载队列（转存占位 + 真实任务）。
+  assert.equal(await waitUntil(() => downloads.added.length >= 10), true, '十个下载都应交给队列');
   const result = await running;
-  clearInterval(sampler);
   assert.equal(result.stats.downloads, 10, '十个文件最后都要下完');
-  assert.equal(peak <= 6, true, `下载列表里最多 6 个任务，实际峰值 ${peak}`);
 
   manager.stopScheduler();
   await new Promise((resolve) => setTimeout(resolve, 100));

@@ -18,6 +18,7 @@ const { Semaphore } = require('./ratelimit');
 const junk = require('./junk');
 const { CHANGELOG } = require('./changelog');
 const { verify, normalizeBase, PLAY_PORT } = require('./strm');
+const { fingerprintFiles } = require('./index');
 
 const MAX_JSON_BODY = 2 * 1024 * 1024;
 
@@ -238,6 +239,78 @@ function makeRouter(ctx) {
 
   const routes = [];
   const add = (method, pattern, handler) => routes.push({ method, pattern, handler });
+
+  // ------------------------------------------------------------ 实时文件列表
+  // 自己的上传/删除/改名/移动/复制完成后，通过 SSE 通知所有已打开页面刷新当前目录。
+  // 只是「本地索引已经变了」的信号：页面刷新读本地索引，不额外请求 115。
+  const eventClients = new Set();
+
+  function ssePush(res, event, payload) {
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      return true;
+    } catch {
+      eventClients.delete(res);
+      return false;
+    }
+  }
+
+  function broadcastFiles({ action = '', cids = [], ids = [] } = {}) {
+    if (!eventClients.size) return 0;
+    const payload = {
+      type: 'files',
+      action,
+      cids: [...new Set(cids.map((id) => String(id)).filter(Boolean))],
+      ids: [...new Set(ids.map((id) => String(id)).filter(Boolean))],
+      at: Date.now(),
+    };
+    let sent = 0;
+    for (const client of [...eventClients]) {
+      if (client.writableEnded || client.destroyed) {
+        eventClients.delete(client);
+        continue;
+      }
+      if (ssePush(client, 'files', payload)) sent += 1;
+    }
+    return sent;
+  }
+
+  add('GET', /^\/api\/events$/, async (req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      Connection: 'keep-alive',
+      // 反代（nginx）默认会缓冲响应，不关掉的话事件要等很久才到浏览器。
+      'X-Accel-Buffering': 'no',
+    });
+    res.write('retry: 3000\n\n');
+    ssePush(res, 'ready', { at: Date.now() });
+    eventClients.add(res);
+    const ping = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        eventClients.delete(res);
+      }
+    }, 25000);
+    if (ping.unref) ping.unref();
+    const cleanup = () => {
+      clearInterval(ping);
+      eventClients.delete(res);
+    };
+    req.on('close', cleanup);
+    req.on('error', cleanup);
+    res.on('close', cleanup);
+    // 故意不 end：连接保持打开，等 broadcastFiles 推送。
+  });
+
+  /** 某个节点所在的父目录（发事件时告诉前端该刷新哪一层）。 */
+  function parentOf(id) {
+    const node = index && typeof index.node === 'function' ? index.node(id) : null;
+    return node ? String(node.pid) : '';
+  }
+
 
   // ---------------------------------------------------------------- session
 
@@ -526,7 +599,7 @@ function makeRouter(ctx) {
       usage: api.limiter.snapshot(),
       cacheSize: api.cache.size,
       downloadConcurrency: downloadSlots.limit,
-      // 下载管理器实际生效的并发（风控保护 → 同时下载），排查「第三个任务 0 速」时看这个
+      // 下载管理器实际生效的并发（下载与转存 → 同时下载数），排查「第三个任务 0 速」时看这个
       downloadsConcurrency: downloads ? downloads.status().concurrency : 0,
       downloadsRunning: downloads ? downloads.status().running : 0,
       indexUsage: index.scanUsage(),
@@ -543,7 +616,12 @@ function makeRouter(ctx) {
   // -------------------------------------------------------------- 本地索引
 
   add('GET', /^\/api\/index$/, async (req, res) => {
-    sendJson(res, 200, { ...index.status(), uid: getApi().cookie.UID || '' });
+    sendJson(res, 200, {
+      ...index.status(),
+      uid: getApi().cookie.UID || '',
+      // 自动核对间隔（0 = 关闭，默认 15 秒）：前端按它轮询当前目录。
+      watchSeconds: Number(config.indexSettings && config.indexSettings.watchSeconds) || 0,
+    });
   });
 
   add('POST', /^\/api\/index\/scan$/, async (req, res) => {
@@ -571,12 +649,12 @@ function makeRouter(ctx) {
   add('POST', /^\/api\/index\/settings$/, async (req, res) => {
     const body = await readJson(req);
     const patch = {};
-    for (const key of ['enabled', 'mode', 'time', 'hours', 'maxDepth']) {
+    for (const key of ['enabled', 'mode', 'time', 'hours', 'maxDepth', 'watchSeconds']) {
       if (body[key] !== undefined && body[key] !== '') patch[key] = body[key];
     }
     if (patch.enabled !== undefined) patch.enabled = Boolean(patch.enabled);
     const schedule = await applyIndexSettings(patch, { persist: true });
-    sendJson(res, 200, { ok: true, schedule, ...index.status() });
+    sendJson(res, 200, { ok: true, schedule, ...index.status(), watchSeconds: schedule.watchSeconds });
   });
 
   /** 目录树：索引就绪且该目录已收录时走本地，否则回源一次。 */
@@ -641,6 +719,38 @@ function makeRouter(ctx) {
       complete: meta ? meta.complete !== 0 : null,
       scannedAt: meta ? meta.scannedAt : 0,
       error,
+    });
+  });
+
+  /**
+   * 自动核对：只查当前正在看的这个目录，每次 1 个请求。
+   * 拿云端的列表（一页）和本地索引比指纹：没变就直接返回 changed=false，不写盘、不再请求。
+   */
+  add('GET', /^\/api\/index\/watch$/, async (req, res, url) => {
+    const cid = String(url.searchParams.get('cid') || '0');
+    // 没有本地索引时列表本来就走云端，这里直接跳过（一次请求都不发）。
+    if (!index.ready) {
+      sendJson(res, 200, { cid, changed: false, skipped: true, checkedAt: Date.now() });
+      return;
+    }
+    const local = index.childCount(cid);
+    const localFp = index.snapshotFingerprint(cid);
+    const expanded = index.isExpanded(cid);
+    // refresh=true 绕开目录列表缓存：核对要的是「现在」的云端状态。
+    const page = await getApi().listDir(cid, { offset: 0, limit: 1150, refresh: true });
+    const files = Array.isArray(page.files) ? page.files : [];
+    const cloud = Number(page.total) || files.length;
+    // 超过一页时只比数量（拿不全，指纹必然对不上，不能因此每 15 秒刷一次）。
+    const truncated = cloud > files.length;
+    const changed = !expanded || local !== cloud || (!truncated && localFp !== fingerprintFiles(files));
+    sendJson(res, 200, {
+      cid,
+      changed,
+      local,
+      cloud,
+      expanded,
+      truncated,
+      checkedAt: Date.now(),
     });
   });
 
@@ -711,14 +821,17 @@ function makeRouter(ctx) {
     const created = await getApi().mkdir(String(pid), String(name));
     // 本地索引直接插入，省一次目录回源。
     if (created.id) index.insertDir({ id: created.id, name: created.name || String(name), pid: String(pid) });
+    broadcastFiles({ action: 'mkdir', cids: [pid], ids: [created.id] });
     sendJson(res, 200, created);
   });
 
   add('POST', /^\/api\/rename$/, async (req, res) => {
     const { id, name } = await readJson(req);
     if (!id || !name) throw Object.assign(new Error('参数不完整'), { status: 400 });
+    const pid = parentOf(id);
     await getApi().rename(String(id), String(name));
     index.renameNode(id, name);
+    broadcastFiles({ action: 'rename', cids: [pid], ids: [id] });
     sendJson(res, 200, { ok: true });
   });
 
@@ -726,24 +839,33 @@ function makeRouter(ctx) {
     const { ids } = await readJson(req);
     const list = idList(ids);
     if (!list.length) throw Object.assign(new Error('没有要删除的文件'), { status: 400 });
+    const pids = list.map(parentOf).filter(Boolean);
     await getApi().remove(list);
     index.removeNodes(list);
+    broadcastFiles({ action: 'remove', cids: pids, ids: list });
     sendJson(res, 200, { ok: true, count: list.length });
   });
 
   add('POST', /^\/api\/move$/, async (req, res) => {
     const { ids, pid } = await readJson(req);
     const list = idList(ids);
+    const pids = list.map(parentOf).filter(Boolean);
     await getApi().move(list, String(pid ?? '0'));
     index.moveNodes(list, String(pid ?? '0'));
+    broadcastFiles({ action: 'move', cids: [...pids, String(pid ?? '0')], ids: list });
     sendJson(res, 200, { ok: true });
   });
 
   add('POST', /^\/api\/copy$/, async (req, res) => {
     const { ids, pid } = await readJson(req);
     const list = idList(ids);
-    await getApi().copy(list, String(pid ?? '0'));
-    index.refreshDir(String(pid ?? '0')).catch(() => {});
+    const target = String(pid ?? '0');
+    await getApi().copy(list, target);
+    // 复制接口不返回新文件 id：刷新目标目录后把整层的变化推给页面。
+    index
+      .refreshDir(target)
+      .catch(() => {})
+      .finally(() => broadcastFiles({ action: 'copy', cids: [target], ids: [] }));
     sendJson(res, 200, { ok: true });
   });
 
@@ -1064,6 +1186,8 @@ function makeRouter(ctx) {
     }
 
     const api = getApi();
+    // 先记住每个文件所在的目录：索引删除后就查不到父目录了（页面要靠它判断刷新哪层）。
+    const pids = ids.map(parentOf).filter(Boolean);
     const deleted = [];
     const failed = [];
     // 115 的删除接口一次可以带多个 fid；按 100 一批，便于定位是哪个失败
@@ -1080,6 +1204,7 @@ function makeRouter(ctx) {
     if (deleted.length) {
       index.removeNodes(deleted);
       index.scheduleSave(200);
+      broadcastFiles({ action: 'remove', cids: pids, ids: deleted });
     }
 
     sendJson(res, 200, {
@@ -1131,7 +1256,7 @@ function makeRouter(ctx) {
     const patch = {};
     if (body.dir !== undefined) patch.dir = String(body.dir || '').trim();
     if (body.cacheDir !== undefined) patch.cacheDir = String(body.cacheDir || '').trim();
-    // concurrency 已统一到「风控保护 → 同时下载」（limits.downloadConcurrency），
+    // concurrency 已统一到「下载与转存 → 同时下载数」（limits.downloadConcurrency），
     // 这里的旧字段忽略，避免两处设置打架导致任务排队。
     if (body.nightStart !== undefined) patch.nightStart = String(body.nightStart || '').trim();
     if (body.segments !== undefined) patch.segments = Number(body.segments);
@@ -1304,7 +1429,11 @@ function makeRouter(ctx) {
       if (!stat.size) throw Object.assign(new Error('空文件'), { status: 400 });
       const result = await getUploader().uploadFile({ path: tmpPath, dirId, name });
       // 上传返回的是 pickCode 不是 cid，无法本地拼节点；让索引增量刷新该目录。
-      index.refreshDir(String(dirId)).catch(() => {});
+      // 刷新完再推事件：页面收到时本地索引里已经有这个文件了，读到的是完整列表。
+      index
+        .refreshDir(String(dirId))
+        .catch(() => {})
+        .finally(() => broadcastFiles({ action: 'upload', cids: [dirId], ids: [result && result.fileId].filter(Boolean) }));
       sendJson(res, 200, { ok: true, ...result });
     } finally {
       release();
@@ -1426,7 +1555,7 @@ function makeRouter(ctx) {
     // 否则播放器打开的还是老链接（用户看到的现象就是「改了地址，strm 没更新」）。
     const baseChanged = String(before.baseUrl || '') !== String(settings.baseUrl || '');
     let regenerating = false;
-    if (baseChanged && settings.dir && strm.status().state !== 'building') {
+    if (baseChanged && settings.dir && strm.status().state !== 'running') {
       const baseUrl = normalizeBase(settings.baseUrl || playBaseFromRequest(req) || requestBaseUrl(req));
       strm.scan({ baseUrl, mode: 'incremental' }).catch((err) => {
         console.error('[115drive] 播放地址变更后重写 STRM 失败：', err.message);
@@ -1451,7 +1580,7 @@ function makeRouter(ctx) {
   add('POST', /^\/api\/strm\/scan$/, async (req, res) => {
     const body = await readJson(req);
     const baseUrl = normalizeBase(body.baseUrl || (config.strm && config.strm.baseUrl) || playBaseFromRequest(req) || requestBaseUrl(req));
-    if (strm.status().state === 'building') {
+    if (strm.status().state === 'running') {
       throw Object.assign(new Error('正在生成中，先取消或等它跑完'), { status: 409, code: 'ALREADY_RUNNING' });
     }
     // 不 await：生成可能要几分钟，接口立刻返回，进度走 GET /api/strm 轮询。
@@ -1466,7 +1595,7 @@ function makeRouter(ctx) {
   });
 
   add('POST', /^\/api\/strm\/rebuild$/, async (req, res) => {
-    if (strm.status().state === 'building') {
+    if (strm.status().state === 'running') {
       throw Object.assign(new Error('正在生成中，先取消再重建'), { status: 409, code: 'ALREADY_RUNNING' });
     }
     strm.reset();
@@ -1629,7 +1758,7 @@ function makeRouter(ctx) {
       const message = resolved.error || `无法为这个文件换取播放地址（${why}）`;
       console.error(`[115drive] STRM 播放失败：${fileId} ${message}`);
       res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(`STRM 播放失败\n\n${message}\n\n如果文件确实还在网盘里，请到「STRM 媒体库」点「重建全部」再试；文件被删除或封禁时只能重新下一次。`);
+      res.end(`STRM 播放失败\n\n${message}\n\n如果文件确实还在网盘里，请到「STRM 媒体库」点「全量重建」再试；文件被删除或封禁时只能重新下一次。`);
       return;
     }
     const info = resolved.info;

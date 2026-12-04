@@ -512,3 +512,72 @@ test('索引留存：flush 立刻落盘（升级停进程前那一次保存不�
 
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('1.6.0 修复：上次没列全的目录，重启后不会被当成完整目录读', async () => {
+  const { dir, tree } = makeIndex();
+  const index = new DriveIndex({ dir, getApi: () => fakeApi(tree) });
+  index.bindAccount({ UID: '790' });
+  index.built = true;
+  // 模拟「分页被截断」：9 号目录只拿到 1 个子项，dirMeta.complete = 0，
+  // 且它不在 expanded 里（扫描时没列全的目录本来就不该标已展开）。
+  index.nodes.set('9', { id: '9', pid: '0', name: '半截目录', isDir: true, size: 0, sha1: '', updatedAt: 1 });
+  index.nodes.set('91', { id: '91', pid: '9', name: '只看到一个.mkv', isDir: false, size: 1, sha1: '', updatedAt: 1 });
+  index.children.set('9', ['91']);
+  index.dirMeta.set('9', { scannedAt: Date.now(), count: 1, complete: 0 });
+  await index.save();
+
+  const again = new DriveIndex({ dir, getApi: () => fakeApi(tree) });
+  again.bindAccount({ UID: '790' });
+  await again.load();
+  // 旧实现会把「有子节点」的目录一律补成已展开，于是重启后读半截本地列表。
+  assert.equal(again.isExpanded('9'), false, '不完整目录重启后不能当已展开');
+  assert.equal(again.dirMeta.get('9').complete, 0, 'complete=0 要跟着落盘并恢复');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('1.6.0 修复：旧格式索引里没列全的目录同样要回源', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'idx-'));
+  // 旧格式没有 dirs 数组，只能靠 dirMeta 的第 4 列判断是否列全。
+  const payload = {
+    version: 2,
+    uid: '791',
+    scannedAt: Date.now(),
+    dirMeta: [
+      ['8', Date.now(), 1, 1],
+      ['9', Date.now(), 1, 0],
+    ],
+    nodes: [
+      ['8', '0', '完整目录', 1, 0, '', 1, ''],
+      ['81', '8', 'x.mkv', 0, 1, '', 1, ''],
+      ['9', '0', '半截目录', 1, 0, '', 1, ''],
+      ['91', '9', 'y.mkv', 0, 1, '', 1, ''],
+    ],
+  };
+  fs.writeFileSync(path.join(dir, 'index-791.json'), JSON.stringify(payload), 'utf8');
+
+  const index = new DriveIndex({ dir, getApi: () => null, onError: () => {} });
+  index.bindAccount({ UID: '791' });
+  await index.load();
+  assert.equal(index.isExpanded('8'), true, '列全的目录沿用旧格式兜底（有子节点 = 已展开）');
+  assert.equal(index.isExpanded('9'), false, 'complete=0 的目录不能被兜底成已展开');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('1.6.0 自动核对：目录快照指纹只随内容变化', async () => {
+  const { dir, index } = makeIndex();
+  index.bindAccount({ UID: '792' });
+  await scan(index);
+  const before = index.snapshotFingerprint('0');
+  assert.equal(index.snapshotFingerprint('0'), before, '内容没变指纹不变');
+
+  index.nodes.get('2').updatedAt = 999;
+  const renamed = index.snapshotFingerprint('0');
+  assert.notEqual(renamed, before, '改了修改时间文件指纹要变');
+
+  index.nodes.get('3').name = '改名.zip';
+  assert.notEqual(index.snapshotFingerprint('0'), renamed, '改名也要算变化');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
