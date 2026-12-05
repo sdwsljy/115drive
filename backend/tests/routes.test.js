@@ -1215,6 +1215,15 @@ test('CSRF：网关改写 Host 时同源写请求放行，跨站和缺 Sec-Fetch
     );
     assert.equal(same.status, 200, '同源请求不能因为 Host 被网关改写而误杀');
 
+    // 前端自己的请求带 X-Requested-With；即使网关把 Sec-Fetch-Site/Origin 弄得不可信也放行。
+    const app = await postJsonWithHeaders(
+      base,
+      '/api/strm/rebuild',
+      {},
+      { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site', 'X-Requested-With': '115drive' },
+    );
+    assert.equal(app.status, 200, '应用内带自定义头的写请求不能被误杀');
+
     const cross = await postJsonWithHeaders(
       base,
       '/api/strm/rebuild',

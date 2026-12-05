@@ -1926,6 +1926,9 @@ function createHandler(ctx) {
 
     // CSRF：浏览器发起的写请求必须来自同源。无 Origin 的 curl/播放器/服务间调用不受影响。
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      // 前端自己的 fetch/XHR 会带这个头。跨站表单带不了自定义头，跨站 fetch 带它要
+      // 先过 CORS 预检（本服务不回应预检），所以它能可靠区分「应用内请求」和「跨站伪造」。
+      const appRequest = String(req.headers['x-requested-with'] || '') === '115drive';
       const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
       const origin = String(req.headers.origin || '');
       // 同源/同站由浏览器写进 Sec-Fetch-Site，页面脚本无法伪造。经飞牛网关转发时
@@ -1944,9 +1947,9 @@ function createHandler(ctx) {
           same = false;
         }
       }
-      if (site === 'cross-site' || (origin && !same)) {
+      if (!appRequest && (site === 'cross-site' || (origin && !same))) {
         console.warn(
-          `[csrf] 拒绝 ${req.method} ${url.pathname} origin=${origin || '-'} site=${site || '-'} host=${req.headers.host || '-'} xfh=${req.headers['x-forwarded-host'] || '-'}`,
+          `[csrf] 拒绝 ${req.method} ${url.pathname} origin=${origin || '-'} site=${site || '-'} host=${req.headers.host || '-'} xfh=${req.headers['x-forwarded-host'] || '-'} xrw=${req.headers['x-requested-with'] || '-'} ct=${req.headers['content-type'] || '-'}`,
         );
         sendJson(res, 403, { error: '跨站请求被拒绝', code: 'BAD_ORIGIN' });
         return;
@@ -2039,7 +2042,7 @@ async function serveStatic(req, res, pathname, webDir) {
     const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Content-Length': stat.size,
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+      'Cache-Control': ext === '.html' || ext === '.js' ? 'no-cache' : 'public, max-age=300',
     };
     res.writeHead(200, headers);
     if (req.method === 'HEAD') {

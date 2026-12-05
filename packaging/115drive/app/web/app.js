@@ -79,7 +79,10 @@
   async function api(path, opts = {}) {
     const res = await fetch(ROOT + path.replace(/^\//, ''), {
       method: opts.method || 'GET',
-      headers: opts.body ? { 'Content-Type': 'application/json' } : undefined,
+      headers: {
+        'X-Requested-With': '115drive',
+        ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+      },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
       cache: 'no-store',
     });
@@ -4376,6 +4379,7 @@ function fmtSize(bytes) {
 
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', `${ROOT}api/upload?name=${enc(file.name)}&dirId=${enc(dirId)}`);
+      xhr.setRequestHeader('X-Requested-With', '115drive');
       xhr.upload.onprogress = (e) => {
         if (!e.lengthComputable) return;
         const p = Math.round((e.loaded / e.total) * 100);
