@@ -549,8 +549,8 @@ const PLAN_CACHE_MS = 3 * 60 * 1000;
 /** 落盘的对比结果能用多久：重启后先按它开跑，再把「真对比」放后台。 */
 const PLAN_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_PLAN_ACTIONS = 5000;
-// 1.5.0：同步不再自己塞 6 个下载，也不再有固定上限——同步产生的下载和手动下载
-// 一样受全局「同时下载数」（设置 → 下载与转存）约束，改设置立刻生效。
+// 同步的下载在途窗口跟随全局「同时下载数」（不再写死 6 个）：既不会绕过设置，
+// 也不会一次把几百个任务塞进下载/转存队列。
 
 /** 影响对比结果的设置项：变了就不能复用上次的计划。 */
 function planCacheKey(settings = {}) {
@@ -776,6 +776,9 @@ class SyncManager {
       // 正在排队/下载的下载任务（id -> Promise）。在途数量跟随全局「同时下载数」，
       // 不再写死 6 个；这样同步不会绕过设置里的并发，也不会一次把几百个塞进队列。
       downloadWaits: new Map(),
+      // 已经拿到名额、但还没把下载任务登记进 downloadWaits 的并发数。
+      // 没有它，两个 worker 同时通过检查会多塞一个任务。
+      downloadReservations: 0,
       // 这次跑出去的真实下载任务 / 转存批次，用来按下载列表判断是否真的塞满了。
       downloadIds: new Set(),
       downloadBatches: new Set(),
@@ -1306,43 +1309,51 @@ class SyncManager {
                   }
                 }
               }
-              // 1.5.0：不再自己限制「最多 6 个在路上」。下载统一进全局队列，
-              // 实际同时跑几个由「设置 → 下载与转存 → 同时下载数」决定。
-              const dl = running || await this.downloads.add({
-                pickCode: action.pickCode,
-                fileId: action.id,
-                name: path.basename(action.rel),
-                total: action.size,
-                dir: targetDir,
-              });
-              // 记下这个动作对应的下载任务 / 转存批次，后面按真实队列算「在路上」的数量。
-              if (dl && dl.id) {
-                const dlId = String(dl.id);
-                if (!task.downloadIds) task.downloadIds = new Set();
-                if (!task.downloadBatches) task.downloadBatches = new Set();
-                task.downloadIds.add(dlId);
-                if (dlId.startsWith('x')) task.downloadBatches.add(dlId.slice(1));
-              }
-              // 不在这里等它下完：任务已经交给全局下载队列，那边按同时下载数执行；
-              // 这里只记一个 promise，用于统计进度和结束时收尾。
-              const entry = { promise: null, done: false, at: Date.now() };
-              const wait = this.waitDownload(task, dl.id, action.rel)
-                .then(() => {
-                  task.progress.downloaded += 1;
-                  task.state.set(action.rel, { cloudId: action.id, size: action.size, mtime: Date.now() });
-                  this.scheduleSave(task, 1500);
-                })
-                .catch((err) => {
-                  task.progress.failed += 1;
-                  this.log(`同步下载失败：${action.rel}（${err && err.message ? err.message : err}）`);
+              // 1.5.0：不再写死「最多 6 个在路上」，但必须有背压——窗口取
+              // 「设置 → 下载与转存 → 同时下载数」，改设置立刻生效。
+              // 没有背压时一次同步几百个文件会把下载/转存队列灌满，等待方
+              // 还会因为 1 小时超时全部被判失败。
+              await this.acquireDownloadSlot(task);
+              try {
+                const dl = running || await this.downloads.add({
+                  pickCode: action.pickCode,
+                  fileId: action.id,
+                  name: path.basename(action.rel),
+                  total: action.size,
+                  dir: targetDir,
                 });
-              entry.promise = wait;
-              task.downloadWaits.set(dl.id, entry);
-              wait.finally(() => {
-                entry.done = true;
-                task.downloadWaits.delete(dl.id);
-              });
-              return;
+                // 记下这个动作对应的下载任务 / 转存批次，后面按真实队列算「在路上」的数量。
+                if (dl && dl.id) {
+                  const dlId = String(dl.id);
+                  if (!task.downloadIds) task.downloadIds = new Set();
+                  if (!task.downloadBatches) task.downloadBatches = new Set();
+                  task.downloadIds.add(dlId);
+                  if (dlId.startsWith('x')) task.downloadBatches.add(dlId.slice(1));
+                }
+                // 不在这里等它下完：任务已经交给全局下载队列，那边按同时下载数执行；
+                // 这里只记一个 promise，用于统计进度和结束时收尾。
+                const entry = { promise: null, done: false, at: Date.now() };
+                const wait = this.waitDownload(task, dl.id, action.rel)
+                  .then(() => {
+                    task.progress.downloaded += 1;
+                    task.state.set(action.rel, { cloudId: action.id, size: action.size, mtime: Date.now() });
+                    this.scheduleSave(task, 1500);
+                  })
+                  .catch((err) => {
+                    task.progress.failed += 1;
+                    this.log(`同步下载失败：${action.rel}（${err && err.message ? err.message : err}）`);
+                  });
+                entry.promise = wait;
+                // 先登记再释放名额，保证下一个 worker 拿到的名额不会超卖。
+                task.downloadWaits.set(dl.id, entry);
+                wait.finally(() => {
+                  entry.done = true;
+                  task.downloadWaits.delete(dl.id);
+                });
+                return;
+              } finally {
+                task.downloadReservations = Math.max(0, (task.downloadReservations || 1) - 1);
+              }
             }
             if (action.type === 'deleteCloud') {
               await api.remove([action.id]);
@@ -1485,6 +1496,62 @@ class SyncManager {
       if (entry && entry.done === false) count += 1;
     }
     return count;
+  }
+
+  /**
+   * 等一个下载名额：在途任务数（已登记的下载 + 正在登记的预留位）不能超过全局
+   * 「同时下载数」。名额按「在途」算而不是「正在跑」，所以排队中的任务也占名额，
+   * 一次同步不会把几百个任务全塞进下载队列。
+   */
+  async acquireDownloadSlot(task) {
+    if (!task.downloadWaits) task.downloadWaits = new Map();
+    if (!Number.isFinite(task.downloadReservations)) task.downloadReservations = 0;
+    const deadline = Date.now() + 30 * 60 * 1000;
+    const started = Date.now();
+    let warned = false;
+    for (;;) {
+      const maxPending = Math.max(1, Math.round(Number(this.getConcurrency()) || 3));
+      // 先清掉已经结束的条目：不能指望 finally 一定比这里先跑。
+      for (const [key, entry] of task.downloadWaits) {
+        if (!entry || entry.done !== false) task.downloadWaits.delete(key);
+      }
+      if (this.pendingDownloads(task) + task.downloadReservations < maxPending) {
+        task.downloadReservations += 1;
+        return;
+      }
+      if (!warned && Date.now() - started > 15000) {
+        warned = true;
+        this.log(`同步下载已到全局同时下载数 ${maxPending} 个的上限，等前面的下完再继续`);
+      }
+      if (task.cancelled) throw new Error('cancelled');
+      // 兜底：在途任务 5 分钟一个都没动过（外部删了任务、转存批次丢了之类），
+      // 不能就这么把整个同步卡死——放掉一批继续跑。
+      const oldest = Math.min(
+        ...[...task.downloadWaits.values()]
+          .filter((entry) => entry && entry.done === false && entry.at)
+          .map((entry) => entry.at),
+      );
+      if (Number.isFinite(oldest) && Date.now() - oldest > 5 * 60 * 1000) {
+        this.log(`同步的下载任务 5 分钟没有进展，放掉一批继续`);
+        task.downloadWaits.clear();
+      }
+      // 兜底：真有等不回来的（外部把任务删了之类），别让整个同步永远卡在这。
+      if (Date.now() > deadline) {
+        task.downloadWaits.clear();
+        this.log('等待下载名额超过 30 分钟，强制放行一批');
+        task.downloadReservations += 1;
+        return;
+      }
+      const waits = [...task.downloadWaits.values()]
+        .filter((entry) => entry && entry.done === false && entry.promise)
+        .map((entry) => entry.promise);
+      if (!waits.length) {
+        // 名额全被「正在登记」的 worker 占着：等它们登记完再判断。
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        continue;
+      }
+      await Promise.race([...waits, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    }
   }
 
   /** 转存批次快照（转存模式下下载任务先是个占位任务 x<批次 id>）。 */

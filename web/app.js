@@ -2792,19 +2792,29 @@ function fmtSize(bytes) {
       }
       // 同时下载数：改完立即写盘并生效，不等「保存」按钮（这是全局唯一入口）。
       if (dlEls.concurrency) {
+        // 记下改之前的值：保存失败时要真的退回去（loadNas 会因为焦点停在
+        // 输入框上而跳过回填，光调 loadNas 看起来像「已恢复」其实没有）。
+        dlEls.concurrency.addEventListener('focus', () => {
+          dlEls.concurrency.dataset.prev = dlEls.concurrency.value;
+        });
         dlEls.concurrency.addEventListener('change', async () => {
+          const previous =
+            dlEls.concurrency.dataset.prev ||
+            (state.downloadStatus && state.downloadStatus.concurrency) ||
+            3;
           const value = Number(dlEls.concurrency.value);
           if (!Number.isFinite(value) || value < 1 || value > 6) {
-            dlEls.concurrency.value = (state.downloadStatus && state.downloadStatus.concurrency) || 3;
+            dlEls.concurrency.value = previous;
             return toast('同时下载数请填 1–6', 'error');
           }
           try {
             const res = await api('/api/limits', { method: 'POST', body: { downloadConcurrency: value } });
             toast(`已改为同时下载 ${res.limits.downloadConcurrency} 个，立即生效`, 'ok');
+            dlEls.concurrency.dataset.prev = String(res.limits.downloadConcurrency);
             loadNas();
           } catch (err) {
+            dlEls.concurrency.value = previous;
             toast(`同时下载数没有保存成功：${err.message}`, 'error');
-            loadNas();
           }
         });
       }
@@ -2823,6 +2833,8 @@ function fmtSize(bytes) {
           } catch (err) {
             // 1.5.1：服务端没存成功时直接说清楚，并把开关恢复到实际生效的值（不再静默回滚）。
             state.multiSourceDirty = false;
+            // 显式退回切换前的值：loadNas 会跳过有焦点的下拉框，不能只靠它。
+            dlEls.multiSource.value = multiSource ? '0' : '1';
             toast(`并行下载没有保存成功：${err.message}（开关已恢复）`, 'error');
             loadNas();
           }

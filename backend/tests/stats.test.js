@@ -28,7 +28,7 @@ test('统计：重启后今日与累计都还在', async () => {
   assert.equal(second.snapshot().download.today, 1000);
   assert.equal(second.snapshot().download.total, 1000);
   assert.equal(second.snapshot().upload.total, 500);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test('统计：内存被清零也不会覆盖磁盘上的历史累计', async () => {
@@ -47,7 +47,7 @@ test('统计：内存被清零也不会覆盖磁盘上的历史累计', async ()
   const raw = JSON.parse(await fsp.readFile(file, 'utf8'));
   assert.equal(raw.download.total, 5100, '累计应该保留 5000 再加 100');
   assert.equal(raw.download.today, 5100);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test('统计：跨天只清今日，累计保留', async () => {
@@ -65,7 +65,7 @@ test('统计：跨天只清今日，累计保留', async () => {
   assert.equal(stats.snapshot().download.today, 0);
   assert.equal(stats.snapshot().download.total, 900);
   assert.equal(stats.snapshot().day, dayKey());
-  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test('统计：主文件丢了会退回 .bak', async () => {
@@ -81,5 +81,5 @@ test('统计：主文件丢了会退回 .bak', async () => {
   const restored = new TransferStats({ file });
   await restored.load();
   assert.equal(restored.snapshot().download.total, 700);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });

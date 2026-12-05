@@ -774,6 +774,23 @@ test('自动核对：只查当前目录，每次只发 1 个请求', async () =>
   });
 });
 
+test('自动核对：5 秒内复用结果，多标签/并发不会重复请求 115', async () => {
+  await withServer(async (base, state) => {
+    const before = state.listDirs.length;
+    const [a, b] = await Promise.all([
+      get(base, '/api/index/watch?cid=11'),
+      get(base, '/api/index/watch?cid=11'),
+    ]);
+    assert.equal(JSON.parse(a.body).cid, '11');
+    assert.equal(JSON.parse(b.body).cid, '11');
+    assert.equal(state.listDirs.length - before, 1, '并发请求应共用同一个目录请求');
+
+    const c = await get(base, '/api/index/watch?cid=11');
+    assert.equal(JSON.parse(c.body).cached, true);
+    assert.equal(state.listDirs.length - before, 1, '5 秒内不再打 115');
+  });
+});
+
 test('文件列表实时推送：自己的写操作通过 SSE 通知页面刷新', async () => {
   await withServer(async (base) => {
     const chunks = [];

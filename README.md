@@ -10,7 +10,7 @@
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**1.6.1** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**1.6.2** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -219,7 +219,7 @@ location /115drive/ {
 - 小于 `downloadSettings.segmentMinMB`（默认 256MB）的文件不分段，避免小文件多开连接。
 - 并发只有一个入口：**设置 → 下载与转存 → 同时下载数**（`limits.downloadConcurrency`，默认 **3 个任务**，上限 **6**，改完立即生效）。
   「风控保护」卡片里不再有同名输入框；目录同步的「同时处理的目录数」只管处理速度，下载数仍然看这里。
-- 同步产生的下载**不再单独限 6 个**：和手动下载进同一个队列，同时跑几个由上面的全局值决定。
+- 同步产生的下载也按这个全局值控制在途任务（不再写死 6 个）：既不会绕过设置，也不会一次把几百个塞进下载/转存队列。
 - 断点续传：单连接按磁盘上 `.part` 的真实大小续传；**分段任务中断后分段文件保留**，
   重启（或点继续）时按每个分段已下载的字节继续，不会从头下载。分段数/每段大小/临时文件路径都持久化在 `downloads.json` 里。
 - **续传不会中途换下载方式**：上次是单连接就继续单连接、上次是分段就沿用原分段布局（只把并发连接数调小），
@@ -589,7 +589,7 @@ node --test --test-force-exit backend/tests/index.test.js backend/tests/routes.t
   backend/tests/linkprobe.test.js backend/tests/stats.test.js
 ```
 
-合计 19 + 259 = 278 项。`--test-force-exit` 是必需的：有测试会保留未释放的句柄，Node 默认不会自己退出。
+合计 19 + 260 = 279 项。`--test-force-exit` 是必需的：有测试会保留未释放的句柄，Node 默认不会自己退出。
 
 ### 打包
 

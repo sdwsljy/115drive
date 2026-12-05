@@ -725,17 +725,17 @@ function makeRouter(ctx) {
   /**
    * 自动核对：只查当前正在看的这个目录，每次 1 个请求。
    * 拿云端的列表（一页）和本地索引比指纹：没变就直接返回 changed=false，不写盘、不再请求。
+   *
+   * 5 秒内同一目录只真正打一次 115：多个标签页、连点刷新都复用同一个结果，
+   * 并发的请求共用同一个 promise（单飞），避免自动核对把风控预算吃掉。
    */
-  add('GET', /^\/api\/index\/watch$/, async (req, res, url) => {
-    const cid = String(url.searchParams.get('cid') || '0');
-    // 没有本地索引时列表本来就走云端，这里直接跳过（一次请求都不发）。
-    if (!index.ready) {
-      sendJson(res, 200, { cid, changed: false, skipped: true, checkedAt: Date.now() });
-      return;
-    }
+  const watchCache = new Map(); // cid -> { at, promise }
+  const WATCH_TTL_MS = 5000;
+
+  async function computeWatch(cid) {
     const local = index.childCount(cid);
-    const localFp = index.snapshotFingerprint(cid);
     const expanded = index.isExpanded(cid);
+    const localFp = expanded ? index.snapshotFingerprint(cid) : '';
     // refresh=true 绕开目录列表缓存：核对要的是「现在」的云端状态。
     const page = await getApi().listDir(cid, { offset: 0, limit: 1150, refresh: true });
     const files = Array.isArray(page.files) ? page.files : [];
@@ -743,7 +743,7 @@ function makeRouter(ctx) {
     // 超过一页时只比数量（拿不全，指纹必然对不上，不能因此每 15 秒刷一次）。
     const truncated = cloud > files.length;
     const changed = !expanded || local !== cloud || (!truncated && localFp !== fingerprintFiles(files));
-    sendJson(res, 200, {
+    return {
       cid,
       changed,
       local,
@@ -751,7 +751,36 @@ function makeRouter(ctx) {
       expanded,
       truncated,
       checkedAt: Date.now(),
+    };
+  }
+
+  add('GET', /^\/api\/index\/watch$/, async (req, res, url) => {
+    const cid = String(url.searchParams.get('cid') || '0');
+    // 没有本地索引时列表本来就走云端，这里直接跳过（一次请求都不发）。
+    if (!index.ready) {
+      sendJson(res, 200, { cid, changed: false, skipped: true, checkedAt: Date.now() });
+      return;
+    }
+    const now = Date.now();
+    const hit = watchCache.get(cid);
+    if (hit && now - hit.at < WATCH_TTL_MS) {
+      sendJson(res, 200, { ...(await hit.promise), cached: true });
+      return;
+    }
+    const promise = computeWatch(cid);
+    watchCache.set(cid, { at: now, promise });
+    // 失败不缓存：下一轮重新试；这个 catch 也顺手避免 unhandled rejection。
+    promise.catch(() => {
+      const current = watchCache.get(cid);
+      if (current && current.promise === promise) watchCache.delete(cid);
     });
+    if (watchCache.size > 50) {
+      for (const key of watchCache.keys()) {
+        if (watchCache.size <= 50) break;
+        if (key !== cid) watchCache.delete(key);
+      }
+    }
+    sendJson(res, 200, await promise);
   });
 
   /** 搜索：本地索引就绪时即时返回，否则回源 115 搜索。 */
