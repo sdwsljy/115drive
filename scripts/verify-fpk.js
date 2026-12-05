@@ -67,13 +67,19 @@ function extract(entries, dir) {
   }
 }
 
+const VERIFY_TOKEN = 'fpk-verify-token';
+
 function request(base, pathname, { method = 'GET', headers = {} } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request(new URL(pathname, base), { method, headers }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
-    });
+    const req = http.request(
+      new URL(pathname, base),
+      { method, headers: { Authorization: `Bearer ${VERIFY_TOKEN}`, ...headers } },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      },
+    );
     req.on('error', reject);
     req.end();
   });
@@ -118,6 +124,8 @@ async function main() {
       WEB_DIR: path.join(target, 'web'),
       PORT: String(port),
       GATEWAY_PREFIX: '/app/115drive',
+      DRIVE_TCP_MODE: 'full',
+      DRIVE_TCP_TOKEN: VERIFY_TOKEN,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

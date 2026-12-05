@@ -43,19 +43,88 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.6.3',
+  version: '1.6.4',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
   tmpDir: path.join(dataDir, 'tmp'),
   socketPath: process.env.SOCKET_PATH || '',
   port: Number(process.env.PORT || process.env.TRIM_SERVICE_PORT || 8099),
+  // 上架安全边界：端口模式默认只放行 STRM 播放与健康检查。
+  //   play  -> 只放行 /p/、/api/status、/api/about（管理 API 只能走统一网关）
+  //   full  -> 端口模式提供完整界面，但必须带 DRIVE_TCP_TOKEN
+  //   off   -> 不监听 TCP，只走统一网关
+  tcpMode: String(process.env.DRIVE_TCP_MODE || 'play').toLowerCase(),
+  tcpToken: String(process.env.DRIVE_TCP_TOKEN || ''),
+  // 单文件上传上限：默认 10GB，可用 DRIVE_MAX_UPLOAD_BYTES 调整。
+  maxUploadBytes: Math.max(1024 * 1024, Number(process.env.DRIVE_MAX_UPLOAD_BYTES) || 10 * 1024 * 1024 * 1024),
   // NAS 下载的默认落地目录（可在设置页改）。空表示按数据共享盘/数据目录推导。
   downloadDir: process.env.DOWNLOAD_DIR || '',
   limits: { ...DEFAULT_LIMITS },
 };
 
+if (!['play', 'full', 'off'].includes(config.tcpMode)) {
+  console.error(`[115drive] DRIVE_TCP_MODE 只能是 play / full / off，收到 ${config.tcpMode}`);
+  process.exit(1);
+}
+if (config.tcpMode === 'full' && !config.tcpToken) {
+  console.error('[115drive] DRIVE_TCP_MODE=full 必须同时设置 DRIVE_TCP_TOKEN，否则端口模式等于无鉴权');
+  process.exit(1);
+}
+
 const store = new Store(path.join(dataDir, 'config.json'));
+
+/** 定长字符串比较，避免 token 校验被计时侧信道利用。 */
+function safeEqualText(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
+/** 端口模式下去掉网关前缀，统一按应用内路径判断。 */
+function tcpPathname(url) {
+  let pathname = url.pathname;
+  if (config.prefix && pathname.startsWith(config.prefix)) {
+    pathname = pathname.slice(config.prefix.length) || '/';
+  }
+  return pathname;
+}
+
+/** 端口模式允许匿名访问的路径：STRM 播放和两个健康检查。 */
+function tcpPublicPath(pathname) {
+  return /^\/p\/[^/]+$/.test(pathname) || pathname === '/api/status' || pathname === '/api/about';
+}
+
+/** full 模式：Bearer、X-Drive-Token、?token= 或登录后写入的 cookie 都认。 */
+function tcpAuthorized(req, url) {
+  const token = config.tcpToken;
+  if (!token) return false;
+  const auth = String(req.headers.authorization || '');
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const header = String(req.headers['x-drive-token'] || '');
+  const query = String(url.searchParams.get('token') || '');
+  const cookieMatch = /(?:^|;\s*)drive_tcp_token=([^;]+)/.exec(String(req.headers.cookie || ''));
+  let cookie = '';
+  if (cookieMatch) {
+    try {
+      cookie = decodeURIComponent(cookieMatch[1]);
+    } catch {
+      cookie = '';
+    }
+  }
+  return [bearer, header, query, cookie].some((value) => value && safeEqualText(value, token));
+}
+
+/** ?token= 首次访问后种 cookie，后续静态资源/接口就不用一直带查询串。 */
+function tcpRemember(req, res, url) {
+  if (!tcpAuthorized(req, url)) return;
+  if (!url.searchParams.get('token')) return;
+  res.setHeader(
+    'Set-Cookie',
+    `drive_tcp_token=${encodeURIComponent(config.tcpToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`,
+  );
+}
 
 /**
  * 能放数据的存储空间。
@@ -1043,10 +1112,9 @@ async function main() {
   );
   console.log(`[115drive] fnos system api: ${fnos.available() ? 'available' : 'unavailable'}`);
 
-  // 同一个处理函数挂两个监听：
-  //   · 端口模式：反向代理直接把 http://nas:<port>/ 转进来（不需要 /app/115drive 前缀）
-  //   · 网关模式：飞牛把 /app/115drive/* 转到 unix socket
-  // 两者可以同时开，入口在 app/ui/config 里分别是「端口入口」和「网关入口」。
+  // 两个监听共用一个 handler：
+  //   · socket：飞牛网关转发（系统已鉴权），放行全部接口
+  //   · TCP：仅用于 STRM 播放/反向代理；管理接口默认不允许从这里进
   const onRequest = (req, res) => {
     handler(req, res).catch((err) => {
       ctx.onError(err);
@@ -1057,8 +1125,37 @@ async function main() {
     });
   };
 
-  const makeServer = () => {
-    const srv = http.createServer(onRequest);
+  const makeServer = (transport) => {
+    const srv = http.createServer((req, res) => {
+      if (transport === 'tcp') {
+        const url = new URL(req.url, 'http://localhost');
+        const pathname = tcpPathname(url);
+        if (!tcpPublicPath(pathname)) {
+          if (config.tcpMode === 'play') {
+            res.writeHead(403, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+            });
+            res.end(JSON.stringify({
+              error: '端口模式只提供 STRM 播放；管理接口请使用飞牛应用入口',
+              code: 'TCP_PLAY_ONLY',
+            }));
+            return;
+          }
+          if (config.tcpMode === 'full' && !tcpAuthorized(req, url)) {
+            res.writeHead(401, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'WWW-Authenticate': 'Bearer realm="115drive"',
+              'Cache-Control': 'no-store',
+            });
+            res.end(JSON.stringify({ error: '端口模式需要访问令牌', code: 'TCP_UNAUTHORIZED' }));
+            return;
+          }
+        }
+        tcpRemember(req, res, url);
+      }
+      onRequest(req, res);
+    });
     srv.on('clientError', (err, socket) => {
       if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
     });
@@ -1067,19 +1164,12 @@ async function main() {
 
   const servers = [];
 
-  const listenTcp = (port, { fatal }) =>
-    new Promise((resolve) => {
-      const srv = makeServer();
-      srv.once('error', (err) => {
-        if (fatal) {
-          console.error(`[115drive] listen failed on :${port}: ${err.message}`);
-          process.exit(1);
-        }
-        console.error(`[115drive] 端口 ${port} 监听失败（${err.message}），HTTP 端口模式不可用，统一网关仍可用`);
-        resolve(null);
-      });
+  const listenTcp = (port) =>
+    new Promise((resolve, reject) => {
+      const srv = makeServer('tcp');
+      srv.once('error', reject);
       srv.listen(port, '0.0.0.0', () => {
-        console.log(`[115drive] listening on http://0.0.0.0:${port}（端口模式，反向代理直连这个地址）`);
+        console.log(`[115drive] listening on http://0.0.0.0:${port}（端口模式 ${config.tcpMode}）`);
         servers.push(srv);
         resolve(srv);
       });
@@ -1087,7 +1177,7 @@ async function main() {
 
   const listenSocket = (sockPath) =>
     new Promise((resolve, reject) => {
-      const srv = makeServer();
+      const srv = makeServer('socket');
       srv.once('error', (err) => reject(err));
       srv.listen(sockPath, () => {
         console.log(`[115drive] listening on unix socket ${sockPath}（网关模式 ${config.prefix || '/app/115drive'}）`);
@@ -1104,19 +1194,14 @@ async function main() {
       throw new Error(`socket ${config.socketPath} is in use by another instance`);
     }
     await fsp.unlink(config.socketPath).catch(() => {});
-    try {
-      await listenSocket(config.socketPath);
-      // 有 socket 时端口只是额外入口，被占用也不该让应用启不来。
-      if (config.port) await listenTcp(config.port, { fatal: false });
-    } catch (err) {
-      // 有的平台不支持 AF_UNIX（或在容器里被禁）：退回纯端口模式，应用仍然可用。
-      console.error(`[115drive] socket 监听失败（${err.message}）`);
-      if (!config.port) throw err;
-      console.error('[115drive] 退回端口模式，统一网关不可用（端口模式不受影响）');
-      await listenTcp(config.port, { fatal: true });
-    }
-  } else if (config.port) {
-    await listenTcp(config.port, { fatal: true });
+    // 网关是主入口，socket 建不起来就不要再假装启动成功。
+    await listenSocket(config.socketPath);
+  } else if (config.tcpMode === 'off') {
+    throw new Error('DRIVE_TCP_MODE=off 需要 SOCKET_PATH，否则应用没有任何入口');
+  }
+
+  if (config.tcpMode !== 'off' && config.port) {
+    await listenTcp(config.port);
   }
 
   const shutdown = async (signal) => {

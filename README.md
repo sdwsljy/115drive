@@ -10,7 +10,7 @@
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**1.6.3** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**1.6.4** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -118,16 +118,27 @@ Releases 里保留了历史构建，需要回退时直接装旧版即可（覆�
 
 ## 两种访问方式
 
-服务端**同时**监听两个入口，装完即可用：
+服务端有两个入口，管理界面只走统一网关：
 
 | 方式 | 地址 | 说明 |
 | --- | --- | --- |
-| 统一网关 | `http://<NAS地址>:5666/app/115drive/` | 应用中心卡片点开是这个，需要 NAS 登录态、支持 WebSocket |
-| 端口模式 | `http://<NAS地址>:8099/` | 不依赖 NAS 登录态，**反向代理直连这个地址** |
+| 统一网关 | `http://<NAS地址>:5666/app/115drive/` | 应用中心卡片点开是这个，需要 NAS 登录态、支持 WebSocket；**管理界面只从这里进** |
+| 端口模式 | `http://<NAS地址>:8099/` | 默认只提供 STRM 播放（`/p/<fileId>`），不暴露管理 API |
 
-端口模式不需要在 `manifest` 里声明 `service_port`：服务端启动时总是会 `listen` 一次 TCP（默认 8099，可用 `PORT` 覆盖）。0.7.1 曾尝试声明 `service_port`，真机上导致应用起不来，0.7.3 已回退。
+`8099` 已在 `manifest` 里用 `service_port` 声明，安装/启动前系统会检查端口冲突。服务端仍然会监听 TCP，但按 `DRIVE_TCP_MODE` 过滤请求：
 
-nginx 反代示例：
+- `play`（默认）：只允许 `/p/<fileId>`、`/api/status`、`/api/about`，其它路径一律 403 `TCP_PLAY_ONLY`。Emby / Jellyfin / Infuse 走这一层就够了。
+- `full`：完整界面和 API 可用，但每个请求都要带访问令牌（`Authorization: Bearer <token>`、`?token=<token>`，或第一次带 `?token=` 后写入的 `drive_tcp_token` Cookie）。没有设置 `DRIVE_TCP_TOKEN` 时，服务会拒绝以 `full` 启动。
+- `off`：完全不监听 TCP，只保留网关 socket；不需要 8099 时用这个。
+
+需要把完整界面反代出去时，在 `$TRIM_PKGETC/tcp.env`（默认 `/var/apps/115drive/etc/tcp.env`，没有就新建）里写：
+
+```bash
+DRIVE_TCP_MODE=full
+DRIVE_TCP_TOKEN=换成一串随机字符
+```
+
+`cmd/main` 启动时会读取这个文件并导出给 Node，升级应用不会覆盖它。然后按下面的例子反代，第一次用 `https://example.com/115drive/?token=<token>` 打开，之后靠 Cookie：
 
 ```nginx
 location /115drive/ {
@@ -140,7 +151,7 @@ location /115drive/ {
 }
 ```
 
-子路径反代（`https://example.com/115drive/`）也能用：前端会自动识别前缀，接口、静态资源、STRM 播放地址都跟着走。
+子路径反代（`https://example.com/115drive/`）在 `full` 模式下也能用：前端会自动识别前缀，接口、静态资源、STRM 播放地址都跟着走。
 
 > 文件列表的实时更新走 SSE 长连接（`/api/events`）。服务端已经带上 `X-Accel-Buffering: no`，反代只需允许长连接；如果中间层强制缓冲 `text/event-stream`，实时事件会延迟，但原有刷新逻辑仍可用。单实例最多 20 条 SSE（可用 `DRIVE_MAX_SSE_CLIENTS` 调整，超出返回 503），前端断线按 3s → 6s → … → 60s 退避重连，不会每 3 秒硬撞一次。
 
@@ -422,8 +433,8 @@ token 的时间戳：115 目前认**秒级**（`t = 秒`），早期实现用的
   - `proxy`：一律由 NAS 换链并中转，透传 Range/206，`seek` 正常；兼容性最好，但占用 NAS 带宽。
   - 状态卡里的「播放统计」显示 302 / 代理 / 自动降级 的次数：降级一直涨说明这批文件必须走代理。
 - **播放**：应用内不再内置播放器。生成完成后，状态卡里的「最近生成」每条都有「打开」按钮，点开就是 302 直链，交给系统默认播放器；Emby / Jellyfin 则直接扫描输出目录。
-- **改访问地址会自动重写**：`.strm` 里写的是播放地址前缀，改完「访问地址」保存时会自动按新地址做一次增量重写（整批文件内容更新，路径不变），不需要手动点「全量重建」。全部重写的判定依据是「地址 + 密钥」的内容指纹，存在 `strm/state.json` 里。
-- **生成内容**：每个视频一行 `http://…/app/115drive/p/<fileId>?sig=<签名>`，115 直链每次播放时现场换，不会写进文件、也不会过期。
+- **改访问地址会自动重写**：`.strm` 里写的是播放地址前缀，改完「访问地址」保存时会自动按新地址做一次增量重写（整批文件内容更新，路径不变），不需要手动点「全量重建」。全部重写的判定依据是「地址 + 密钥 + 签名有效期窗口」的内容指纹，存在 `strm/state.json` 里。
+- **生成内容**：每个视频一行 `http://…/app/115drive/p/<fileId>?sig=<签名>&exp=<到期时间戳>`，115 直链每次播放时现场换，不会写进文件。签名带 **90 天有效期**；过期、或者从 1.6.3 及更早版本升级上来的旧 `.strm`（只有 `sig` 没有 `exp`）会 403，执行一次「全量重建」即可。
 - **过滤**：视频扩展名、最小体积（默认 100 MB）、排除词（默认 `sample,trailer,预告,花絮`）；只处理本地索引里的文件，不进索引的子目录不会生成。
 - **增量**：只写新增/变化的文件，内容相同不重写；网盘删掉的文件对应的 strm 会被清理，空目录也会删掉（只删自己写过的）。
 - **自动同步**（默认开启）：每 **30 分钟**做一次增量（只读本地索引、按内容差异写盘，不请求 115），每 **24 小时**做一次全量。
@@ -431,10 +442,10 @@ token 的时间戳：115 目前认**秒级**（`t = 秒`），早期实现用的
   - 全量：先扫一遍输出目录，从已有 `.strm` 内容里认领文件 id，再和索引对账——这样网盘上已经删掉、但 strm 还留着的文件才能被清掉（只清自己认领得到的，别人的文件不碰）。
   - 两个间隔都能改（增量 5–1440 分钟、全量 1–168 小时），也能整体关掉；状态卡会显示「下次增量 / 下次全量」的具体时间。
   - 没配输出目录、索引还没建好、或者正在跑的时候，定时触发会自动顺延 10 分钟，不会报错也不会重复跑。
-- **操作**：`预览变更` 先看会创建/删除多少（不写盘）；`增量生成` 只比本地索引、不请求 115，日常加片点一下就好；`全量重建` 清空清单后按本地索引重来，能清掉网盘上已删文件对应的 strm；生成中这两个按钮都会禁用。`更换密钥` 会让所有播放地址失效，需要重建。
+- **操作**：`预览变更` 先看会创建/删除多少（不写盘）；`增量生成` 只比本地索引、不请求 115，日常加片点一下就好；`全量重建` 清空清单后按本地索引重来，能清掉网盘上已删文件对应的 strm；生成中这两个按钮都会禁用。`更换密钥` 会让所有播放地址失效，需要重建。从 1.6.3 及更早升级到 1.6.4 后，旧 `.strm` 没有 `exp`，也要做一次全量重建。
   - 预览、增量生成、自动同步的增量路径都**只读本地索引**，不会为生成 STRM 额外请求 115。
 
-接口：`GET /api/strm`、`POST /api/strm/settings`、`POST /api/strm/preview`、`POST /api/strm/scan`、`POST /api/strm/cancel`、`POST /api/strm/rebuild`、`POST /api/strm/rotate`，播放端点 `GET|HEAD /p/<fileId>?sig=…`。
+接口：`GET /api/strm`、`POST /api/strm/settings`、`POST /api/strm/preview`、`POST /api/strm/scan`、`POST /api/strm/cancel`、`POST /api/strm/rebuild`、`POST /api/strm/rotate`，播放端点 `GET|HEAD /p/<fileId>?sig=…&exp=…`。
 
 #### 播放 403 怎么查
 
@@ -580,17 +591,17 @@ node backend\server.js
 
 ```bash
 cd backend
-node --test        # 265 项（含 unit.test.js 的 19 项，全量跑）
+node --test        # 268 项（含 unit.test.js 的 19 项，全量跑）
 ```
 
-合计 **265** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。
+合计 **268** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 另外加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试。
 
 ### 打包
 
 ```bash
 node scripts/build-fpk.js      # 拷 backend/web 到 packaging，再打成 dist/115drive_<version>_all.fpk
 node scripts/verify-fpk.js     # 解包 → 校验 checksum → 用包内代码起服务做冒烟（9 项断言）
-node scripts/bump.js 1.6.3 "改动说明"   # 同步 package.json ×2 / server.js / manifest
+node scripts/bump.js 1.6.4 "改动说明"   # 同步 package.json ×2 / server.js / manifest
 ```
 
 `fnpack` 1.3.3 在 Windows 上对输出文件 fsync 会报 `Access is denied`（连官方模板也失败），所以这里的 fpk 由 `scripts/make-fpk.js` 直接按 fnOS 的格式写 tar+gzip，产物与 fnpack 一致。
@@ -605,7 +616,13 @@ node scripts/bump.js 1.6.3 "改动说明"   # 同步 package.json ×2 / server.j
 | `micro_app` | `true`（前端要用官方 JS SDK 选目录，必须声明） |
 | `desktop_applaunchname` | `115drive.main`，与 `app/ui/config` 的入口 ID 一致 |
 | 入口类型 | `iframe` + 统一网关 `gatewayPrefix=/app/115drive`、`gatewaySocket=app.sock` |
+| 入口可见性 | `allUsers: false`，只有管理员能打开（应用是全局单账号，避免普通用户操作管理员账号） |
+| `service_port` / `checkport` | `8099` / `true`：系统启动前检查端口冲突 |
+| `os_min_version` | `1.2.0401`（目录授权 API 的最低版本） |
 | `cmd/main` 退出码 | 运行中 `0`、失败 `1`、未运行 `3`；失败原因写 `$TRIM_TEMP_LOGFILE` |
+| 启动就绪 | `cmd/main` 最多等 20 秒，通过 socket 请求 `/api/status` 确认返回 200 才算成功，失败会 kill 掉进程并报错 |
+| 端口安全 | TCP 默认只提供 `/p/` 播放；完整 API 要 `DRIVE_TCP_TOKEN`；管理接口只走网关 socket |
+| 卸载 | `uninstall_callback` 保留 `$TRIM_PKGVAR/data`（登录态、索引、STRM 配置），只清运行文件 |
 | 权限 | `run-as: package`，不请求 root |
 | 应用 API scope | `trim.file.userAccess`（复核系统选择器授权的目录） |
 | 路径 | 只用 `$TRIM_APPDEST` / `$TRIM_PKGVAR` / `$TRIM_PKTMP` 等，不硬编码卷路径 |
@@ -615,8 +632,9 @@ node scripts/bump.js 1.6.3 "改动说明"   # 同步 package.json ×2 / server.j
 - 应用中心里启动失败：点开应用详情，能看到 `$TRIM_TEMP_LOGFILE` 里的原因和最后 20 行日志。
 - 端口/socket 没建出来：看 `115drive.log` 里的 `starting:` 和 `fatal:` 两行。
 - 应用中心提示「启动失败」：弹窗会带 `fatal:` 那行和日志尾部。0.7.4 起启动时逐项恢复设置，单项配置坏掉只打一行「恢复失败，已退回默认值」不会阻塞启动；`cmd/main` 有 `set -u`，未赋值的环境变量会让脚本在写日志前就退出（0.7.2 修过 `GATEWAY_ONLY`，打包测试有静态检查守着）。
-- 反向代理打开是空白/404：确认反代指向的是 **8099 端口**（端口模式），而不是 `/app/115drive`；日志里应出现 `listening on http://0.0.0.0:8099`。
-- 端口模式打不开但网关能开：说明 8099 被别的程序占了，日志会打印「端口 8099 监听失败…」，换个端口或先释放占用。
+- 反向代理打开是空白/403：默认 `play` 模式只提供 `/p/` 播放，打开界面会 403 `TCP_PLAY_ONLY`；要反代完整界面，按「两种访问方式」在 `tcp.env` 开 `full` + token。日志里应出现 `listening on http://0.0.0.0:8099 (play)`。
+- 端口模式返回 401 `TCP_UNAUTHORIZED`：`full` 模式没带 token，用 `?token=…` 打开一次或加 `Authorization: Bearer …`。
+- 启动报端口 8099 被占用：`service_port` 已声明，系统会检查；释放占用，或在 `tcp.env` 写 `DRIVE_TCP_MODE=off` 只保留网关（STRM 的 8099 直连播放会受影响，需要把播放地址改成网关地址）。
 - 下载失败：任务行「诊断」；或 `GET /app/115drive/api/debug/download/<pickcode>`。
 - 下载报「请重新登录」：这是 115 换链接口拒绝了当前 Cookie（浏览走本地索引，所以列表看着正常）。看 `GET /app/115drive/api/diag/login`：`cookie` 里 `seid`/`kid` 为 false 说明登录信息不完整，去「设置 → 账号」退出后重新扫码或粘 Cookie；重新登录成功后，因登录失效失败的任务会自动排回队列并接着已下载的部分续传（任务行也有「重新登录」按钮）。启动日志里 `cookie:` 一行同样能看到四个键是否齐全。
 - 首页配额显示不对：`GET /app/115drive/api/debug/quota` 会把 115 的原始 JSON 一起返回。
@@ -634,8 +652,10 @@ node scripts/bump.js 1.6.3 "改动说明"   # 同步 package.json ×2 / server.j
 
 ## 安全与免责
 
-- Cookie 与配置只存在 NAS 本机（`$TRIM_PKGVAR/data/config.json`，权限 0600），不会上传到任何第三方。
-- 网关会注入 `X-Trim-Userid`，应用仍会自己校验文件访问范围：下载目录必须在白名单（数据共享盘 / 下载目录 / 系统授权目录）之内。
+- Cookie 与配置只存在 NAS 本机（`$TRIM_PKGVAR/data/config.json`，权限 0600），不会上传到任何第三方。配置里是明文登录态，别把 `config.json` 或带 Cookie 的日志发给别人。
+- 管理界面只走飞牛统一网关（unix socket）；8099 默认只提供 `/p/` 播放和健康检查，完整 API 必须显式开 `full` 并设置 `DRIVE_TCP_TOKEN`。入口 `allUsers: false`，只有管理员能打开——应用是全局单账号，普通用户不应该能操作管理员的 115 账号。
+- 网关会注入 `X-Trim-Userid`，应用会按它校验文件访问范围：下载目录必须在白名单（数据共享盘 / 下载目录 / 系统授权目录）之内；目录同步只接受已授权的共享目录，拒绝 `/vol*` 通配、`..`、反斜杠和编码变体。
+- 上传单文件默认上限 10 GB（`DRIVE_MAX_UPLOAD_BYTES` 可调），超限返回 413；写请求会校验 Origin/`Sec-Fetch-Site`，跨站表单不能直接改设置。
 - 这是非官方客户端，使用第三方接口，115 可能随时调整或封禁；账号风险（包括风控、限速、封号）由使用者自行承担。
 - 请勿用于传播侵权内容或绕过 115 的付费限制。
 

@@ -89,13 +89,38 @@ function normalizeSettings(raw = {}) {
   };
 }
 
+/** 单个路径段消毒：网盘文件名不可信，`.`、`..`、NUL 一律不能进入本地路径。 */
+function safeRelSegment(value) {
+  return String(value)
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((part) => part.replace(/\0/g, '').trim())
+    .filter(Boolean)
+    .map((part) => (part === '.' || part === '..' ? '_' : part));
+}
+
 /** 相对路径统一用 / 分隔，便于和网盘路径对齐。 */
 function toRel(...parts) {
   return parts
     .filter((part) => part !== undefined && part !== null && part !== '')
-    .map((part) => String(part).replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
-    .filter(Boolean)
+    .flatMap((part) => safeRelSegment(part))
     .join('/');
+}
+
+/** 把相对路径拼到同步根下，并确保结果仍在根目录内（防 `..`、绝对路径、编码变体）。 */
+function resolveLocal(root, rel) {
+  const base = path.resolve(String(root));
+  const parts = String(rel || '').split('/').filter(Boolean);
+  for (const part of parts) {
+    if (part === '.' || part === '..') {
+      throw Object.assign(new Error('同步路径包含非法目录段'), { status: 400, code: 'BAD_REL_PATH' });
+    }
+  }
+  const full = path.resolve(base, ...parts);
+  if (full !== base && !full.startsWith(base + path.sep)) {
+    throw Object.assign(new Error('同步路径越出本地目录'), { status: 403, code: 'OUT_OF_SCOPE' });
+  }
+  return full;
 }
 
 function isExcluded(rel, excludes) {
@@ -665,7 +690,7 @@ class SyncManager {
     if (!action || !action.rel) return false;
     const settings = task.settings;
     if (action.type === 'upload') {
-      const full = path.join(settings.localDir, ...String(action.rel).split('/'));
+      const full = resolveLocal(settings.localDir, action.rel);
       const st = await fsp.stat(full).catch(() => null);
       if (!st || !st.isFile()) return false;
       if (Number(action.size) && st.size !== Number(action.size)) return false;
@@ -737,11 +762,14 @@ class SyncManager {
 
   confineDir(dir) {
     const resolved = path.resolve(String(dir));
-    // 数据盘下的目录一律放行：卷根用 listVolumes/环境变量推导不一定全，
-    // 但 /vol1、/vol2 这种命名是飞牛固定的，写不进去时同步会在文件级报错。
-    if (/^\/vol[1-9]\d*(\/|$)/.test(resolved)) return resolved;
     const roots = (this.roots() || []).map((root) => path.resolve(String(root)));
-    if (!roots.length) return resolved;
+    // fail-closed：没有拿到任何授权目录时，不能把任意绝对路径当成合法同步目录。
+    if (!roots.length) {
+      throw Object.assign(new Error('没有可用的同步目录授权，请先在设置里选择共享目录'), {
+        status: 403,
+        code: 'OUT_OF_SCOPE',
+      });
+    }
     const inside = roots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
     if (!inside) {
       throw Object.assign(new Error('同步目录必须在数据盘或已授权的目录里'), { status: 403, code: 'OUT_OF_SCOPE' });
@@ -1006,7 +1034,7 @@ class SyncManager {
       const pending = [];
       for (const action of result.actions) {
         if (action.type === 'download') {
-          const target = path.join(settings.localDir, ...action.rel.split('/'));
+          const target = resolveLocal(settings.localDir, action.rel);
           const busy = this.downloads.findActive({
             target,
             pickCode: action.pickCode,
@@ -1273,7 +1301,7 @@ class SyncManager {
             if (action.type === 'upload') {
               const dirRel = path.posix.dirname(action.rel);
               const dirId = await ensureCloudDir(dirRel === '.' ? '' : dirRel);
-              const filePath = path.join(settings.localDir, ...action.rel.split('/'));
+              const filePath = resolveLocal(settings.localDir, action.rel);
               const up = await uploader.uploadFile({
                 path: filePath,
                 dirId,
@@ -1289,7 +1317,7 @@ class SyncManager {
             }
             if (action.type === 'download') {
               const dirRel = path.posix.dirname(action.rel);
-              const targetDir = path.join(settings.localDir, ...(dirRel === '.' ? [] : dirRel.split('/')));
+              const targetDir = resolveLocal(settings.localDir, dirRel === '.' ? '' : dirRel);
               const targetPath = path.join(targetDir, path.basename(action.rel));
               // 计划阶段已经过滤过一次，这里再兜两次底：
               // 1) 计划与执行之间又起了新的下载 → 直接等它；
@@ -1363,7 +1391,7 @@ class SyncManager {
               return;
             }
             if (action.type === 'deleteLocal') {
-              const target = path.join(settings.localDir, ...action.rel.split('/'));
+              const target = resolveLocal(settings.localDir, action.rel);
               await fsp.rm(target, { force: true });
               task.state.delete(action.rel);
               task.progress.deletedLocal += 1;

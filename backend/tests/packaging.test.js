@@ -58,8 +58,11 @@ test('manifest：字段齐备且编码干净', () => {
   assert.equal(fields.distributor, '胖啥胖');
   assert.equal(fields.ctl_stop, 'true');
   assert.equal(fields.desktop_uidir, 'ui');
-  // 网关应用不监听固定端口：可以不写 service_port；一旦写了就必须有端口号。
-  if (fields.service_port) assert.match(fields.service_port, /^\d+$/);
+  // 1.6.4：端口服务必须在 manifest 声明，让系统启动前检查冲突。
+  assert.equal(fields.service_port, '8099');
+  assert.equal(fields.checkport, 'true');
+  assert.equal(fields.os_min_version, '1.2.0401', '目录授权 API 需要 1.2.0401+');
+  assert.match(fields.desc, /非官方/, '应用介绍要明确非官方，避免被当成官方客户端');
 });
 
 test('应用入口：启动入口是网关 iframe，端口入口可选且是数字端口', () => {
@@ -79,7 +82,7 @@ test('应用入口：启动入口是网关 iframe，端口入口可选且是数�
   assert.equal(entry.gatewaySocket, 'app.sock');
   assert.equal(path.basename(entry.gatewaySocket), entry.gatewaySocket, 'gatewaySocket 只能写文件名');
   assert.ok(entry.url.startsWith(entry.gatewayPrefix), 'url 必须在网关前缀下');
-  assert.equal(typeof entry.allUsers, 'boolean');
+  assert.equal(entry.allUsers, false, '应用是全局单账号，入口只对管理员开放');
   assert.match(entry.icon, /icon_(\{0\}|\d+)\.png$/, 'icon 应使用 {0} 占位或具体尺寸');
 
   // 端口入口：服务端本来就同时监听 TCP，这里只作为“在浏览器里直接开”的可选入口

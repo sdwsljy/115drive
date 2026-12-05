@@ -8,7 +8,7 @@ const http = require('node:http');
 const path = require('node:path');
 
 const { makeRouter, createHandler } = require('../lib/routes');
-const { sign } = require('../lib/strm');
+const { sign, sigExpiry } = require('../lib/strm');
 
 const FILES = {
   42: { id: '42', name: 'a.mkv', isDir: false, pickCode: 'pc42' },
@@ -1123,8 +1123,9 @@ test('文件夹下载按相对当前目录的路径建根目录', async () => {
 test('STRM 播放：自动模式探测到直链可匿名访问 → 302 跳转', async () => {
   await withServer(async (base) => {
     const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
-    const sig = sign('test-secret', id);
-    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}`);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`);
     assert.equal(res.status, 302);
     assert.match(String(res.headers.location), /^https:\/\//);
     assert.equal(res.headers['cache-control'], 'no-store');
@@ -1136,8 +1137,9 @@ test('STRM 播放：探测到直链不能匿名访问 → 自动退回代理并�
   const cdn = await fakeCdn(payload);
   await withServer(async (base) => {
     const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
-    const sig = sign('test-secret', id);
-    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}`);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`);
     assert.equal(res.status, 200);
     assert.equal(res.body, payload.toString());
     assert.equal(res.headers['accept-ranges'], 'bytes');
@@ -1194,9 +1196,10 @@ test('STRM 按钮：增量生成只比索引（incremental），全量重建走 
 test('STRM 播放：HEAD 探测失败时也要给真实文件大小（不能是 403 页长度）', async () => {
   await withServer(async (base) => {
     const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
-    const sig = sign('test-secret', id);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
     const status = await new Promise((resolve) => {
-      const req = require('node:http').request(`${base}/p/${encodeURIComponent(id)}?sig=${sig}`, { method: 'HEAD' }, (res) => {
+      const req = require('node:http').request(`${base}/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`, { method: 'HEAD' }, (res) => {
         res.resume();
         resolve({ code: res.statusCode, headers: res.headers });
       });

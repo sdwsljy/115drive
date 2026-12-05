@@ -47,16 +47,27 @@ function matchExclude(name, excludes) {
   return (excludes || []).some((word) => word && lower.includes(String(word).toLowerCase()));
 }
 
-function sign(secret, fileId) {
+// 播放签名按 90 天一个窗口轮换：窗口内内容稳定、不会每次扫描都重写，
+// 到期后旧链接自动失效，用户点一次「全量重建」即可换成新签名。
+const SIG_TTL_SECONDS = 90 * 24 * 60 * 60;
+
+function sigExpiry(now = Date.now()) {
+  const seconds = Math.floor(now / 1000);
+  return Math.floor(seconds / SIG_TTL_SECONDS) * SIG_TTL_SECONDS + SIG_TTL_SECONDS;
+}
+
+function sign(secret, fileId, exp = sigExpiry()) {
   return crypto
     .createHmac('sha256', String(secret || ''))
-    .update(`strm:${fileId}`)
+    .update(`strm:${fileId}:${exp}`)
     .digest('hex')
     .slice(0, 32);
 }
 
-function verify(secret, fileId, sig) {
-  const expect = sign(secret, fileId);
+function verify(secret, fileId, sig, exp) {
+  const expires = Number(exp);
+  if (!Number.isFinite(expires) || expires < Math.floor(Date.now() / 1000)) return false;
+  const expect = sign(secret, fileId, expires);
   const got = String(sig || '');
   if (got.length !== expect.length) return false;
   try {
@@ -68,6 +79,11 @@ function verify(secret, fileId, sig) {
 
 // 应用自己的端口。播放地址默认就用它（播放器直连 NAS 的 8099 端口）。
 const PLAY_PORT = 8099;
+
+/** 端口可能被 TRIM_SERVICE_PORT / PORT 改写，生成播放地址时要跟着走。 */
+function currentPlayPort() {
+  return String(process.env.TRIM_SERVICE_PORT || process.env.PORT || PLAY_PORT);
+}
 
 /**
  * 解析「播放地址」：
@@ -87,14 +103,15 @@ function normalizeBase(value) {
     return '';
   }
   if (!parsed.hostname) return '';
-  if (!parsed.port) parsed.port = String(PLAY_PORT);
+  if (!parsed.port) parsed.port = currentPlayPort();
   const pathPart = parsed.pathname === '/' ? '' : parsed.pathname;
   return `${parsed.protocol}//${parsed.host}${pathPart}`.replace(/\/+$/, '');
 }
 
 function strmContent(baseUrl, fileId, secret) {
   const base = String(baseUrl || '').replace(/\/+$/, '');
-  return `${base}/p/${encodeURIComponent(fileId)}?sig=${sign(secret, fileId)}&v=1\n`;
+  const exp = sigExpiry();
+  return `${base}/p/${encodeURIComponent(fileId)}?sig=${sign(secret, fileId, exp)}&exp=${exp}&v=2\n`;
 }
 
 /** 从已有的 .strm 内容里取回文件 id（全量同步时认领旧文件用）。 */
@@ -118,7 +135,11 @@ function relativePath(file, { keepRootName = false } = {}) {
 
 /** 播放地址或密钥变了，已生成的 strm 内容就过期了：用指纹判断要不要整批重写。 */
 function contentKeyOf(baseUrl, secret) {
-  return crypto.createHash('sha1').update(`${String(baseUrl || '')}|${String(secret || '')}`).digest('hex').slice(0, 16);
+  return crypto
+    .createHash('sha1')
+    .update(`${String(baseUrl || '')}|${String(secret || '')}|${sigExpiry()}`)
+    .digest('hex')
+    .slice(0, 16);
 }
 
 class StrmLibrary {
@@ -561,6 +582,8 @@ module.exports = {
   StrmLibrary,
   normalizeBase,
   PLAY_PORT,
+  currentPlayPort,
+  sigExpiry,
   VIDEO_EXT,
   DEFAULT_EXCLUDES,
   STATE_VERSION,

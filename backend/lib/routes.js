@@ -11,16 +11,22 @@ const crypto = require('node:crypto');
 const { LinkProbe, probeAnonymous } = require('./linkprobe');
 const { mimeFor } = require('./util');
 const { pipeline } = require('node:stream/promises');
+const { Transform } = require('node:stream');
 const { ApiError, UA } = require('./api115');
 const login = require('./login');
 const { request } = require('./http');
 const { Semaphore } = require('./ratelimit');
 const junk = require('./junk');
 const { CHANGELOG } = require('./changelog');
-const { verify, normalizeBase, PLAY_PORT } = require('./strm');
+const { verify, normalizeBase, currentPlayPort } = require('./strm');
 const { fingerprintFiles } = require('./index');
 
 const MAX_JSON_BODY = 2 * 1024 * 1024;
+// 单文件上传上限：默认 10GB；防止端口一旦可达就把数据盘打满。
+const MAX_UPLOAD_BYTES = Math.max(
+  1024 * 1024,
+  Number(process.env.DRIVE_MAX_UPLOAD_BYTES) || 10 * 1024 * 1024 * 1024,
+);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -1472,6 +1478,10 @@ function makeRouter(ctx) {
   add('PUT', /^\/api\/upload$/, async (req, res, url) => {
     const name = url.searchParams.get('name') || 'unnamed';
     const dirId = url.searchParams.get('dirId') || '0';
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared && declared > MAX_UPLOAD_BYTES) {
+      throw Object.assign(new Error('文件超过单次上传上限'), { status: 413, code: 'UPLOAD_TOO_LARGE' });
+    }
     const tmpDir = config.tmpDir;
     await fsp.mkdir(tmpDir, { recursive: true });
     const tmpPath = path.join(tmpDir, `upload-${crypto.randomBytes(8).toString('hex')}`);
@@ -1479,7 +1489,18 @@ function makeRouter(ctx) {
     // 限流只保护了后面的 115 调用，起不到保护作用。
     const release = await uploadSlots.acquire();
     try {
-      await pipeline(req, fs.createWriteStream(tmpPath));
+      let received = 0;
+      const limiter = new Transform({
+        transform(chunk, _enc, cb) {
+          received += chunk.length;
+          if (received > MAX_UPLOAD_BYTES) {
+            cb(Object.assign(new Error('文件超过单次上传上限'), { status: 413, code: 'UPLOAD_TOO_LARGE' }));
+            return;
+          }
+          cb(null, chunk);
+        },
+      });
+      await pipeline(req, limiter, fs.createWriteStream(tmpPath));
       const stat = await fsp.stat(tmpPath);
       if (!stat.size) throw Object.assign(new Error('空文件'), { status: 400 });
       const result = await getUploader().uploadFile({ path: tmpPath, dirId, name });
@@ -1553,7 +1574,7 @@ function makeRouter(ctx) {
     if (!host) return '';
     const hostname = host.replace(/:\d+$/, '');
     if (!hostname) return '';
-    return `http://${hostname}:${PLAY_PORT}`;
+    return `http://${hostname}:${currentPlayPort()}`;
   }
 
   /** 请求自己的对外地址：生成 strm 时如果没配 access 地址，就用它兜底。 */
@@ -1662,12 +1683,6 @@ function makeRouter(ctx) {
   });
 
   // 换密钥：老的播放地址立即失效，用户需要重新生成 strm。
-  add('GET', /^\/api\/debug\/link\/([^/]+)$/, async (req, res, m) => {
-    const fileId = decodeURIComponent(m[1]);
-    const result = await getApi().explainLink(fileId);
-    sendJson(res, 200, result);
-  });
-
   add('POST', /^\/api\/strm\/rotate$/, async (req, res) => {
     const secret = crypto.randomBytes(24).toString('hex');
     await applyStrmSettings({ secret }, { persist: true });
@@ -1801,7 +1816,7 @@ function makeRouter(ctx) {
     }
     const sig = String(url.searchParams.get('sig') || '');
     const secret = config.strm && config.strm.secret;
-    if (!secret || !verify(secret, fileId, sig)) {
+    if (!secret || !verify(secret, fileId, sig, url.searchParams.get('exp'))) {
       throw Object.assign(new Error('播放地址无效或已失效，请重新生成 STRM'), { status: 403, code: 'BAD_SIGNATURE' });
     }
     // 播放失败时要把三条换链路径的原始错误带给用户，而不是一句 403。
@@ -1908,6 +1923,35 @@ function createHandler(ctx) {
 
   return async function handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
+
+    // CSRF：浏览器发起的写请求必须来自同源。无 Origin 的 curl/播放器/服务间调用不受影响。
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      const site = String(req.headers['sec-fetch-site'] || '');
+      if (site === 'cross-site') {
+        sendJson(res, 403, { error: '跨站请求被拒绝', code: 'BAD_ORIGIN' });
+        return;
+      }
+      const origin = String(req.headers.origin || '');
+      if (origin) {
+        const hosts = [req.headers.host, req.headers['x-forwarded-host']]
+          .filter(Boolean)
+          .flatMap((value) => String(value).split(','))
+          .map((value) => value.trim())
+          .filter(Boolean);
+        let same = false;
+        try {
+          const parsed = new URL(origin);
+          same = hosts.includes(parsed.host);
+        } catch {
+          same = false;
+        }
+        if (!same) {
+          sendJson(res, 403, { error: '跨站请求被拒绝', code: 'BAD_ORIGIN' });
+          return;
+        }
+      }
+    }
+
     // The fnOS gateway may open "/app/115drive" without a trailing slash; the
     // page uses relative asset URLs, so redirect once to the canonical form.
     if (prefix && url.pathname === prefix && (req.method === 'GET' || req.method === 'HEAD')) {

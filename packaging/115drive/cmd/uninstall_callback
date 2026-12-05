@@ -1,3 +1,15 @@
 #!/bin/bash
-# uninstall_callback: nothing to do for 115drive.
+# 卸载回调：按官方生命周期约定保留用户数据（配置、索引、账号、STRM 清单都在 TRIM_PKGVAR）。
+# 只有用户明确要清空数据时，才由用户自己删除应用数据目录。
+set -u
+APP_NAME="115drive"
+TRIM_PKGVAR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+TRIM_TEMP_LOGFILE="${TRIM_TEMP_LOGFILE:-/tmp/${APP_NAME}-uninstall.log}"
+
+{
+    echo "${APP_NAME}: 已卸载，用户数据保留在 ${TRIM_PKGVAR}/data"
+    echo "如需彻底清理，请手动删除该目录。"
+} >>"${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+
+echo "${APP_NAME}: uninstalled; data kept in ${TRIM_PKGVAR}/data" >&2
 exit 0

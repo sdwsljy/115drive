@@ -199,6 +199,23 @@ test('同步任务：目录必须在白名单根里', async () => {
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
+test('同步目录：/vol* 不再无条件放行，没有授权目录时 fail-closed', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-confine2-'));
+  const manager = makeManager(dir, { api: fakeApi([]), roots: () => [dir] });
+  assert.equal(manager.confineDir(path.join(dir, 'sub')), path.join(dir, 'sub'));
+  assert.throws(
+    () => manager.confineDir('/vol1/other'),
+    (err) => err.status === 403 && err.code === 'OUT_OF_SCOPE',
+  );
+
+  const noRoots = makeManager(dir, { api: fakeApi([]), roots: () => [] });
+  assert.throws(
+    () => noRoots.confineDir(path.join(dir, 'sub')),
+    (err) => err.status === 403 && err.code === 'OUT_OF_SCOPE',
+  );
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
 test('同步任务：plan 只算差异不写盘，run 才上传/下载并按任务写基线', async () => {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sync-run-'));
   const localDir = path.join(dir, 'local');

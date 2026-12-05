@@ -22,6 +22,7 @@ const {
   strmContent,
   normalizeBase,
   PLAY_PORT,
+  sigExpiry,
 } = require('../lib/strm');
 
 function tmpDir(prefix) {
@@ -69,14 +70,17 @@ test('normalizeBase：只填 IP 时自动补 http:// 与 8099，完整地址原�
   assert.equal(normalizeBase('192.168.1.10') + '/p/1', 'http://192.168.1.10:8099/p/1');
 });
 
-test('sign/verify：改一个字符就验不过', () => {
+test('sign/verify：改一个字符就验不过，过期签名也验不过', () => {
   const secret = 's3cret';
-  const sig = sign(secret, '123456');
+  const exp = sigExpiry();
+  const sig = sign(secret, '123456', exp);
   assert.match(sig, /^[a-f0-9]{32}$/);
-  assert.equal(verify(secret, '123456', sig), true);
-  assert.equal(verify(secret, '1234567', sig), false);
-  assert.equal(verify('other', '123456', sig), false);
-  assert.equal(verify(secret, '123456', ''), false);
+  assert.equal(verify(secret, '123456', sig, String(exp)), true);
+  assert.equal(verify(secret, '1234567', sig, String(exp)), false);
+  assert.equal(verify('other', '123456', sig, String(exp)), false);
+  assert.equal(verify(secret, '123456', '', String(exp)), false);
+  assert.equal(verify(secret, '123456', sig, String(exp - 90 * 24 * 60 * 60)), false);
+  assert.equal(verify(secret, '123456', sig, 'abc'), false);
 });
 
 test('sanitizeName：非法字符、空白、保留扩展名', () => {
