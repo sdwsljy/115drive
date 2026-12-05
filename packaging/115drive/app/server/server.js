@@ -43,7 +43,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.6.4',
+  version: '2.0.0',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -1115,7 +1115,37 @@ async function main() {
   // 两个监听共用一个 handler：
   //   · socket：飞牛网关转发（系统已鉴权），放行全部接口
   //   · TCP：仅用于 STRM 播放/反向代理；管理接口默认不允许从这里进
+  const setSecurityHeaders = (res) => {
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+  };
+
+  // full 模式 token 失败退避：同一 IP 10 分钟内失败 10 次后直接 429，避免被在线爆破。
+  const tcpFailures = new Map();
+  const TCP_FAIL_LIMIT = 10;
+  const TCP_FAIL_WINDOW = 10 * 60 * 1000;
+  const tcpClientKey = (req) => String(req.socket.remoteAddress || 'unknown');
+  const tcpBlocked = (ip) => {
+    const entry = tcpFailures.get(ip);
+    return Boolean(entry) && Date.now() - entry.first <= TCP_FAIL_WINDOW && entry.count >= TCP_FAIL_LIMIT;
+  };
+  const tcpFail = (ip) => {
+    const now = Date.now();
+    const entry = tcpFailures.get(ip);
+    if (!entry || now - entry.first > TCP_FAIL_WINDOW) {
+      tcpFailures.set(ip, { first: now, count: 1 });
+    } else {
+      entry.count += 1;
+    }
+    if (tcpFailures.size > 200) {
+      for (const [key, value] of tcpFailures) {
+        if (now - value.first > TCP_FAIL_WINDOW) tcpFailures.delete(key);
+      }
+    }
+  };
+
   const onRequest = (req, res) => {
+    setSecurityHeaders(res);
     handler(req, res).catch((err) => {
       ctx.onError(err);
       if (!res.headersSent) {
@@ -1127,6 +1157,7 @@ async function main() {
 
   const makeServer = (transport) => {
     const srv = http.createServer((req, res) => {
+      setSecurityHeaders(res);
       if (transport === 'tcp') {
         const url = new URL(req.url, 'http://localhost');
         const pathname = tcpPathname(url);
@@ -1142,14 +1173,28 @@ async function main() {
             }));
             return;
           }
-          if (config.tcpMode === 'full' && !tcpAuthorized(req, url)) {
-            res.writeHead(401, {
-              'Content-Type': 'application/json; charset=utf-8',
-              'WWW-Authenticate': 'Bearer realm="115drive"',
-              'Cache-Control': 'no-store',
-            });
-            res.end(JSON.stringify({ error: '端口模式需要访问令牌', code: 'TCP_UNAUTHORIZED' }));
-            return;
+          if (config.tcpMode === 'full') {
+            const ip = tcpClientKey(req);
+            if (tcpBlocked(ip)) {
+              res.writeHead(429, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Retry-After': '600',
+                'Cache-Control': 'no-store',
+              });
+              res.end(JSON.stringify({ error: '访问令牌错误次数过多，请 10 分钟后再试', code: 'TCP_TOO_MANY_TRIES' }));
+              return;
+            }
+            if (!tcpAuthorized(req, url)) {
+              tcpFail(ip);
+              res.writeHead(401, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'WWW-Authenticate': 'Bearer realm="115drive"',
+                'Cache-Control': 'no-store',
+              });
+              res.end(JSON.stringify({ error: '端口模式需要访问令牌', code: 'TCP_UNAUTHORIZED' }));
+              return;
+            }
+            tcpFailures.delete(ip);
           }
         }
         tcpRemember(req, res, url);

@@ -14,6 +14,8 @@ const crypto = require('crypto');
 const fsp = require('fs/promises');
 const path = require('path');
 
+const { realpathLoose, isInside } = require('./safepath');
+
 const STATE_VERSION = 1;
 const VIDEO_EXT = ['mkv', 'mp4', 'avi', 'ts', 'm2ts', 'mov', 'wmv', 'flv', 'webm', 'mpg', 'mpeg', 'iso', 'rmvb'];
 const DEFAULT_EXCLUDES = ['sample', 'trailer', '预告', '花絮'];
@@ -30,6 +32,17 @@ function sanitizeName(name) {
     out = out.slice(0, Math.max(1, 120 - ext.length)) + ext;
   }
   return out;
+}
+
+/** 校验网盘相对路径：只允许普通段，拒绝 `..`、绝对路径、空段和 NUL。 */
+function safeStrmRel(rel) {
+  const raw = String(rel || '').replace(/\\/g, '/');
+  if (!raw || raw.startsWith('/')) return null;
+  const parts = raw.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..' || part.includes('\0')) return null;
+  }
+  return parts.join('/');
 }
 
 function extOf(name) {
@@ -296,7 +309,7 @@ class StrmLibrary {
   }
 
   async run({ dryRun, settings, baseUrl, onProgress, mode = 'auto' }) {
-    const root = String(settings.dir || '').trim();
+    let root = String(settings.dir || '').trim();
     if (!root) {
       const err = new Error('还没有设置 STRM 输出目录');
       err.status = 400;
@@ -309,6 +322,8 @@ class StrmLibrary {
       err.code = 'NO_BASE_URL';
       throw err;
     }
+    // 输出目录本身可能是符号链接：统一换成真实路径，后面所有写/删都按这个根校验。
+    root = realpathLoose(root);
     // 全量：先把磁盘上已有的 strm 认领回来，再算差异，否则网盘删掉的文件删不掉。
     const full = mode === 'full';
     if (full && !dryRun) await this.adoptExisting(root);
@@ -338,9 +353,12 @@ class StrmLibrary {
     const samples = [];
 
     const write = async (item) => {
-      const target = path.join(root, item.relPath);
-      const content = strmContent(baseUrl, item.id, settings.secret);
       try {
+        const rel = safeStrmRel(item.relPath);
+        if (!rel) throw new Error(`非法的 STRM 相对路径：${item.relPath}`);
+        const target = path.join(root, rel);
+        if (!isInside([root], target)) throw new Error(`STRM 路径越出输出目录：${item.relPath}`);
+        const content = strmContent(baseUrl, item.id, settings.secret);
         const dir = path.dirname(target);
         await fsp.mkdir(dir, { recursive: true });
         let same = false;
@@ -374,15 +392,22 @@ class StrmLibrary {
       if (this.cancelled) break;
       // 路径变了：先删旧文件
       if (item.from && item.from !== item.relPath) {
-        await fsp.rm(path.join(root, item.from), { force: true }).catch(() => {});
+        const fromRel = safeStrmRel(item.from);
+        if (fromRel && isInside([root], path.join(root, fromRel))) {
+          await fsp.rm(path.join(root, fromRel), { force: true }).catch(() => {});
+        }
       }
       await write(item);
     }
     for (const item of plan.removed) {
       if (this.cancelled) break;
       try {
-        await fsp.rm(path.join(root, item.relPath), { force: true });
-        await pruneEmptyDirs(root, path.dirname(item.relPath));
+        const rel = safeStrmRel(item.relPath);
+        if (!rel) throw new Error(`非法的 STRM 相对路径：${item.relPath}`);
+        const target = path.join(root, rel);
+        if (!isInside([root], target)) throw new Error(`STRM 路径越出输出目录：${item.relPath}`);
+        await fsp.rm(target, { force: true });
+        await pruneEmptyDirs(root, path.dirname(rel));
         this.entries.delete(item.id);
         this.progress.removed += 1;
       } catch (err) {
@@ -562,9 +587,11 @@ class StrmLibrary {
 /** 删完成列后，把变空的目录一并删掉（只删到 root 为止）。 */
 async function pruneEmptyDirs(root, relDir) {
   if (!relDir || relDir === '.' || relDir === '') return;
-  let current = relDir;
+  let current = safeStrmRel(relDir);
+  if (!current) return;
   for (;;) {
     const abs = path.join(root, current);
+    if (!isInside([root], abs)) return;
     if (path.resolve(abs) === path.resolve(root)) return;
     try {
       const left = await fsp.readdir(abs);

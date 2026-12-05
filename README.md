@@ -10,7 +10,7 @@
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**1.6.4** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**2.0.0** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -591,17 +591,17 @@ node backend\server.js
 
 ```bash
 cd backend
-node --test        # 268 项（含 unit.test.js 的 19 项，全量跑）
+node --test        # 273 项（含 unit.test.js 的 19 项，全量跑）
 ```
 
-合计 **268** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 另外加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试。
+合计 **273** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试；2.0.0 又补了符号链接逃逸（`safepath.test.js`）、播放路径放行和 token 退避用例。
 
 ### 打包
 
 ```bash
 node scripts/build-fpk.js      # 拷 backend/web 到 packaging，再打成 dist/115drive_<version>_all.fpk
 node scripts/verify-fpk.js     # 解包 → 校验 checksum → 用包内代码起服务做冒烟（9 项断言）
-node scripts/bump.js 1.6.4 "改动说明"   # 同步 package.json ×2 / server.js / manifest
+node scripts/bump.js 2.0.0 "改动说明"   # 同步 package.json ×2 / server.js / manifest
 ```
 
 `fnpack` 1.3.3 在 Windows 上对输出文件 fsync 会报 `Access is denied`（连官方模板也失败），所以这里的 fpk 由 `scripts/make-fpk.js` 直接按 fnOS 的格式写 tar+gzip，产物与 fnpack 一致。
@@ -655,6 +655,8 @@ node scripts/bump.js 1.6.4 "改动说明"   # 同步 package.json ×2 / server.j
 - Cookie 与配置只存在 NAS 本机（`$TRIM_PKGVAR/data/config.json`，权限 0600），不会上传到任何第三方。配置里是明文登录态，别把 `config.json` 或带 Cookie 的日志发给别人。
 - 管理界面只走飞牛统一网关（unix socket）；8099 默认只提供 `/p/` 播放和健康检查，完整 API 必须显式开 `full` 并设置 `DRIVE_TCP_TOKEN`。入口 `allUsers: false`，只有管理员能打开——应用是全局单账号，普通用户不应该能操作管理员的 115 账号。
 - 网关会注入 `X-Trim-Userid`，应用会按它校验文件访问范围：下载目录必须在白名单（数据共享盘 / 下载目录 / 系统授权目录）之内；目录同步只接受已授权的共享目录，拒绝 `/vol*` 通配、`..`、反斜杠和编码变体。
+- 路径校验会解析符号链接：授权目录里如果有指向目录外的链接（或悬空链接），下载、同步、STRM 写盘都会拒绝，不能借链接逃出授权根。
+- 端口模式响应带 `Referrer-Policy: no-referrer` 和 `X-Content-Type-Options: nosniff`；`full` 模式的访问令牌连续失败 10 次后按 IP 退避 10 分钟（429），成功验证立即清零。
 - 上传单文件默认上限 10 GB（`DRIVE_MAX_UPLOAD_BYTES` 可调），超限返回 413；写请求会校验 Origin/`Sec-Fetch-Site`，跨站表单不能直接改设置。
 - 这是非官方客户端，使用第三方接口，115 可能随时调整或封禁；账号风险（包括风控、限速、封号）由使用者自行承担。
 - 请勿用于传播侵权内容或绕过 115 的付费限制。

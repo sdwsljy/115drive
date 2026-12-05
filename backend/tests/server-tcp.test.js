@@ -79,6 +79,17 @@ test('端口模式默认只提供播放：管理 API 在 TCP 上返回 403', asy
   try {
     const status = await request(ctx.base, '/api/status');
     assert.equal(status.status, 200);
+    assert.equal(status.headers['referrer-policy'], 'no-referrer');
+
+    // 播放路径是端口模式的唯一公开面：即使签名不对，也不能被端口闸门 403 TCP_PLAY_ONLY 挡掉。
+    const play = await request(ctx.base, '/p/123?sig=00');
+    let playCode = '';
+    try {
+      playCode = JSON.parse(play.body).code || '';
+    } catch {
+      playCode = '';
+    }
+    assert.notEqual(playCode, 'TCP_PLAY_ONLY');
 
     const limits = await request(ctx.base, '/api/limits');
     assert.equal(limits.status, 403);
@@ -106,6 +117,24 @@ test('端口模式 full：没有令牌返回 401，带令牌才能访问管理 A
     const query = await request(ctx.base, `/api/limits?token=${TOKEN}`);
     assert.equal(query.status, 200);
     assert.match(String(query.headers['set-cookie'] || ''), /drive_tcp_token=/);
+  } finally {
+    await stopServer(ctx);
+  }
+});
+
+test('端口模式 full：token 连续失败会退避为 429', async () => {
+  const ctx = await startServer({ DRIVE_TCP_MODE: 'full', DRIVE_TCP_TOKEN: TOKEN });
+  try {
+    for (let i = 0; i < 10; i += 1) {
+      const denied = await request(ctx.base, '/api/limits');
+      assert.equal(denied.status, 401);
+    }
+    const blocked = await request(ctx.base, '/api/limits');
+    assert.equal(blocked.status, 429);
+    assert.equal(JSON.parse(blocked.body).code, 'TCP_TOO_MANY_TRIES');
+    // 退避期间即使带对令牌也不放行，避免爆破窗口内被绕过。
+    const stillBlocked = await request(ctx.base, '/api/limits', { headers: { Authorization: `Bearer ${TOKEN}` } });
+    assert.equal(stillBlocked.status, 429);
   } finally {
     await stopServer(ctx);
   }

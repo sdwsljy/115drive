@@ -1,5 +1,5 @@
 [common]
 display_name="115 Drive"
 desc="Unofficial 115 Drive client for fnOS: instant folder browsing from a local index, upload/download, offline downloads, share browsing and single-file download, multi-account acceleration, folder sync, junk cleanup, STRM libraries and 403 fixes. Management goes through the fnOS gateway; port 8099 is playback-only by default."
-changelog="1.6.4 Security hardening: management APIs via the fnOS gateway only, playback-only TCP mode, confined sync folders, upload caps and expiring STRM signatures."
+changelog="2.0.0 Security hardening: symlink escape fixes, TCP response headers, token failure backoff, and real-path checks across download, sync and STRM writes."
 

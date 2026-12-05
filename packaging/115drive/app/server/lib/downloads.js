@@ -20,6 +20,8 @@ const http = require('node:http');
 const https = require('node:https');
 const crypto = require('node:crypto');
 
+const { realpathLoose } = require('./safepath');
+
 const { UA } = require('./api115');
 const { Semaphore } = require('./ratelimit');
 
@@ -105,10 +107,13 @@ function isLoginError(err) {
  * 下载目标目录来自前端输入，必须白名单化，否则等于把整个 NAS 目录树暴露出去。
  */
 function confine(target, roots) {
+  // 先解析符号链接做安全判断，但返回值保留调用方传入的原始路径：
+  // 避免把 Windows 8.3 短路径（ADMINI~1）换成真实长路径，影响调用方和测试的路径比较。
   const resolved = path.resolve(String(target || '.'));
-  const allowed = (roots || []).map((root) => path.resolve(String(root))).filter(Boolean);
+  const real = realpathLoose(resolved);
+  const allowed = (roots || []).map((root) => realpathLoose(root)).filter(Boolean);
   if (!allowed.length) return resolved;
-  const inside = allowed.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+  const inside = allowed.some((root) => real === root || real.startsWith(root + path.sep));
   if (!inside) {
     throw Object.assign(new Error('只能访问应用授权的目录（数据共享盘或下载目录）'), {
       status: 403,

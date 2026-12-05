@@ -12,7 +12,8 @@
  */
 const fs = require('node:fs');
 const http = require('node:http');
-const path = require('node:path');
+
+const safePath = require('./safepath');
 
 const SOCKET_PATH = '/var/run/trim_open_gateway_apiscope.socket';
 const APP_NAME = process.env.TRIM_APPNAME || '115drive';
@@ -135,13 +136,9 @@ async function getUserAccessibleFolders(uid) {
   return Array.isArray(paths) ? paths.map((item) => String(item)).filter(Boolean) : [];
 }
 
-/** target 是否位于 paths 里某个授权目录之内（或就是它本身）。 */
+/** target 是否位于 paths 里某个授权目录之内（或就是它本身）；按真实路径判断，防符号链接逃逸。 */
 function isInside(paths, target) {
-  const t = path.resolve(String(target || ''));
-  return (Array.isArray(paths) ? paths : []).some((item) => {
-    const root = path.resolve(String(item || ''));
-    return t === root || t.startsWith(root + path.sep);
-  });
+  return safePath.isInside(paths, target);
 }
 
 module.exports = {

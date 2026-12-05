@@ -16,6 +16,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 
+const { realpathLoose, isInside } = require('./safepath');
+
 const STATE_VERSION = 2;
 // 刚同步完的文件如果在网盘侧查不到，先认为是索引延迟，宽限期内重传而不是删本地。
 const RECENT_SYNC_GRACE_MS = 10 * 60 * 1000;
@@ -110,6 +112,7 @@ function toRel(...parts) {
 /** 把相对路径拼到同步根下，并确保结果仍在根目录内（防 `..`、绝对路径、编码变体）。 */
 function resolveLocal(root, rel) {
   const base = path.resolve(String(root));
+  const baseReal = realpathLoose(base);
   const parts = String(rel || '').split('/').filter(Boolean);
   for (const part of parts) {
     if (part === '.' || part === '..') {
@@ -117,7 +120,8 @@ function resolveLocal(root, rel) {
     }
   }
   const full = path.resolve(base, ...parts);
-  if (full !== base && !full.startsWith(base + path.sep)) {
+  // 按真实路径判边界：同步根里可能存在指向根外的符号链接；返回值保留 base 的原路径。
+  if (!isInside([baseReal], full)) {
     throw Object.assign(new Error('同步路径越出本地目录'), { status: 403, code: 'OUT_OF_SCOPE' });
   }
   return full;
@@ -762,7 +766,8 @@ class SyncManager {
 
   confineDir(dir) {
     const resolved = path.resolve(String(dir));
-    const roots = (this.roots() || []).map((root) => path.resolve(String(root)));
+    const real = realpathLoose(resolved);
+    const roots = (this.roots() || []).map((root) => realpathLoose(String(root)));
     // fail-closed：没有拿到任何授权目录时，不能把任意绝对路径当成合法同步目录。
     if (!roots.length) {
       throw Object.assign(new Error('没有可用的同步目录授权，请先在设置里选择共享目录'), {
@@ -770,7 +775,7 @@ class SyncManager {
         code: 'OUT_OF_SCOPE',
       });
     }
-    const inside = roots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+    const inside = roots.some((root) => real === root || real.startsWith(root + path.sep));
     if (!inside) {
       throw Object.assign(new Error('同步目录必须在数据盘或已授权的目录里'), { status: 403, code: 'OUT_OF_SCOPE' });
     }
