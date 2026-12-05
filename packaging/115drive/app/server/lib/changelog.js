@@ -8,6 +8,15 @@
  */
 const CHANGELOG = [
   {
+    version: '2.0.1',
+    date: '2026-12-06',
+    items: [
+      '修复经飞牛网关访问时，「全量重建」等写操作偶发提示「跨站请求被拒绝」：网关会改写 Host，现在同源请求按浏览器写入的 Sec-Fetch-Site 判断，不再误杀',
+      '跨站请求仍然拒绝；老浏览器没有 Sec-Fetch-Site 时继续按 Origin/Host 比对',
+      '补充网关改写 Host 的回归测试，全量测试增至 274 项',
+    ],
+  },
+  {
     version: '2.0.0',
     date: '2026-12-06',
     items: [

@@ -1926,29 +1926,30 @@ function createHandler(ctx) {
 
     // CSRF：浏览器发起的写请求必须来自同源。无 Origin 的 curl/播放器/服务间调用不受影响。
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
-      const site = String(req.headers['sec-fetch-site'] || '');
-      if (site === 'cross-site') {
-        sendJson(res, 403, { error: '跨站请求被拒绝', code: 'BAD_ORIGIN' });
-        return;
-      }
+      const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
       const origin = String(req.headers.origin || '');
-      if (origin) {
+      // 同源/同站由浏览器写进 Sec-Fetch-Site，页面脚本无法伪造。经飞牛网关转发时
+      // Host 可能是内部 socket 名，和浏览器看到的 Origin 不一致，所以有该头时以它为准；
+      // 老浏览器没有这个头，才回退到 Origin/Host 比对。
+      let same = site === 'same-origin' || site === 'same-site' || site === 'none';
+      if (!same && origin && origin !== 'null') {
         const hosts = [req.headers.host, req.headers['x-forwarded-host']]
           .filter(Boolean)
           .flatMap((value) => String(value).split(','))
           .map((value) => value.trim())
           .filter(Boolean);
-        let same = false;
         try {
-          const parsed = new URL(origin);
-          same = hosts.includes(parsed.host);
+          same = hosts.includes(new URL(origin).host);
         } catch {
           same = false;
         }
-        if (!same) {
-          sendJson(res, 403, { error: '跨站请求被拒绝', code: 'BAD_ORIGIN' });
-          return;
-        }
+      }
+      if (site === 'cross-site' || (origin && !same)) {
+        console.warn(
+          `[csrf] 拒绝 ${req.method} ${url.pathname} origin=${origin || '-'} site=${site || '-'} host=${req.headers.host || '-'} xfh=${req.headers['x-forwarded-host'] || '-'}`,
+        );
+        sendJson(res, 403, { error: '跨站请求被拒绝', code: 'BAD_ORIGIN' });
+        return;
       }
     }
 

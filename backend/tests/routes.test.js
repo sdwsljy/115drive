@@ -414,11 +414,22 @@ function get(base, p) {
 }
 
 function postJson(base, p, payload) {
+  return postJsonWithHeaders(base, p, payload, {});
+}
+
+function postJsonWithHeaders(base, p, payload, headers) {
   const data = JSON.stringify(payload);
   return new Promise((resolve, reject) => {
     const req = http.request(
       base + p,
-      { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } },
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(data),
+          ...headers,
+        },
+      },
       (res) => {
         let body = '';
         res.setEncoding('utf8');
@@ -1190,6 +1201,38 @@ test('STRM 按钮：增量生成只比索引（incremental），全量重建走 
     const rebuild = await postJson(base, '/api/strm/rebuild', {});
     assert.equal(rebuild.status, 200);
     assert.equal(state.strmScans.at(-1).mode, 'full');
+  });
+});
+
+test('CSRF：网关改写 Host 时同源写请求放行，跨站和缺 Sec-Fetch-Site 的伪造仍拒绝', async () => {
+  await withServer(async (base) => {
+    // 飞牛网关经 socket 转发时常把 Host 改成内部名；浏览器仍声明 same-origin。
+    const same = await postJsonWithHeaders(
+      base,
+      '/api/strm/rebuild',
+      {},
+      { Origin: 'https://nas.example.com', 'Sec-Fetch-Site': 'same-origin', Host: 'app.sock' },
+    );
+    assert.equal(same.status, 200, '同源请求不能因为 Host 被网关改写而误杀');
+
+    const cross = await postJsonWithHeaders(
+      base,
+      '/api/strm/rebuild',
+      {},
+      { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
+    );
+    assert.equal(cross.status, 403);
+    assert.equal(JSON.parse(cross.body).code, 'BAD_ORIGIN');
+
+    // 老浏览器没有 Sec-Fetch-Site：回退到 Origin/Host 比对，跨站仍然拒绝。
+    const legacy = await postJsonWithHeaders(
+      base,
+      '/api/strm/rebuild',
+      {},
+      { Origin: 'https://evil.example' },
+    );
+    assert.equal(legacy.status, 403);
+    assert.equal(JSON.parse(legacy.body).code, 'BAD_ORIGIN');
   });
 });
 
