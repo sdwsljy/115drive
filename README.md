@@ -1,4 +1,4 @@
-# 115drive · 飞牛 fnOS 网盘客户端
+# 115drive · 115 网盘助手（飞牛 fnOS）
 
 [![release](https://img.shields.io/github/v/release/sdwsljy/115drive?include_prereleases&sort=semver&label=release)](https://github.com/sdwsljy/115drive/releases)
 [![license](https://img.shields.io/github/license/sdwsljy/115drive)](LICENSE)
@@ -10,7 +10,7 @@
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**2.0.2** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**2.0.3** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -601,7 +601,7 @@ node --test        # 274 项（含 unit.test.js 的 19 项，全量跑）
 ```bash
 node scripts/build-fpk.js      # 拷 backend/web 到 packaging，再打成 dist/115drive_<version>_all.fpk
 node scripts/verify-fpk.js     # 解包 → 校验 checksum → 用包内代码起服务做冒烟（9 项断言）
-node scripts/bump.js 2.0.2 "改动说明"   # 同步 package.json ×2 / server.js / manifest
+node scripts/bump.js 2.0.3 "改动说明"   # 同步 package.json ×2 / server.js / manifest
 ```
 
 `fnpack` 1.3.3 在 Windows 上对输出文件 fsync 会报 `Access is denied`（连官方模板也失败），所以这里的 fpk 由 `scripts/make-fpk.js` 直接按 fnOS 的格式写 tar+gzip，产物与 fnpack 一致。

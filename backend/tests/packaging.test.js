@@ -53,7 +53,7 @@ test('manifest：字段齐备且编码干净', () => {
   assert.equal(fields.source, 'thirdparty');
   assert.ok(['x86', 'arm', 'all'].includes(fields.platform), `platform 只能是 x86/arm/all，实际 ${fields.platform}`);
   assert.match(fields.version, /^\d+\.\d+\.\d+$/, 'version 必须是三段式版本号');
-  assert.equal(fields.display_name, '115网盘');
+  assert.equal(fields.display_name, '115 网盘助手');
   assert.equal(fields.maintainer, '胖啥胖');
   assert.equal(fields.distributor, '胖啥胖');
   assert.equal(fields.ctl_stop, 'true');

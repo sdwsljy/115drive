@@ -2179,7 +2179,7 @@ function fmtSize(bytes) {
         </div>
         <div class="card">
           <h3>关于</h3>
-          <div class="muted">115 网盘 · 飞牛 fnOS 客户端</div>
+          <div class="muted">115 网盘助手 · 飞牛 fnOS 第三方客户端</div>
           <div class="small muted">版本 <b id="aboutVersion">${esc(state.version || '-')}</b>${state.about && state.about.repo ? ` · <a href="${esc(state.about.repo)}/releases" target="_blank" rel="noreferrer">更新记录</a>` : ''}</div>
           <div class="small muted" style="margin-top:8px">登录态只保存在 NAS 本地；接口来自 115 网页版，非官方开放平台。</div>
           <details style="margin-top:10px">
