@@ -1,5 +1,5 @@
 [common]
 display_name="115 Drive"
-desc="115 cloud drive client for fnOS: local folder index, file browsing, upload, download to the NAS, offline downloads and share saving."
-changelog="0.2.1 Packaging aligned with the fnOS developer manual: manifest encoding, gateway entry, i18n and lifecycle scripts."
+desc="115 Drive for fnOS: instant folder browsing from a local index, upload/download, offline downloads, share browsing and single-file download, multi-account acceleration, folder sync, junk cleanup, STRM libraries and 403 fixes."
+changelog="1.6.3 Reliability fixes for live updates, auto-check deduplication and index refresh; richer app description."
 

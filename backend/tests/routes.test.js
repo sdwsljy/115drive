@@ -791,6 +791,44 @@ test('自动核对：5 秒内复用结果，多标签/并发不会重复请求 1
   });
 });
 
+test('限流设置：未知字段直接 400，不会被静默保存', async () => {
+  await withServer(async (base) => {
+    const bad = await postJson(base, '/api/limits', { downloadConcurrency: 3, dlConcurrency: 3 });
+    assert.equal(bad.status, 400);
+    const ok = await postJson(base, '/api/limits', { downloadConcurrency: 3 });
+    assert.equal(ok.status, 200);
+    assert.equal(JSON.parse(ok.body).ok, true);
+  });
+});
+
+function openSse(base) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(`${base}/api/events`, (res) => {
+      res.resume();
+      resolve({ req, res });
+    });
+    req.on('error', reject);
+  });
+}
+
+test('实时推送：连接数有上限，超出返回 503', async () => {
+  const old = process.env.DRIVE_MAX_SSE_CLIENTS;
+  process.env.DRIVE_MAX_SSE_CLIENTS = '2';
+  try {
+    await withServer(async (base) => {
+      const a = await openSse(base);
+      const b = await openSse(base);
+      const over = await get(base, '/api/events');
+      assert.equal(over.status, 503);
+      a.req.destroy();
+      b.req.destroy();
+    });
+  } finally {
+    if (old === undefined) delete process.env.DRIVE_MAX_SSE_CLIENTS;
+    else process.env.DRIVE_MAX_SSE_CLIENTS = old;
+  }
+});
+
 test('文件列表实时推送：自己的写操作通过 SSE 通知页面刷新', async () => {
   await withServer(async (base) => {
     const chunks = [];

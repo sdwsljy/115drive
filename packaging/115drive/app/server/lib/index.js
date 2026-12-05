@@ -151,6 +151,7 @@ class DriveIndex {
     this.durationMs = 0;
     this.loadedFrom = '';
     this.sourceUid = '';
+    this.dirtyDirs.clear();
     this.progress = { dirs: 0, files: 0, queue: 0, current: '' };
     if (!keepFile) {
       this.file = '';
@@ -441,7 +442,10 @@ class DriveIndex {
    * 只读内存，不发请求。
    */
   snapshotFingerprint(cid) {
-    const nodes = this.childrenOf(cid, { limit: Number.MAX_SAFE_INTEGER });
+    // 直接取子节点交给指纹函数排序：childrenOf 会先按文件名排一遍，
+    // fingerprintFiles 再排一遍，大目录每 15 秒白算一次。
+    const ids = this.children.get(String(cid)) || [];
+    const nodes = ids.map((id) => this.nodes.get(id)).filter(Boolean);
     return fingerprintFiles(nodes);
   }
 
@@ -681,6 +685,8 @@ class DriveIndex {
         count: kept.size,
         complete: complete ? 1 : 0,
       });
+      // 这个目录刚被重新列过，扫描期间记下的「脏」已经没意义了。
+      this.dirtyDirs.delete(String(item.cid));
       this.progress.dirs += 1;
       this.progress.files = this.nodes.size;
       this.progress.skippedDeep = skippedDeep;
@@ -723,6 +729,19 @@ class DriveIndex {
     await this.save().catch((err) => this.onError(err));
     this.progress.queue = 0;
     this.progress.current = '';
+
+    // 扫描期间的上传/改名/删除只记了目录号（refreshDir 直接返回 false），
+    // 扫描结束时这些目录已经空闲，补一次刷新，别让它们一直脏到下次全量扫描。
+    const dirty = [...this.dirtyDirs];
+    this.dirtyDirs.clear();
+    for (const cid of dirty) {
+      if (this.cancelled) break;
+      try {
+        await this.refreshDir(cid);
+      } catch (err) {
+        this.onError(err);
+      }
+    }
   }
 
   /**

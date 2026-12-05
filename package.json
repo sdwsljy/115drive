@@ -1,6 +1,6 @@
 {
   "name": "115drive-fnos",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "private": true,
   "description": "115 网盘 · 飞牛（fnOS）客户端：原生 fpk + Node 后端 + 免构建前端",
   "engines": {
@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "node backend/server.js",
-    "test": "node backend/tests/unit.test.js && node --test backend/tests/index.test.js backend/tests/routes.test.js backend/tests/schedule.test.js",
+    "test": "cd backend && node --test",
     "probe": "node backend/tests/probe.js",
     "build": "node scripts/build-fpk.js",
     "verify": "node scripts/verify-fpk.js",

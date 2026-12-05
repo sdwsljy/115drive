@@ -615,6 +615,7 @@ test('换链返回「请重新登录」时任务标记 needLogin，重新登录�
   assert.ok(calls >= 2);
 
   await manager.save();
+  await cdn.close(); // 关掉测试用的 CDN，否则监听句柄会让 node --test 一直不退出
   await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 

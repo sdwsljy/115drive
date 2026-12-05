@@ -233,6 +233,8 @@ function makeRouter(ctx) {
 
   // 同时进行的下载代理数量：NAS 出口带宽有限，115 CDN 也讨厌并发拉流
   const downloadSlots = new Semaphore((config.limits && config.limits.downloadConcurrency) || 2);
+  // 启动时 store 里的限流值在路由创建之后才恢复：把生效值同步进来，别等第一次打开设置页。
+  ctx.applyDownloadSlots = (value) => downloadSlots.setLimit(Math.max(1, Math.round(Number(value) || 1)));
   // 缩略图与上传各自限并发：缩略图走 CDN 但一次一屏可能有几十张，上传初始化接口更敏感
   const thumbSlots = new Semaphore(4);
   const uploadSlots = new Semaphore(2);
@@ -244,9 +246,22 @@ function makeRouter(ctx) {
   // 自己的上传/删除/改名/移动/复制完成后，通过 SSE 通知所有已打开页面刷新当前目录。
   // 只是「本地索引已经变了」的信号：页面刷新读本地索引，不额外请求 115。
   const eventClients = new Set();
+  // 无上限的 SSE 连接会被浏览器/脚本拖垮，也会把内存耗在排队的事件上。
+  const MAX_SSE_CLIENTS = Math.max(1, Number(process.env.DRIVE_MAX_SSE_CLIENTS) || 20);
+  const SSE_MAX_BUFFERED = 1024 * 1024;
 
   function ssePush(res, event, payload) {
     try {
+      // 慢客户端：内核发送缓冲已经堆了 1MB 还没写出去，继续写只会越堆越多。
+      if (res.writableLength > SSE_MAX_BUFFERED) {
+        eventClients.delete(res);
+        try {
+          res.destroy();
+        } catch {
+          /* 已经断了 */
+        }
+        return false;
+      }
       res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
       return true;
     } catch {
@@ -276,6 +291,11 @@ function makeRouter(ctx) {
   }
 
   add('GET', /^\/api\/events$/, async (req, res) => {
+    if (eventClients.size >= MAX_SSE_CLIENTS) {
+      res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '60' });
+      res.end('too many event connections');
+      return;
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store, no-transform',
@@ -608,6 +628,12 @@ function makeRouter(ctx) {
 
   add('POST', /^\/api\/limits$/, async (req, res) => {
     const body = await readJson(req);
+    // 只接受已知字段：拼错的键以前会被静默并入 config.limits 再落盘。
+    const LIMIT_FIELDS = ['concurrency', 'minIntervalMs', 'maxPerMinute', 'downloadConcurrency', 'indexConcurrency', 'indexIntervalMs', 'indexPerMinute'];
+    const unknown = Object.keys(body || {}).filter((key) => !LIMIT_FIELDS.includes(key));
+    if (unknown.length) {
+      throw Object.assign(new Error(`不支持的限流字段：${unknown.join('、')}`), { status: 400, code: 'BAD_LIMITS' });
+    }
     const limits = await applyLimits(body, { persist: true });
     downloadSlots.setLimit(limits.downloadConcurrency);
     sendJson(res, 200, { ok: true, limits, usage: getApi().limiter.snapshot(), indexUsage: index.scanUsage() });
@@ -1627,7 +1653,7 @@ function makeRouter(ctx) {
     if (strm.status().state === 'running') {
       throw Object.assign(new Error('正在生成中，先取消再重建'), { status: 409, code: 'ALREADY_RUNNING' });
     }
-    strm.reset();
+    await strm.reset();
     const baseUrl = normalizeBase(playBaseFromRequest(req) || requestBaseUrl(req) || (config.strm && config.strm.baseUrl));
     strm.scan({ mode: 'full', baseUrl }).catch((err) => {
       if (ctx.onError) ctx.onError(err);

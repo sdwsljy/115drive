@@ -43,7 +43,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '1.6.2',
+  version: '1.6.3',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -203,6 +203,10 @@ async function applyLimits(patch = {}, { persist = false } = {}) {
   }
   // 下载并发只认这里（下载与转存 → 同时下载数），不再由「下载到 NAS」单独设置。
   downloads.setConcurrency(config.limits.downloadConcurrency);
+  // 路由里的下载代理信号量也立刻跟上（否则要等第一次打开设置页才对齐）。
+  if (ctx && typeof ctx.applyDownloadSlots === 'function') {
+    ctx.applyDownloadSlots(config.limits.downloadConcurrency);
+  }
   // 索引扫描限流独立生效（只有扫描/单目录刷新走它）。
   index.setScanLimits({
     concurrency: config.limits.indexConcurrency,

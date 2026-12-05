@@ -5,12 +5,12 @@
 [![platform](https://img.shields.io/badge/platform-fnOS%20%7C%20NAS-2f6fed)](https://www.fnnas.com/)
 [![node](https://img.shields.io/badge/node-%E9%9B%B6%E4%BE%9D%E8%B5%96-brightgreen)](backend/package.json)
 
-把 115 网盘搬进飞牛 fnOS 的应用中心：扫码 / Cookie 登录、本地目录索引、上传、下载到 NAS、离线下载、分享转存、垃圾清理、STRM 媒体库，全部在飞牛桌面里完成。
+把 115 网盘搬进飞牛 fnOS 的应用中心：扫码 / Cookie 登录、本地目录索引、上传、下载到 NAS、离线下载、分享浏览与单文件下载、垃圾清理、STRM 媒体库，全部在飞牛桌面里完成。
 
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**1.6.2** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**1.6.3** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -142,7 +142,7 @@ location /115drive/ {
 
 子路径反代（`https://example.com/115drive/`）也能用：前端会自动识别前缀，接口、静态资源、STRM 播放地址都跟着走。
 
-> 文件列表的实时更新走 SSE 长连接（`/api/events`）。服务端已经带上 `X-Accel-Buffering: no`，反代只需允许长连接；如果中间层强制缓冲 `text/event-stream`，实时事件会延迟，但原有刷新逻辑仍可用。
+> 文件列表的实时更新走 SSE 长连接（`/api/events`）。服务端已经带上 `X-Accel-Buffering: no`，反代只需允许长连接；如果中间层强制缓冲 `text/event-stream`，实时事件会延迟，但原有刷新逻辑仍可用。单实例最多 20 条 SSE（可用 `DRIVE_MAX_SSE_CLIENTS` 调整，超出返回 503），前端断线按 3s → 6s → … → 60s 退避重连，不会每 3 秒硬撞一次。
 
 ## 使用说明
 
@@ -172,7 +172,7 @@ location /115drive/ {
 - 目录列表、面包屑、排序（名称 / 大小 / 修改时间）、缩略图、新建文件夹、重命名、移动、复制、删除、星标；
 - 单文件点行尾 ⬇ 下载到 NAS，多选后可以批量下载、删除、移动；
 - **实时列表**（1.6.0）：自己的上传 / 删除 / 改名 / 移动 / 复制完成后，服务端通过 SSE 推一条「索引已更新」，所有打开着的文件列表 **1 秒内**自动反映；只读本地索引，不额外请求 115；
-- **自动核对**（1.6.0）：别人（手机端、网页端）改了**正在看的那个目录**时，默认 **15 秒**发现并自动刷新；只查当前目录、每次 **1 个请求**，没变就结束。可在「设置 → 本地索引」改为 30 / 60 秒或关闭。
+- **自动核对**（1.6.0）：别人（手机端、网页端）改了**正在看的那个目录**时，默认 **15 秒**发现并自动刷新；只查当前目录、每次 **1 个请求**，没变就结束。同一目录 5 秒内复用上一次结果（多标签页不重复请求），可在「设置 → 本地索引」改为 30 / 60 秒或关闭。
 
 索引本身的建立、深度、定时更新与留存见下一节。
 
@@ -180,7 +180,7 @@ location /115drive/ {
 
 浏览和搜索默认读本地索引，不再每次都请求 115：
 
-- **建立**：设置 → 本地索引 → 建立索引。BFS 扫描全盘，每页 1150 个，每 3 秒落盘一次，可随时取消，进度条实时显示「已扫目录 / 排队 / 文件数 / 目录每秒 / 预计剩余」。
+- **建立**：设置 → 本地索引 → 建立索引。BFS 扫描全盘，每页 1150 个，每 3 秒落盘一次，可随时取消，进度条实时显示「已扫目录 / 排队 / 文件数 / 目录每秒 / 预计剩余」。扫描期间发生的上传 / 改名 / 删除会记下目录号，扫描结束后自动补一次刷新，不会一直脏到下次扫描。
 - **并发扫描**：默认同时处理 4 个目录、目录内多页并行拉取，相邻请求不再强制间隔，由「每分钟请求上限」（默认 120，即约 2 次/秒）兜底。6,000 个目录大约 50 分钟；把上限调到 300 约 20 分钟、600 约 10 分钟，但 115 官方对单账号约 2 次/秒，调太高容易触发风控（设置页可改，改完立即生效）。
 - **使用**：文件列表与搜索优先读索引（工具栏会显示「本地索引」）；没列举过的目录会先回源一次，并自动补进索引。
 - **同步**：新建/改名/移动/删除会同步更新索引；上传和复制会触发所在目录的局部刷新（`refreshDir`）。
@@ -579,24 +579,18 @@ node backend\server.js
 ### 测试
 
 ```bash
-node backend/tests/unit.test.js                                  # 19 项
-node --test --test-force-exit backend/tests/index.test.js backend/tests/routes.test.js `
-  backend/tests/schedule.test.js backend/tests/downloads.test.js backend/tests/downloads-resume.test.js `
-  backend/tests/downloads-segment.test.js backend/tests/files.test.js backend/tests/packaging.test.js `
-  backend/tests/fnos.test.js backend/tests/junk.test.js backend/tests/strm.test.js `
-  backend/tests/strm-schedule.test.js backend/tests/startup.test.js backend/tests/sync.test.js `
-  backend/tests/transfer.test.js backend/tests/upload.test.js backend/tests/accounts.test.js `
-  backend/tests/linkprobe.test.js backend/tests/stats.test.js
+cd backend
+node --test        # 265 项（含 unit.test.js 的 19 项，全量跑）
 ```
 
-合计 19 + 260 = 279 项。`--test-force-exit` 是必需的：有测试会保留未释放的句柄，Node 默认不会自己退出。
+合计 **265** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。
 
 ### 打包
 
 ```bash
 node scripts/build-fpk.js      # 拷 backend/web 到 packaging，再打成 dist/115drive_<version>_all.fpk
 node scripts/verify-fpk.js     # 解包 → 校验 checksum → 用包内代码起服务做冒烟（9 项断言）
-node scripts/bump.js 1.6.2 "改动说明"   # 同步 package.json ×2 / server.js / manifest
+node scripts/bump.js 1.6.3 "改动说明"   # 同步 package.json ×2 / server.js / manifest
 ```
 
 `fnpack` 1.3.3 在 Windows 上对输出文件 fsync 会报 `Access is denied`（连官方模板也失败），所以这里的 fpk 由 `scripts/make-fpk.js` 直接按 fnOS 的格式写 tar+gzip，产物与 fnpack 一致。

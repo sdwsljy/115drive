@@ -61,6 +61,9 @@
     watchTimer: null,
     events: null,
     sseReady: false,
+    // 断线重连退避：EventSource 自己的 3 秒重试在 401/503 时会变成长时间空转。
+    eventsBackoff: 3000,
+    eventsTimer: null,
     pendingReload: false,
     overview: null,
     strm: null,
@@ -508,7 +511,7 @@ function fmtSize(bytes) {
           </div>
           <div class="card">
             <h3>分享链接</h3>
-            <div class="muted small">浏览分享内容并转存到自己的网盘，需要提取码时按提示填写。</div>
+            <div class="muted small">浏览分享内容；登录后可把单个文件下载到本地。需要提取码时按提示填写。</div>
             <div class="kpi-foot"><button class="btn" data-home="share">打开分享</button></div>
           </div>
           <div class="card">
@@ -676,9 +679,10 @@ function fmtSize(bytes) {
         state.loading = false;
         render();
         // 加载期间又收到推送：等这次渲染完再补一次，避免错过变化。
+        // 但用户可能已经切到别的页面了：只在还停在文件页时补，别把人拉回来。
         if (state.pendingReload) {
           state.pendingReload = false;
-          loadFiles(state.cid, { preserve: true });
+          if (state.view === 'files' && !state.search) loadFiles(state.cid, { preserve: true });
         }
       }
     }
@@ -741,6 +745,10 @@ function fmtSize(bytes) {
   /** SSE：自己的上传/删除/改名等写操作完成后，服务端推一条「本地索引已更新」。 */
   function startFileEvents() {
     if (state.events || typeof EventSource !== 'function') return;
+    if (state.eventsTimer) {
+      clearTimeout(state.eventsTimer);
+      state.eventsTimer = null;
+    }
     try {
       state.events = new EventSource(`${ROOT}api/events`);
     } catch {
@@ -749,6 +757,7 @@ function fmtSize(bytes) {
     }
     state.events.addEventListener('ready', () => {
       state.sseReady = true;
+      state.eventsBackoff = 3000;
     });
     state.events.addEventListener('files', (event) => {
       let data = null;
@@ -760,8 +769,25 @@ function fmtSize(bytes) {
       onFilesPushed(data);
     });
     state.events.onerror = () => {
-      // 断线后浏览器会自己重连（retry: 3000），这里只记状态。
+      // 服务端 503（连接数满）或登录态失效时，EventSource 的自动重试会一直打；
+      // 这里主动关掉，按 3s→6s→…→60s 退避重连。
       state.sseReady = false;
+      const es = state.events;
+      state.events = null;
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (state.eventsTimer) clearTimeout(state.eventsTimer);
+      const delay = Math.min(60000, state.eventsBackoff || 3000);
+      state.eventsBackoff = Math.min(60000, delay * 2);
+      state.eventsTimer = setTimeout(() => {
+        state.eventsTimer = null;
+        startFileEvents();
+      }, delay);
     };
   }
 

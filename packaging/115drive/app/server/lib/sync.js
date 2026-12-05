@@ -1432,12 +1432,23 @@ class SyncManager {
       // 收尾前把还在路上的下载等完：它们的完成/失败要算进这次的统计，
       // 也不能让最后几个跑在任务收尾之后还偷偷改状态。
       if (task.downloadWaits && task.downloadWaits.size) {
-        await Promise.race([
-          Promise.allSettled(
-            [...task.downloadWaits.values()].filter((entry) => entry && entry.promise).map((entry) => entry.promise),
-          ),
-          new Promise((resolve) => setTimeout(resolve, 15 * 60 * 1000)),
-        ]);
+        // 兜底定时器要 unref + 显式清掉：竞速赢了以后它还挂着，会把 node --test 的进程
+        // 一直拖到 15 分钟后才退出。
+        let settleTimer = null;
+        const settleTimeout = new Promise((resolve) => {
+          settleTimer = setTimeout(resolve, 15 * 60 * 1000);
+          if (settleTimer.unref) settleTimer.unref();
+        });
+        try {
+          await Promise.race([
+            Promise.allSettled(
+              [...task.downloadWaits.values()].filter((entry) => entry && entry.promise).map((entry) => entry.promise),
+            ),
+            settleTimeout,
+          ]);
+        } finally {
+          if (settleTimer) clearTimeout(settleTimer);
+        }
       }
 
       task.lastRunAt = Date.now();

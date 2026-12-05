@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { DriveIndex } = require('../lib/index');
+const { DriveIndex, fingerprintFiles } = require('../lib/index');
 
 /** 小目录树：0 → (电影/1, a.mkv/2, b.zip/3)，1 → (c.mp4/4)。 */
 function fakeTree() {
@@ -85,6 +85,40 @@ test('搜索大小写不敏感、目录优先、可按类型过滤', async () =>
   assert.deepEqual(index.search('movies', { limit: 10 }).map((n) => n.name), ['Movies', 'movies-1080p', 'movies.txt']);
   assert.deepEqual(index.search('movies', { limit: 10, kind: 'dir' }).map((n) => n.name), ['Movies', 'movies-1080p']);
   assert.deepEqual(index.search('movies', { limit: 10, kind: 'file' }).map((n) => n.name), ['movies.txt']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('扫描期间标脏的目录：扫描结束后补刷新，不会一直脏着', async () => {
+  const { dir, api, index } = makeIndex();
+  await scan(index);
+
+  // 扫描中上传/改名：refreshDir 只记目录号，不立刻回源。
+  index.state = 'scanning';
+  assert.equal(await index.refreshDir('1'), false);
+  assert.equal(await index.refreshDir('99'), false);
+  assert.deepEqual([...index.dirtyDirs].sort(), ['1', '99']);
+  index.state = 'idle';
+
+  // 下一次扫描：1 号目录会被扫到（脏标记自然消掉），99 不在树里，靠收尾补刷新。
+  const before = api.calls.filter((c) => c === '99').length;
+  await scan(index);
+  assert.equal(index.dirtyDirs.size, 0, '扫描结束所有脏目录都要被回收');
+  assert.ok(api.calls.filter((c) => c === '99').length > before, '没被扫描到的脏目录要补一次 refreshDir');
+
+  // reset 也要清掉，避免把旧账号的脏目录带到新索引。
+  index.dirtyDirs.add('1');
+  index.reset();
+  assert.equal(index.dirtyDirs.size, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('指纹只依赖内容顺序无关：本地快照与云端列表顺序不同也能对上', async () => {
+  const { dir, index } = makeIndex();
+  await scan(index);
+  const local = index.snapshotFingerprint('0');
+  const reversed = index.childrenOf('0', {}).reverse();
+  assert.equal(index.snapshotFingerprint('0'), local, '同一目录多次取指纹要稳定');
+  assert.equal(fingerprintFiles(reversed), local, '指纹不应受列表顺序影响');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
