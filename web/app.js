@@ -1727,9 +1727,16 @@ function fmtSize(bytes) {
         const TrimApp = mod.TrimApp || mod.default;
         if (typeof TrimApp !== 'function') return null;
         const sdk = new TrimApp({ appName: FN_APP_NAME, debug: false });
-        await sdk.ready();
+        // 宿主桥接没起来时不能让「选择目录」一直转圈：3 秒后明确失败。
+        await Promise.race([
+          sdk.ready(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('飞牛宿主 SDK 初始化超时')), 3000)),
+        ]);
         return sdk.isStandaloneWeb ? null : sdk;
-      } catch {
+      } catch (err) {
+        // 允许下次点击重试，而不是把 null 永久缓存。
+        fnSdkPromise = null;
+        console.warn('[picker] 宿主 SDK 不可用', err && err.message ? err.message : err);
         return null;
       }
     })();
@@ -1768,12 +1775,17 @@ function fmtSize(bytes) {
    */
   async function pickCacheDir() {
     const input = $('#strgCache');
-    const picked = await pickDownloadDir(input ? input.value : '');
+    const picked = await pickDownloadDir(input ? input.value : '', {
+      purpose: 'cache',
+      remember: false,
+      title: '选择下载缓存目录',
+    });
     if (!picked) return;
     const target = /[/\\]cache$/.test(picked) ? picked : picked + '/cache';
-    if (input) input.value = target;
     try {
+      // 先让后端保存成功，再回填输入框；失败时不要显示一个并没有生效的路径。
       await api('/api/nas/settings', { method: 'POST', body: { cacheDir: target } });
+      if (input) input.value = target;
       toast(`缓存目录已改为 ${target}`, `ok`);
       render();
     } catch (err) {
@@ -1781,40 +1793,82 @@ function fmtSize(bytes) {
     }
   }
 
+  /**
+   * 兼容两种宿主返回：官方文档是 {code,msg,data}，但某些版本的
+   * @trimjs/web-app（包括当前 vendored 产物）会直接把路径数组 resolve 出来。
+   */
+  function normalizePickerResult(result) {
+    if (!result) return { code: -1, msg: '', data: [] };
+    if (Array.isArray(result)) return { code: 0, msg: '', data: result.map((v) => String(v || '')) };
+    const raw = result.data;
+    const data = Array.isArray(raw) ? raw.map((v) => String(v || ''))
+      : (typeof raw === 'string' ? [raw] : []);
+    const code = Number.isFinite(Number(result.code)) ? Number(result.code) : (data.length ? 0 : -1);
+    return { code, msg: String(result.msg || ''), data };
+  }
+
   async function pickDownloadDir(initial, options = {}) {
-    const title = options.title || '选择下载到 NAS 的哪个目录';
+    const purpose = options.purpose || 'download';
+    const title = options.title
+      || (purpose === 'cache' ? '选择下载缓存目录'
+        : purpose === 'strm' ? '选择 STRM 输出目录'
+          : '选择下载到 NAS 的哪个目录');
     const sdk = await loadHostSdk();
-    if (!sdk) return pickDownloadDirLocal(initial, { title });
+    const okText = purpose === 'download' ? '下载到此处' : '使用此目录';
+    if (!sdk) {
+      toast('当前不是飞牛应用窗口，无法打开系统目录选择器；已切换到内置浏览');
+      return pickDownloadDirLocal(initial, { title, remember: options.remember, okText });
+    }
 
     try {
-      // 约束来自 SDK 自身：pickUserFile 只支持 myFiles 下单选目录，
-      // 传 multiple / expandFiles / selectablePatterns / 其它 sidebarGroup 都会抛错。
-      const result = await sdk.pickUserFile({ title });
-      const picked = result && Array.isArray(result.data) ? String(result.data[0] || '') : '';
-      if (result && result.code === 0 && picked) {
+      console.info('[picker] open', { purpose, standalone: sdk.isStandaloneWeb });
+      // 关键：必须显式传 directory: true，否则宿主按「选文件」处理，目录授权不会发生。
+      // 不要传 sidebarGroup/multiple/expandFiles，旧宿主会直接抛错。
+      const result = await sdk.pickUserFile({
+        directory: true,
+        title,
+        okText: '选择此目录',
+      });
+      console.info('[picker] result', result);
+      const pickedResult = normalizePickerResult(result);
+      if (!result || pickedResult.code === -1) return null; // 用户取消
+      const picked = pickedResult.data[0] || '';
+
+      if (pickedResult.code === 0 && picked) {
         // 让后端复核系统授权关系，并把这个目录加入允许写入的范围。
         // 同步任务允许直接选数据盘根，系统授权接口可能拒绝——这时也用选中的路径，
         // 由同步在真正写入时按文件报错，不能因为一次授权失败就把目录丢掉。
         let dir = picked;
-        try {
-          const granted = await api('/api/nas/grant', { method: 'POST', body: { path: picked } });
-          dir = granted.dir || picked;
-        } catch (err) {
-          if (!options.lenient) {
-            toast(`这个目录没有授权给应用：${err.message}`, 'error');
-            return null;
+        if (options.grant !== false) {
+          try {
+            const granted = await api('/api/nas/grant', { method: 'POST', body: { path: picked } });
+            dir = granted.dir || picked;
+          } catch (err) {
+            if (!options.lenient) {
+              toast(`这个目录没有授权给应用：${err.message}`, 'error');
+              return null;
+            }
           }
         }
-        rememberDownloadDir(dir);
+        if (options.remember !== false) rememberDownloadDir(dir);
         return dir;
       }
-      if (result && (result.code === -1 || /cancel|取消/i.test(result.msg || ''))) return null;
-      if (result && result.msg) toast(result.msg, 'error');
-      return await pickDownloadDirLocal(initial);
+
+      if (pickedResult.code === -1 || /cancel|取消/i.test(pickedResult.msg)) return null;
+      if (pickedResult.code === 0) {
+        // 系统选择器成功了但没给目录：不要偷偷降级，否则用户以为选的是系统目录。
+        toast('系统目录选择器没有返回目录，请重试', 'error');
+        return null;
+      }
+      toast(`系统目录选择器返回错误：${pickedResult.msg || '未知错误'}`, 'error');
+      return null;
     } catch (err) {
-      // 宿主选择器失败（老版本系统、接口变更等）不能把下载堵死：退回内置浏览。
-      toast(`系统目录选择器不可用：${err.message || err}`, 'error');
-      return pickDownloadDirLocal(initial);
+      // 用户取消在选择器里表现为 reject('cancel')，不要当成故障弹错。
+      if (/cancel|取消/i.test(String(err && err.message || err))) return null;
+      // 宿主选择器失败（老版本系统、SDK 桥接异常）不能把下载堵死：明确提示后降级。
+      console.warn('[picker] failed', err);
+      toast(`系统目录选择器不可用：${err.message || err}；已切换到内置浏览`, 'error');
+      return pickDownloadDirLocal(initial, { title, remember: options.remember, okText });
     }
   }
 
@@ -1824,6 +1878,11 @@ function fmtSize(bytes) {
    */
   function pickDownloadDirLocal(initial, options = {}) {
     const title = options.title || '下载到 NAS 的哪个目录';
+    const okText = options.okText || '下载到此处';
+    const rememberLabel = options.remember === false ? '' : `
+          <label class="small muted" style="margin-right:auto;display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="dirRemember" checked /> 记住这个目录
+          </label>`;
     return new Promise((resolve) => {
       let current = String(initial || savedDownloadDir() || '');
       const box = openModal(`
@@ -1840,11 +1899,9 @@ function fmtSize(bytes) {
           </div>
         </div>
         <footer>
-          <label class="small muted" style="margin-right:auto;display:flex;align-items:center;gap:6px">
-            <input type="checkbox" id="dirRemember" checked /> 记住这个目录
-          </label>
+          ${rememberLabel}
           <button class="btn" data-close>取消</button>
-          <button class="btn primary" id="dirOk">下载到此处</button>
+          <button class="btn primary" id="dirOk">${esc(okText)}</button>
         </footer>`);
 
       // 点遮罩或按 Esc 关掉时，走 closeModal() 兑现成 null。
@@ -1914,7 +1971,7 @@ function fmtSize(bytes) {
       });
       $('#dirOk', box).addEventListener('click', () => {
         if (!current) return toast('还没有选好目录', 'error');
-        if ($('#dirRemember', box).checked) rememberDownloadDir(current);
+        if (options.remember !== false && $('#dirRemember', box) && $('#dirRemember', box).checked) rememberDownloadDir(current);
         closeModal(current);
       });
     });
@@ -2603,7 +2660,6 @@ function fmtSize(bytes) {
             </div>
           </div>
           <button class="btn" data-acc-test="${esc(a.id)}">测试</button>
-          <button class="btn" data-acc-reset="${esc(a.id)}">解除限速</button>
           <button class="btn danger" data-acc-del="${esc(a.id)}">删除</button>
         </div>`;
         })
@@ -2654,10 +2710,6 @@ function fmtSize(bytes) {
             btn.disabled = true;
             await api(`/api/accounts/${encodeURIComponent(btn.dataset.accTest)}/test`, { method: 'POST', body: {} });
             toast('登录正常', 'ok');
-            await loadAccounts();
-          } else if (btn.dataset.accReset) {
-            await api(`/api/accounts/${encodeURIComponent(btn.dataset.accReset)}/reset`, { method: 'POST', body: {} });
-            toast('已解除限速');
             await loadAccounts();
           } else if (btn.dataset.accDel) {
             const ok = await confirmDialog('删除辅助账号', '删除后这个账号将不再用于转存，它的 Cookie 也会从 NAS 上移除。');
@@ -3372,7 +3424,11 @@ function fmtSize(bytes) {
 
   async function pickStrmDir() {
     const current = ($('#strmDir') || {}).value || '';
-    const picked = await pickDownloadDir(current);
+    const picked = await pickDownloadDir(current, {
+      purpose: 'strm',
+      remember: false,
+      title: '选择 STRM 输出目录',
+    });
     if (!picked) return;
     const input = $('#strmDir');
     if (input) input.value = picked;

@@ -1,5 +1,5 @@
 [common]
 display_name="115 Drive Assistant"
 desc="Unofficial 115 Drive Assistant for fnOS: instant folder browsing from a local index, upload/download, offline downloads, share browsing and single-file download, multi-account acceleration, folder sync, junk cleanup, STRM libraries and 403 fixes. Management goes through the fnOS gateway; port 8099 is playback-only by default."
-changelog="2.0.3 Renamed to 115 Drive Assistant to make the third-party identity clear. 2.0.2 fixes the cross-site false positive. 2.0.1 fixes gateway host rewriting."
+changelog="2.0.4 Fixes the system folder picker; cache/STRM folder choices no longer overwrite the default download folder; removed the auxiliary-account reset button. 2.0.3 Renamed to 115 Drive Assistant to make the third-party identity clear. 2.0.2 fixes the cross-site false positive."
 

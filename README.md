@@ -10,7 +10,7 @@
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**2.0.3** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**2.0.4** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -591,17 +591,17 @@ node backend\server.js
 
 ```bash
 cd backend
-node --test        # 274 项（含 unit.test.js 的 19 项，全量跑）
+node --test        # 277 项（含 unit.test.js 的 19 项，全量跑）
 ```
 
-合计 **274** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试；2.0.0 补了符号链接逃逸（`safepath.test.js`）、播放路径放行和 token 退避用例；2.0.1/2.0.2 补了网关改写 Host、应用内自定义头识别 CSRF 的回归测试。
+合计 **277** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试；2.0.0 补了符号链接逃逸（`safepath.test.js`）、播放路径放行和 token 退避用例；2.0.1/2.0.2 补了网关改写 Host、应用内自定义头识别 CSRF 的回归测试；2.0.4 补了目录选择器参数与辅助账号按钮的静态回归测试（`web-picker.test.js`）。
 
 ### 打包
 
 ```bash
 node scripts/build-fpk.js      # 拷 backend/web 到 packaging，再打成 dist/115drive_<version>_all.fpk
 node scripts/verify-fpk.js     # 解包 → 校验 checksum → 用包内代码起服务做冒烟（9 项断言）
-node scripts/bump.js 2.0.3 "改动说明"   # 同步 package.json ×2 / server.js / manifest
+node scripts/bump.js 2.0.4 "改动说明"   # 同步 package.json ×2 / server.js / manifest
 ```
 
 `fnpack` 1.3.3 在 Windows 上对输出文件 fsync 会报 `Access is denied`（连官方模板也失败），所以这里的 fpk 由 `scripts/make-fpk.js` 直接按 fnOS 的格式写 tar+gzip，产物与 fnpack 一致。
@@ -640,6 +640,7 @@ node scripts/bump.js 2.0.3 "改动说明"   # 同步 package.json ×2 / server.j
 - 首页配额显示不对：`GET /app/115drive/api/debug/quota` 会把 115 的原始 JSON 一起返回。
 - 接口报「频繁」：设置里把并发/频率调低，等冷却结束；索引扫描可以安排到夜里。
 - 文件列表不实时：确认反代没有缓冲 `/api/events`（SSE）；不实时也不影响手动刷新和自动核对。
+- 点「选择目录」弹的是内置浏览而不是飞牛系统选择器：确认是从飞牛桌面图标打开（浏览器直开没有宿主能力）；2.0.4 起会显式向宿主请求「选目录」，F12 控制台搜 `[picker]` 可看到 `standalone` 和宿主返回；日志显示 SDK 初始化超时，重启应用后再试。
 
 ## 已知限制
 
