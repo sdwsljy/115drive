@@ -67,6 +67,7 @@
     pendingReload: false,
     overview: null,
     strm: null,
+    mediaProxy: null,
     sync: null,
     syncCid: '0',
     syncPlan: null,
@@ -366,7 +367,7 @@ function fmtSize(bytes) {
       const wantedDl = new URLSearchParams(location.search).get('dl');
       if (wantedDl && DL_GROUPS[wantedDl]) state.dlFilter = wantedDl;
       const wanted = new URLSearchParams(location.search).get('view');
-      const views = ['home', 'files', 'offline', 'downloads', 'junk', 'playback', 'sync', 'share', 'settings'];
+      const views = ['home', 'files', 'offline', 'downloads', 'junk', 'playback', 'play302', 'sync', 'share', 'settings'];
       if (wanted && views.includes(wanted)) {
         gotoView(wanted);
         // ?view=sync&new=1 直接打开新建任务弹窗（也方便截图/给用户发链接）
@@ -561,7 +562,7 @@ function fmtSize(bytes) {
     stopDownloadPolling();
     stopSyncPolling();
     render();
-    if (view === 'playback') {
+    if (view === 'playback' || view === 'play302') {
       loadStrm();
       return;
     }
@@ -717,6 +718,19 @@ function fmtSize(bytes) {
     } catch (err) {
       return handleError(err);
     }
+  }
+
+  /**
+   * 顶部刷新按钮：刷新当前页面，不切回文件页。
+   * 以前这里直接调 refreshCurrent()，在首页/下载/同步等页面点刷新会被 loadFiles
+   * 带回文件页，看起来像“刷新回到首页”。
+   */
+  function refreshView() {
+    if (!state.loggedIn) return;
+    if (state.view === 'files') return refreshCurrent();
+    if (state.view === 'home') return loadOverview();
+    // 其它页面重新进入当前 view：各页自己的 loader 会重新拉数据。
+    return gotoView(state.view);
   }
 
   function refreshCurrent() {
@@ -888,6 +902,8 @@ function fmtSize(bytes) {
       share: '分享链接',
       junk: '垃圾清理',
       playback: 'STRM 媒体库',
+      play302: '302 播放',
+      sync: '目录同步',
       settings: '设置',
     };
     if (state.view !== 'files') {
@@ -3149,14 +3165,19 @@ function fmtSize(bytes) {
 
   async function loadStrm() {
     try {
-      state.strm = await api('/api/strm');
+      const tasks = [api('/api/strm')];
+      if (state.view === 'play302') tasks.push(api('/api/media-proxy/settings').catch(() => null));
+      const [strm, mediaProxy] = await Promise.all(tasks);
+      state.strm = strm;
+      if (state.view === 'play302' && mediaProxy) state.mediaProxy = mediaProxy;
     } catch (err) {
-      if (state.view === 'playback') {
+      if (state.view === 'playback' || state.view === 'play302') {
         $('#content').innerHTML = `<div class="card"><div class="empty">${esc(err.message)}</div></div>`;
       }
       return;
     }
     if (state.view === 'playback') renderPlayback();
+    else if (state.view === 'play302') renderPlay302();
     syncStrmTimer();
   }
 
@@ -3164,7 +3185,7 @@ function fmtSize(bytes) {
     const running = Boolean(state.strm && state.strm.state === 'running');
     if (running && !state.strmTimer) {
       state.strmTimer = setInterval(() => {
-        if (state.view !== 'playback') {
+        if (state.view !== 'playback' && state.view !== 'play302') {
           clearInterval(state.strmTimer);
           state.strmTimer = null;
           return;
@@ -3192,7 +3213,6 @@ function fmtSize(bytes) {
   function renderPlayback() {
     const st = state.strm || {};
     const s = st.settings || {};
-    const mode = s.mode || 'auto';
     const running = st.state === 'running';
     const secretTip = s.hasSecret ? '已有密钥（换一次会让所有播放地址失效）' : '还没有密钥（第一次生成时自动创建）';
     $('#content').innerHTML = `
@@ -3211,21 +3231,18 @@ function fmtSize(bytes) {
             <div class="hint">必须在数据共享盘或已授权的目录里；留空则不生成。</div>
           </div>
 
-          <div class="field">
-            <label>播放地址（只填本机 IP 即可）</label>
-            <input id="strmBase" value="${esc(s.baseUrl || '')}" placeholder="192.168.1.10" />
-            <div class="hint">只填本机 IP，自动补成 <code>http://IP:8099</code>（应用自己的端口，播放端要能访问到）。也可以填完整地址，例如 <code>http://192.168.1.10:5666/app/115drive</code>。</div>
-            <div class="hint" id="strmBasePreview"></div>
+          <div class="banner" style="margin-bottom:12px;background:#eef4ff;border:1px solid #dbe7ff">
+            播放方式已经拆到独立页面：302 直连、严格模式、代理回退都在
+            <a class="link" href="?view=play302" data-go="play302">「302 播放」</a> 里配置。这里只负责生成文件。
           </div>
 
           <div class="field">
-            <label>播放模式</label>
-            <select id="strmMode">
-              <option value="auto" ${mode === 'auto' ? 'selected' : ''}>自动（推荐：能 302 就 302，不能就代理）</option>
-              <option value="redirect" ${mode === 'redirect' ? 'selected' : ''}>只要 302（直链必须能被播放器匿名访问）</option>
-              <option value="proxy" ${mode === 'proxy' ? 'selected' : ''}>代理（NAS 中转，兼容性最好）</option>
-            </select>
-            <div class="hint">自动：每次播放先探测这条直链能不能被播放器匿名取到——能就 302 让播放器直连（省 NAS 带宽），不能就自动代理回源。强制 302 时如果 CDN 要 Cookie，Emby 那边会 403；强制代理最稳但所有流量都过 NAS。</div>
+            <label>播放地址（在「302 播放」页修改）</label>
+            <div class="row" style="gap:8px">
+              <input id="strmBase" value="${esc(s.baseUrl || '')}" readonly style="flex:1" />
+              <a class="btn" href="?view=play302" data-go="play302">去修改</a>
+            </div>
+            <div class="hint">生成时会把 <code>/p/&lt;文件id&gt;?sig=…&amp;exp=…</code> 拼到这个前缀后面；播放地址只影响之后新生成的 STRM。</div>
           </div>
 
           <div class="row" style="gap:12px;flex-wrap:wrap">
@@ -3286,22 +3303,6 @@ function fmtSize(bytes) {
             <div class="stat"><div class="stat-k">上次运行</div><div class="stat-v small">${st.lastRunAt ? esc(fmtDateTime(st.lastRunAt)) : '还没生成过'}${st.lastMode === 'full' ? '（全量）' : st.lastMode === 'incremental' ? '（增量）' : ''}</div></div>
             <div class="stat"><div class="stat-k">下次增量</div><div class="stat-v small">${st.schedule && st.schedule.enabled ? esc(fmtDateTime(st.schedule.nextIncrementalAt)) : '已关闭自动同步'}</div></div>
             <div class="stat"><div class="stat-k">下次全量</div><div class="stat-v small">${st.schedule && st.schedule.enabled ? esc(fmtDateTime(st.schedule.nextFullAt)) : '—'}</div></div>
-            <div class="stat"><div class="stat-k">播放方式</div>
-            <div class="stat-v small">${(() => {
-              const ps = (state.strm && state.strm.playStats) || {};
-              const pm = (state.strm && state.strm.playMode) || 'auto';
-              return '302 ' + (ps.redirect || 0) + ' · 代理 ' + (ps.proxy || 0) + ' · 降级 ' + (ps.fallback || 0)
-                + ' · 重试 ' + (ps.retry || 0) + ' · 失败 ' + (ps.error || 0) + '（' + pm + '）';
-            })()}</div>
-            <div class="stat-s">${(() => {
-              const ps = (state.strm && state.strm.playStats) || {};
-              if (!ps.lastAt) return '还没有播放记录';
-              const at = new Date(ps.lastAt).toLocaleTimeString('zh-CN', { hour12: false });
-              const mode = ps.lastMode === 'redirect' ? '302' : ps.lastMode === 'proxy' ? '代理' : (ps.lastMode || '—');
-              return '最近一次：' + mode + ' · ' + at + (ps.lastError ? ' · ' + ps.lastError : '');
-            })()}</div>
-          </div>
-          <div class="stat"><div class="stat-k">播放地址前缀</div><div class="stat-v small mono">${esc((st.playUrl || '') + '/<文件id>?sig=…')}</div></div>
           </div>
           <div class="field" style="margin-top:12px">
             <label>进度</label>
@@ -3350,33 +3351,352 @@ function fmtSize(bytes) {
     const fullInput = $('#strmFullEvery');
     if (fullInput) fullInput.addEventListener('input', syncLabels);
 
-    // 播放地址：只填 IP 时自动补 http://IP:8099，下面实时显示最终会写进 strm 的前缀。
-    const baseInput = $('#strmBase');
-    const syncBase = () => {
-      const box = $('#strmBasePreview');
-      if (!box) return;
-      let raw = String((baseInput && baseInput.value) || '').trim();
-      if (!raw) {
-        box.textContent = `留空 = 自动用 http://${location.hostname || '本机IP'}:8099`;
-        return;
-      }
-      if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
-      let url;
-      try {
-        url = new URL(raw);
-      } catch {
-        box.textContent = '地址格式不对，填 IP 或完整地址';
-        return;
-      }
-      if (!url.port) url.port = '8099';
-      const pathPart = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
-      box.textContent = `将写入 ${url.protocol}//${url.host}${pathPart}/p/<文件id>?sig=…`;
-    };
-    if (baseInput) {
-      baseInput.addEventListener('input', syncBase);
-      syncBase();
-    }
     renderStrmLast();
+  }
+
+  // ------------------------------------------------------------ 302 播放
+
+  function play302FormValues() {
+    const checked = document.querySelector('input[name="play302Mode"]:checked');
+    return {
+      baseUrl: ($('#play302Base') || {}).value || '',
+      mode: (checked && checked.value) || 'auto',
+      probeEnabled: ($('#play302Probe') || {}).checked !== false,
+      probeTimeoutMs: Number(($('#play302ProbeTimeout') || {}).value),
+      linkCacheSeconds: Number(($('#play302Cache') || {}).value),
+      allowServerUaFallback: ($('#play302AllowFallback') || {}).checked !== false,
+    };
+  }
+
+  function updatePlay302ModeHint() {
+    const checked = document.querySelector('input[name="play302Mode"]:checked');
+    const mode = (checked && checked.value) || 'auto';
+    const hint = $('#play302ModeHint');
+    const allow = $('#play302AllowFallback');
+    if (allow) allow.disabled = mode === 'redirect';
+    if (hint) {
+      hint.textContent = mode === 'redirect'
+        ? '严格 302：探测失败或播放器 UA 换链失败直接返回 502，不降级代理。适合播放器直接请求 /p/ 的场景；Emby 通常由媒体服务器代请求，没有播放器 UA，建议用「自动回退代理」或下面的 Emby 媒体反代。'
+        : mode === 'auto'
+          ? '自动回退：优先 302；探测失败或播放器 UA 不可用时按下面的兜底设置走代理，兼容性最好。'
+          : '始终代理：所有流量都经过 NAS，兼容性最好，但会占用上行带宽。';
+    }
+  }
+
+  function play302StatsHtml(st) {
+    const ps = st.playStats || {};
+    const mps = st.mediaPlayStats || {};
+    // fallback 是 proxy 的子集（自动模式降级），不能再算一次，否则成功率被拉低。
+    const total = (Number(ps.redirect) || 0) + (Number(ps.proxy) || 0) + (Number(ps.error) || 0);
+    const rate = total ? Math.round(((Number(ps.redirect) || 0) / total) * 1000) / 10 : 0;
+    const mediaRedirect = Number(mps.redirect) || 0;
+    const mediaFallback = Number(mps.fallback) || 0;
+    const mediaError = Number(mps.error) || 0;
+    const last = [
+      Number(ps.lastAt) ? { at: Number(ps.lastAt), mode: ps.lastMode, error: ps.lastError || '' } : null,
+      Number(mps.lastAt) ? { at: Number(mps.lastAt), mode: 'media', error: mps.lastError || '' } : null,
+    ].filter(Boolean).sort((a, b) => b.at - a.at)[0];
+    const lastAt = last ? new Date(last.at).toLocaleString('zh-CN', { hour12: false }) : '';
+    const lastMode = !last ? '—'
+      : last.mode === 'media' ? (mps.lastMode === 'redirect' ? '媒体反代 302' : '媒体反代 回退')
+        : last.mode === 'redirect' ? '302' : last.mode === 'proxy' ? '代理' : (last.mode || '—');
+    const lastError = last && last.error
+      ? (last.mode === 'media' ? `媒体反代：${last.error}` : last.error)
+      : '';
+    return `
+      <div class="stat">
+        <div class="stat-k">直连 /p/ 成功率</div>
+        <div class="stat-v">${total ? rate + '%' : '—'}<span class="stat-s">${total ? '最近 ' + total + ' 次播放' : '还没有播放记录'}</span></div>
+      </div>
+      <div class="stat"><div class="stat-k">302 直连</div><div class="stat-v">${fmtCount(ps.redirect || 0)}<span class="stat-s">次</span></div></div>
+      <div class="stat"><div class="stat-k">媒体反代 302</div><div class="stat-v">${fmtCount(mediaRedirect)}<span class="stat-s">次 · 回退 ${fmtCount(mediaFallback)} 次${mediaError ? ' · 失败 ' + fmtCount(mediaError) + ' 次' : ''}</span></div>
+        <div class="stat-s">Emby ${fmtCount(((mps.targets || {}).emby || {}).redirect || 0)} 次</div></div>
+      <div class="stat"><div class="stat-k">代理</div><div class="stat-v">${fmtCount(ps.proxy || 0)}<span class="stat-s">次 · 自动降级 ${fmtCount(ps.fallback || 0)} 次</span></div></div>
+      <div class="stat"><div class="stat-k">重试 / 失败</div><div class="stat-v">${fmtCount(ps.retry || 0)} / ${fmtCount(ps.error || 0)}<span class="stat-s">直链 403 重换 / 播放失败</span></div></div>
+      <div class="stat"><div class="stat-k">最近一次</div><div class="stat-v small">${esc(lastMode)}${lastAt ? ' · ' + esc(lastAt) : ''}</div></div>
+      ${lastError ? `<div class="stat"><div class="stat-k">最近错误</div><div class="stat-v small" style="color:#c0392b">${esc(lastError)}</div></div>` : ''}`;
+  }
+
+  async function refreshPlay302Stats() {
+    if (state.view !== 'play302' || !$('#play302Stats')) {
+      if (state.play302Timer) {
+        clearInterval(state.play302Timer);
+        state.play302Timer = null;
+      }
+      return;
+    }
+    try {
+      const fresh = await api('/api/strm');
+      if (state.view !== 'play302') return;
+      state.strm = fresh;
+      const box = $('#play302Stats');
+      if (box) box.innerHTML = play302StatsHtml(fresh);
+    } catch {
+      // 统计刷新失败不影响页面，下一轮再试。
+    }
+  }
+
+  function syncPlay302StatsTimer() {
+    if (state.view === 'play302') {
+      if (!state.play302Timer) state.play302Timer = setInterval(refreshPlay302Stats, 3000);
+      return;
+    }
+    if (state.play302Timer) {
+      clearInterval(state.play302Timer);
+      state.play302Timer = null;
+    }
+  }
+
+  function renderPlay302() {
+    const st = state.strm || {};
+    const s = st.settings || {};
+    const mode = s.mode || 'auto';
+    const ps = st.playStats || {};
+    const playUrl = st.playUrl || '';
+    const mp = state.mediaProxy || {};
+    const mpBase = mp.playerUrl || (playUrl ? playUrl.replace(/\/p$/, '') : '');
+    const mpMainPort = Number(mp.mainPort) || 8099;
+    const mpStats = ((st.mediaPlayStats || {}).targets) || {};
+    const mpRows = [
+      { key: 'emby', label: 'Emby / Jellyfin' },
+    ].map((row) => ({ ...row, target: mp[row.key] || {}, stats: mpStats[row.key] || {}, error: ((mp.status || {}).errors || {})[row.key] || '' }));
+    const mpEnabledCount = mpRows.filter((row) => row.target.enabled).length;
+    $('#content').innerHTML = `
+      <div class="strm-grid">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;align-items:flex-start">
+            <div>
+              <h3 style="margin-bottom:4px">302 播放</h3>
+              <div class="muted small">只负责把 <code>/p/&lt;文件id&gt;</code> 换成 115 直链并 302 给播放器；不生成 STRM，也不会在严格 302 失败时偷偷降级代理。</div>
+            </div>
+            <span class="tag ${mode === 'redirect' ? 'warn' : mode === 'auto' ? 'ok' : 'plain'}">${mode === 'redirect' ? '严格 302' : mode === 'auto' ? '自动回退' : '始终代理'}</span>
+          </div>
+
+          <div class="field" style="margin-top:16px">
+            <label>播放地址（写入 STRM 的前缀）</label>
+            <input id="play302Base" value="${esc(s.baseUrl || '')}" placeholder="192.168.1.10 或 http://192.168.1.10:8099" />
+            <div class="hint">只填 IP 会自动补 <code>http://IP:8099</code>。改这里会触发一次增量重写，让已生成的 STRM 用上新地址。</div>
+            <div class="hint mono" id="play302BasePreview">${esc(playUrl ? playUrl + '/<文件id>?sig=…' : '还没设置播放地址')}</div>
+          </div>
+
+          <div class="field">
+            <label>失败策略</label>
+            <div class="strm-modes">
+              <label class="strm-mode ${mode === 'redirect' ? 'active' : ''}">
+                <input type="radio" name="play302Mode" value="redirect" ${mode === 'redirect' ? 'checked' : ''} />
+                <b>严格 302</b>
+                <span>失败返回 502，播放器看到错误；不降级。</span>
+              </label>
+              <label class="strm-mode ${mode === 'auto' ? 'active' : ''}">
+                <input type="radio" name="play302Mode" value="auto" ${mode === 'auto' ? 'checked' : ''} />
+                <b>自动回退代理</b>
+                <span>302 不可用时 NAS 中转播放，会产生降级。</span>
+              </label>
+              <label class="strm-mode ${mode === 'proxy' ? 'active' : ''}">
+                <input type="radio" name="play302Mode" value="proxy" ${mode === 'proxy' ? 'checked' : ''} />
+                <b>始终代理</b>
+                <span>不 302，所有流量走 NAS，最稳但占带宽。</span>
+              </label>
+            </div>
+            <div class="hint" id="play302ModeHint"></div>
+          </div>
+
+          <div class="field">
+            <label>
+              <input type="checkbox" id="play302Probe" ${s.probeEnabled === false ? '' : 'checked'} style="width:auto;margin-right:6px" />
+              匿名探测 CDN 直链（推荐）
+            </label>
+            <div class="hint">换链后先用播放器 UA 匿名请求一次，确认 CDN 不要 Cookie 再 302；关闭后直接 302，403 风险由客户端承担。</div>
+          </div>
+
+          <div class="row" style="gap:12px;flex-wrap:wrap">
+            <div class="field" style="flex:1;min-width:160px">
+              <label>探测超时（毫秒）</label>
+              <input id="play302ProbeTimeout" type="number" min="1000" max="15000" step="500" value="${Number(s.probeTimeoutMs) || 4000}" />
+            </div>
+            <div class="field" style="flex:1;min-width:160px">
+              <label>换链缓存（秒）</label>
+              <input id="play302Cache" type="number" min="10" max="600" value="${Number(s.linkCacheSeconds) || 120}" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label>
+              <input type="checkbox" id="play302AllowFallback" ${s.allowServerUaFallback === false ? '' : 'checked'} style="width:auto;margin-right:6px" />
+              播放器 UA 不可用时，允许服务端 UA 兜底（仅自动模式）
+            </label>
+            <div class="hint">关闭后更严格：播放器 UA 换链失败直接报错，避免“看起来成功、播放器却 403”的假 302。</div>
+          </div>
+
+          <div class="row" style="gap:8px;flex-wrap:wrap;margin-top:6px">
+            <button class="btn primary" id="play302Save">保存设置</button>
+            <a class="btn" href="?view=playback" data-go="playback">去 STRM 媒体库</a>
+          </div>
+          <div class="hint" style="margin-top:8px">播放策略修改即时生效，不需要重建 STRM；只有播放地址变化才会自动重写文件。</div>
+        </div>
+
+        <div class="card">
+          <h3>状态</h3>
+          <div class="stat-list" id="play302Stats">${play302StatsHtml(st)}</div>
+          <div class="stat"><div class="stat-k">服务信息</div>
+            <div class="stat-v small mono">${esc(playUrl || '播放地址未设置')}</div>
+            <div class="stat-s">模式 ${esc(mode)} · 探测 ${Number(s.probeTimeoutMs) || 4000}ms · 缓存 ${Number(s.linkCacheSeconds) || 120}s</div>
+          </div>
+          <div class="field" style="margin-top:12px">
+            <label>播放链路</label>
+            <div class="muted small" style="line-height:1.8">
+              STRM 文件 → <code>GET /p/&lt;文件id&gt;</code> → 校验签名 → 用播放器 UA 换链 → 匿名探测 → 302 Location<br />
+              严格模式在任意一步失败都会返回 502，不会自动走代理。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:14px">
+        <div class="row" style="justify-content:space-between;align-items:flex-start">
+          <div>
+            <h3 style="margin-bottom:4px">媒体服务器 302 反代（Emby / Jellyfin）</h3>
+            <div class="muted small">把 Emby / Jellyfin 播放器的服务器地址指向 NAS 的 8099 端口，由本应用转发给上游，
+              并在“播放器 → 媒体服务器”这一层用播放器 UA 换链。飞牛影音客户端直接请求 <code>/p/</code> 播放，不需要这一层。</div>
+          </div>
+          <span class="tag ${mpEnabledCount ? 'ok' : 'plain'}">${mpEnabledCount ? mpEnabledCount + ' 个已启用' : '未启用'}</span>
+        </div>
+        ${mp.available === false ? '<div class="banner warn" style="margin-top:12px">端口模式已关闭，且没有可用的独立端口；媒体反代不可用。</div>' : ''}
+        <div class="mp-targets single">
+          ${mpRows
+            .map(
+              (row) => `<div class="mp-target ${row.target.enabled ? 'on' : ''}">
+                <div class="row" style="justify-content:space-between;align-items:center">
+                  <label class="mp-check">
+                    <input type="checkbox" id="mp-${row.key}-enabled" ${row.target.enabled ? 'checked' : ''} />
+                    ${esc(row.label)}
+                  </label>
+                  <span class="tag ${row.target.enabled ? 'ok' : 'plain'}">${row.target.enabled ? '已启用' : '未启用'}</span>
+                </div>
+                <div class="row" style="gap:12px;flex-wrap:wrap;margin-top:10px">
+                  <div class="field" style="flex:1;min-width:220px;margin:0">
+                    <label>上游地址</label>
+                    <input id="mp-${row.key}-upstream" value="${esc(row.target.upstream || '')}" placeholder="http://127.0.0.1:8096" />
+                  </div>
+                  <div class="field" style="flex:0 0 120px;margin:0">
+                    <label>监听端口</label>
+                    <input id="mp-${row.key}-port" type="number" min="1024" max="65535" value="${Number(row.target.port) || mpMainPort}" />
+                  </div>
+                </div>
+                <div class="hint">播放器地址：<code>${esc(row.target.playerUrl || (mpBase ? mpBase.replace(/:\d+$/, '') + ':' + (row.target.port || mpMainPort) : '-'))}</code>
+                  ${Number(row.target.port) === mpMainPort ? '（复用 8099 主端口）' : '（独立端口）'}</div>
+                <div class="hint">${row.target.enabled ? `302 ${fmtCount(row.stats.redirect || 0)} 次 · 回退 ${fmtCount(row.stats.fallback || 0)} 次` : '启用后播放器走这个端口，才能拿到播放器 UA。'}</div>
+                ${row.error ? `<div class="hint" style="color:#c0392b">${esc(row.error)}</div>` : ''}
+              </div>`,
+            )
+            .join('')}
+        </div>
+        <div class="banner" style="background:#eef4ff;border:1px solid #dbe7ff;margin:10px 0">
+          上游仍填原来的 Emby / Jellyfin 地址，播放器地址改成上面的 NAS 端口。飞牛影音走客户端直连，这里不再提供反代选项；
+          如果以后需要，它应使用独立端口，不能和 Emby 共用。
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn primary" id="mpSave">保存媒体反代设置</button>
+          <span class="muted small">${mpEnabledCount ? 'Emby 媒体反代已开启，保存后会重建监听' : '勾选 Emby 并填写上游后保存'}</span>
+        </div>
+      </div>`;
+
+    const save = $('#play302Save');
+    if (save) save.addEventListener('click', savePlay302Settings);
+    const mpSave = $('#mpSave');
+    if (mpSave) mpSave.addEventListener('click', saveMediaProxySettings);
+    document.querySelectorAll('.mp-target input[type="checkbox"]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const card = input.closest('.mp-target');
+        if (card) card.classList.toggle('on', input.checked);
+      });
+    });
+    document.querySelectorAll('input[name="play302Mode"]').forEach((input) => {
+      input.addEventListener('change', () => {
+        document.querySelectorAll('.strm-mode').forEach((card) => {
+          const radio = card.querySelector('input[name="play302Mode"]');
+          card.classList.toggle('active', Boolean(radio && radio.checked));
+        });
+        updatePlay302ModeHint();
+      });
+    });
+    const baseInput = $('#play302Base');
+    if (baseInput) {
+      baseInput.addEventListener('input', () => {
+        const box = $('#play302BasePreview');
+        if (!box) return;
+        let raw = String(baseInput.value || '').trim();
+        if (!raw) {
+          box.textContent = '还没设置播放地址';
+          return;
+        }
+        if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
+        try {
+          const url = new URL(raw);
+          if (!url.port) url.port = '8099';
+          const pathPart = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
+          box.textContent = `${url.protocol}//${url.host}${pathPart}/<文件id>?sig=…`;
+        } catch {
+          box.textContent = '地址格式不对，填 IP 或完整地址';
+        }
+      });
+    }
+    updatePlay302ModeHint();
+    syncPlay302StatsTimer();
+  }
+
+  async function savePlay302Settings() {
+    const values = play302FormValues();
+    if (values.probeTimeoutMs < 1000 || values.probeTimeoutMs > 15000) return toast('探测超时要在 1000–15000 毫秒之间', 'error');
+    if (values.linkCacheSeconds < 10 || values.linkCacheSeconds > 600) return toast('换链缓存要在 10–600 秒之间', 'error');
+    try {
+      const saved = await api('/api/strm/settings', { method: 'POST', body: values });
+      toast(saved && saved.regenerating ? '已保存，正在按新地址重写 STRM' : '已保存，播放策略立即生效');
+      await loadStrm();
+      if (saved && saved.regenerating) syncStrmTimer();
+    } catch (err) {
+      toast(`保存失败：${err.message}`, 'error');
+    }
+  }
+
+  function mediaProxyFormValues() {
+    return {
+      emby: {
+        enabled: Boolean(($('#mp-emby-enabled') || {}).checked),
+        upstream: ((($('#mp-emby-upstream') || {}).value) || '').trim(),
+        port: Number(($('#mp-emby-port') || {}).value),
+      },
+      // 2.2.1 起页面不再提供飞牛影音反代；保存时显式关闭旧版本留下的配置。
+      fntv: { enabled: false, upstream: '' },
+    };
+  }
+
+  async function saveMediaProxySettings() {
+    const values = mediaProxyFormValues();
+    const emby = values.emby;
+    if (emby.enabled) {
+      if (!emby.upstream) return toast('启用 Emby 反代前先填上游媒体服务器地址', 'error');
+      if (!/^https?:\/\//i.test(emby.upstream)) return toast('Emby 的上游地址要填 http:// 或 https:// 开头的完整地址', 'error');
+      if (!Number.isInteger(emby.port) || emby.port < 1024 || emby.port > 65535) {
+        return toast('Emby 的监听端口要在 1024–65535 之间', 'error');
+      }
+    }
+    try {
+      const saved = await api('/api/media-proxy/settings', { method: 'POST', body: values });
+      state.mediaProxy = saved;
+      const errors = Object.values((saved.status || {}).errors || {}).filter(Boolean);
+      toast(
+        errors.length
+          ? `设置已保存，但端口监听失败：${errors[0]}`
+          : emby.enabled
+            ? 'Emby 媒体反代已开启，保存后按播放器地址访问'
+            : 'Emby 媒体反代已关闭',
+        errors.length ? 'error' : 'ok',
+      );
+      await loadStrm();
+    } catch (err) {
+      toast(`保存失败：${err.message}`, 'error');
+    }
   }
 
   function renderStrmLast() {
@@ -3397,8 +3717,6 @@ function fmtSize(bytes) {
   function strmFormValues() {
     return {
       dir: ($('#strmDir') || {}).value || '',
-      baseUrl: ($('#strmBase') || {}).value || '',
-      mode: ($('#strmMode') || {}).value || 'auto',
       concurrency: Number(($('#strmConc') || {}).value),
       minSizeMB: Number(($('#strmMinMB') || {}).value),
       extensions: (($('#strmExts') || {}).value || '').trim(),
@@ -3443,14 +3761,14 @@ function fmtSize(bytes) {
   }
 
   async function previewStrm() {
-    const values = strmFormValues();
     const button = $('#strmPreview');
     if (button) {
       button.disabled = true;
       button.textContent = '计算中…';
     }
     try {
-      const plan = await api('/api/strm/preview', { method: 'POST', body: { baseUrl: values.baseUrl } });
+      const baseUrl = (state.strm && state.strm.settings && state.strm.settings.baseUrl) || '';
+      const plan = await api('/api/strm/preview', { method: 'POST', body: { baseUrl } });
       const stats = plan.stats || {};
       const items = plan.items || [];
       openModal(`
@@ -3482,9 +3800,9 @@ function fmtSize(bytes) {
   }
 
   async function startStrm(dryRun, mode = 'incremental') {
-    const values = strmFormValues();
+    const baseUrl = (state.strm && state.strm.settings && state.strm.settings.baseUrl) || '';
     try {
-      await api('/api/strm/scan', { method: 'POST', body: { dryRun: Boolean(dryRun), baseUrl: values.baseUrl, mode } });
+      await api('/api/strm/scan', { method: 'POST', body: { dryRun: Boolean(dryRun), baseUrl, mode } });
       toast(dryRun ? '试运行完成（没有写文件）' : '已开始增量生成，可以离开这个页面');
       await loadStrm();
     } catch (err) {
@@ -4133,6 +4451,7 @@ function fmtSize(bytes) {
     else if (state.view === 'share') renderShare();
     else if (state.view === 'junk') renderJunk();
     else if (state.view === 'playback') renderPlayback();
+    else if (state.view === 'play302') renderPlay302();
     else if (state.view === 'sync') renderSync();
     else if (state.view === 'settings') renderSettings();
     $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.view === state.view));
@@ -4502,6 +4821,14 @@ function fmtSize(bytes) {
       gotoView(btn.dataset.view);
     });
 
+    // 页面内的“去 302 播放 / 去 STRM 媒体库”入口，不整页刷新。
+    $('#content').addEventListener('click', (e) => {
+      const go = e.target.closest('[data-go]');
+      if (!go) return;
+      e.preventDefault();
+      gotoView(go.dataset.go);
+    });
+
     // 首页卡片上的快捷入口
     $('#content').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-home]');
@@ -4738,7 +5065,7 @@ function fmtSize(bytes) {
     const doSearchInput = () => doSearch($('#searchInput').value.trim());
     $('#searchBtn').addEventListener('click', doSearchInput);
     $('#searchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearchInput(); });
-    $('#refreshBtn').addEventListener('click', refreshCurrent);
+    $('#refreshBtn').addEventListener('click', refreshView);
 
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;

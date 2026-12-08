@@ -11,7 +11,7 @@ const { makeRouter, createHandler } = require('../lib/routes');
 const { sign, sigExpiry } = require('../lib/strm');
 
 const FILES = {
-  42: { id: '42', name: 'a.mkv', isDir: false, pickCode: 'pc42' },
+  42: { id: '42', name: 'a.mkv', isDir: false, pickCode: 'pc42', size: 1024 * 1024 },
   1: { id: '1', name: '电影', isDir: true, pickCode: 'pcdir' },
   nopick: { id: 'nopick', name: 'b.mkv', isDir: false, pickCode: '' },
 };
@@ -175,6 +175,11 @@ function fakeCtx(options = {}) {
         excludes: [],
         hasSecret: true,
       };
+    },
+    applyMediaProxySettings: async (patch, opts) => {
+      state.mediaProxyCalls = state.mediaProxyCalls || [];
+      state.mediaProxyCalls.push({ patch, opts });
+      return { ...patch, available: true, port: 8099 };
     },
     strm: {
       status: () => ({ state: 'idle', total: 3 }),
@@ -412,6 +417,17 @@ function get(base, p, options = {}) {
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
     });
     req.on('error', reject);
+  });
+}
+
+function head(base, p, options = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(base + p, { method: 'HEAD', headers: options.headers || {} }, (res) => {
+      res.resume();
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+    });
+    req.on('error', reject);
+    req.end();
   });
 }
 
@@ -1157,8 +1173,25 @@ test('STRM 播放：自动模式探测到直链可匿名访问 → 302 跳转（
   });
 });
 
-test('STRM 播放：302 模式探测失败也要回退代理，不能盲跳', async () => {
-  const payload = Buffer.from('redirect-fallback-bytes');
+test('STRM 播放：严格 302 探测失败直接 502，不降级代理', async () => {
+  const cdn = await fakeCdn(Buffer.from('should-not-proxy-bytes'));
+  await withServer(async (base) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`, {
+      headers: { 'user-agent': 'Emby/4.8.0.0' },
+    });
+    assert.equal(res.status, 502);
+    assert.match(res.body, /严格 302/);
+    assert.equal(res.headers['x-115drive-play-mode'], 'redirect');
+    assert.equal(cdn.seen.length, 0, '严格模式失败后不应再请求 CDN 代理');
+  }, { cdn: cdn.base, strmMode: 'redirect', probeRedirect: false });
+  await cdn.close();
+});
+
+test('STRM 播放：自动模式探测失败仍然回退代理', async () => {
+  const payload = Buffer.from('auto-fallback-bytes');
   const cdn = await fakeCdn(payload);
   await withServer(async (base) => {
     const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
@@ -1169,8 +1202,38 @@ test('STRM 播放：302 模式探测失败也要回退代理，不能盲跳', as
     });
     assert.equal(res.status, 200);
     assert.equal(res.body, payload.toString());
-  }, { cdn: cdn.base, strmMode: 'redirect', probeRedirect: false });
+  }, { cdn: cdn.base, strmMode: 'auto', probeRedirect: false });
   await cdn.close();
+});
+
+test('STRM 播放：严格 302 没有播放器 UA 时 GET 502，但 HEAD 探活仍返回 200', async () => {
+  await withServer(async (base) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const url = `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`;
+    // Emby / 飞牛影音会先用没有 UA 的 HEAD 取文件大小；这一步不能打死，
+    // 否则播放器认为文件不存在，压根不会发 GET 流。
+    const probe = await head(base, url);
+    assert.equal(probe.status, 200);
+    assert.ok(Number(probe.headers['content-length']) > 0);
+    // 真正 GET 流时严格模式才要求播放器自己的 UA。
+    const res = await get(base, url);
+    assert.equal(res.status, 502);
+    assert.match(res.body, /User-Agent/);
+  }, { strmMode: 'redirect' });
+});
+
+test('STRM 播放：HEAD 换链失败也返回空 200，避免媒体服务器探活被 502 打死', async () => {
+  await withServer(async (base) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const probe = await head(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`);
+    assert.equal(probe.status, 200);
+    assert.equal(probe.headers['accept-ranges'], 'bytes');
+    assert.equal(probe.headers['content-length'], undefined);
+  }, { strmMode: 'redirect', linkBroken: true });
 });
 
 test('STRM 播放：不同播放器 UA 不能共用换链缓存', async () => {
@@ -1270,6 +1333,36 @@ test('STRM 设置：改访问地址会自动触发一次增量重写（regenerat
   });
 });
 
+test('STRM 设置：302 页只保存播放字段，不会把生成字段清空', async () => {
+  await withServer(async (base, state) => {
+    const res = await postJson(base, '/api/strm/settings', {
+      mode: 'redirect',
+      probeEnabled: false,
+      probeTimeoutMs: 6000,
+      linkCacheSeconds: 60,
+      allowServerUaFallback: false,
+    });
+    assert.equal(res.status, 200);
+    const patch = state.strmSettingsCalls.at(-1).patch;
+    assert.equal(patch.mode, 'redirect');
+    assert.equal(patch.probeEnabled, false);
+    assert.equal(patch.probeTimeoutMs, 6000);
+    assert.equal(patch.linkCacheSeconds, 60);
+    assert.equal(patch.allowServerUaFallback, false);
+    assert.equal(patch.dir, undefined, '没提交的生成字段不应被当成清空');
+    assert.equal(patch.concurrency, undefined);
+  });
+});
+
+test('STRM 设置：auto 模式回显保持 auto，不归一成 proxy', async () => {
+  await withServer(async (base) => {
+    const res = await get(base, '/api/strm');
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.body);
+    assert.equal(body.settings.mode, 'auto');
+  }, { strmMode: 'auto' });
+});
+
 test('STRM 设置：地址没变就不重写', async () => {
   await withServer(async (base, state) => {
     const res = await postJson(base, '/api/strm/settings', { baseUrl: 'http://old.local/app/115drive' });
@@ -1277,6 +1370,28 @@ test('STRM 设置：地址没变就不重写', async () => {
     const body = JSON.parse(res.body);
     assert.equal(body.regenerating, false);
     assert.equal(state.strmScans.length, 0);
+  });
+});
+
+test('媒体反代设置：GET 默认关闭，POST 可同时保存两个目标', async () => {
+  await withServer(async (base, state) => {
+    const got = await get(base, '/api/media-proxy/settings');
+    assert.equal(got.status, 200);
+    const defaults = JSON.parse(got.body);
+    assert.equal(defaults.enabled, false);
+    assert.equal(defaults.emby.enabled, false);
+    assert.equal(defaults.fntv.enabled, false);
+    assert.equal(defaults.available, true);
+
+    const saved = await postJson(base, '/api/media-proxy/settings', {
+      emby: { enabled: true, upstream: 'http://127.0.0.1:8096', port: 8099 },
+      fntv: { enabled: true, upstream: 'http://127.0.0.1:8005', port: 8098 },
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(state.mediaProxyCalls.at(-1).patch, {
+      emby: { enabled: true, upstream: 'http://127.0.0.1:8096', port: 8099 },
+      fntv: { enabled: true, upstream: 'http://127.0.0.1:8005', port: 8098 },
+    });
   });
 });
 

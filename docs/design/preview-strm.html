@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>STRM 媒体库 · 设计预览</title>
+<link rel="stylesheet" href="../../web/style.css" />
+<link rel="stylesheet" href="preview.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">115</div>
+      <div>
+        <div class="brand-title">115 网盘助手</div>
+        <div class="brand-sub">林小满</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button><span class="ico">🏠</span>首页</button>
+      <button><span class="ico">📁</span>我的文件</button>
+      <button><span class="ico">⬇️</span>离线下载</button>
+      <button><span class="ico">💾</span>下载任务 <span class="badge">3</span></button>
+      <button class="active"><span class="ico">🎬</span>STRM 媒体库</button>
+      <button><span class="ico">▶️</span>302 播放</button>
+      <button><span class="ico">🔗</span>分享链接</button>
+      <button><span class="ico">🧹</span>垃圾清理</button>
+      <button><span class="ico">🔄</span>目录同步</button>
+      <button><span class="ico">⚙️</span>设置</button>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div class="crumbs"><span>STRM 媒体库</span></div>
+      <div class="spacer"></div>
+      <div class="search">
+        <input type="search" placeholder="搜索文件…" />
+        <button class="btn">搜索</button>
+      </div>
+      <button class="btn ghost" title="刷新">⟳</button>
+    </div>
+
+    <div class="content">
+      <div class="page-head">
+        <div>
+          <div class="page-title">STRM 媒体库 <span class="tag plain">只生成文件</span></div>
+          <div class="page-sub">把索引里的视频写成 <span class="mono">.strm</span> 文件，Emby / Jellyfin / Infuse 扫描这个目录即可。这里不再决定“怎么播”，播放策略在「302 播放」页单独设置。</div>
+        </div>
+        <div class="page-actions">
+          <button class="btn">预览变更</button>
+          <button class="btn primary">增量生成</button>
+        </div>
+      </div>
+
+      <div class="banner info">
+        <span>播放方式已经拆到独立页面：302 直连、严格模式、代理回退都在「302 播放」里配置。</span>
+        <button class="btn small">去 302 播放 →</button>
+      </div>
+
+      <div class="split">
+        <div class="stack">
+          <div class="card">
+            <div class="card-title-row">
+              <h3>生成设置</h3>
+              <span class="tag ok">索引已建立</span>
+            </div>
+
+            <div class="field">
+              <label>输出目录</label>
+              <div class="row" style="gap:8px">
+                <input value="/vol1/1000/影视/STRM" style="flex:1" />
+                <button class="btn">选择文件夹</button>
+              </div>
+              <div class="hint">必须在数据共享盘或已授权的目录里；留空则不生成。</div>
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label>播放地址（只读，在「302 播放」里修改）</label>
+              <input value="http://192.168.1.20:8099" readonly />
+              <div class="hint">生成时会把 <span class="mono">/p/&lt;文件id&gt;?sig=…&amp;exp=…</span> 拼到这个前缀后面。播放地址只影响之后新生成的 STRM。</div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">
+              <div class="field">
+                <label>同时处理文件数</label>
+                <input type="number" value="3" />
+              </div>
+              <div class="field">
+                <label>最小体积（MB，0 不限）</label>
+                <input type="number" value="200" />
+              </div>
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label>视频扩展名（留空用内置列表）</label>
+              <input value="mkv,mp4,ts,m2ts" />
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label>排除词（文件名里含这些就不生成）</label>
+              <input value="sample,trailer,预告" />
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label class="inline-check">
+                <input type="checkbox" checked />
+                <span><b>自动同步</b><span>每 30 分钟增量，每 24 小时全量。增量只比本地索引；全量会清理网盘上已删除文件对应的 STRM。</span></span>
+              </label>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">
+              <div class="field"><label>增量间隔（分钟）</label><input type="number" value="30" /></div>
+              <div class="field"><label>全量间隔（小时）</label><input type="number" value="24" /></div>
+            </div>
+
+            <div class="card-actions" style="margin-top:14px">
+              <button class="btn primary">保存设置</button>
+              <button class="btn">预览变更</button>
+              <button class="btn">增量生成</button>
+              <button class="btn">全量重建</button>
+              <button class="btn">更换密钥</button>
+            </div>
+            <div class="hint" style="margin-top:8px">「增量生成」只比本地索引、不请求 115；「全量重建」清空清单后重来。生成中按钮会禁用。</div>
+          </div>
+
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <h3>状态</h3>
+            <div class="stat-list">
+              <div class="stat"><div class="stat-k">已生成</div><div class="stat-v">1,286<span class="stat-s">个</span></div><div class="stat-s">最近一次 01:02（增量）</div></div>
+              <div class="stat"><div class="stat-k">上次运行</div><div class="stat-v small">12-06 01:02（增量）</div></div>
+              <div class="stat"><div class="stat-k">下次增量</div><div class="stat-v small">12-06 01:32</div></div>
+              <div class="stat"><div class="stat-k">下次全量</div><div class="stat-v small">12-07 00:24</div></div>
+            </div>
+            <div class="field" style="margin-top:12px">
+              <label>进度</label>
+              <div class="progress"><span style="width:100%"></span></div>
+              <div class="hint">100% · 1286/1286 个文件 · 新建 12</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>最近生成</h3>
+            <div class="strm-samples">
+              <div class="strm-sample"><span class="mono small">电影/山海之间.2026.2160p.HDR.strm</span><span class="btn small ghost">打开</span></div>
+              <div class="strm-sample"><span class="mono small">剧集/城市漫游.S01E03.1080p.strm</span><span class="btn small ghost">打开</span></div>
+              <div class="strm-sample"><span class="mono small">纪录片/蓝色星球.S01E01.strm</span><span class="btn small ghost">打开</span></div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

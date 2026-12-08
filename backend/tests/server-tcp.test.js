@@ -19,7 +19,7 @@ function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'drive-tcp-'));
 }
 
-function request(base, pathname, { method = 'GET', headers = {} } = {}) {
+function request(base, pathname, { method = 'GET', headers = {}, body = '' } = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request(new URL(pathname, base), { method, headers }, (res) => {
       const chunks = [];
@@ -27,16 +27,20 @@ function request(base, pathname, { method = 'GET', headers = {} } = {}) {
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
     });
     req.on('error', reject);
+    if (body) req.write(body);
     req.end();
   });
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function startServer(env) {
+async function startServer(env, storePatch) {
   const port = 20100 + Math.floor(Math.random() * 800);
   const base = `http://127.0.0.1:${port}`;
   const dataDir = tmpDir();
+  if (storePatch) {
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify(storePatch, null, 2));
+  }
   const child = spawn(process.execPath, [SERVER], {
     env: {
       ...process.env,
@@ -119,6 +123,75 @@ test('端口模式 full：没有令牌返回 401，带令牌才能访问管理 A
     assert.match(String(query.headers['set-cookie'] || ''), /drive_tcp_token=/);
   } finally {
     await stopServer(ctx);
+  }
+});
+
+test('端口模式 + 媒体反代：非公开路径转发给上游，/p/ 仍由本应用处理', async () => {
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(`upstream:${req.url}`);
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  // 媒体反代设置走登录态接口，这里直接把设置写进 store，再启动进程，模拟用户已保存。
+  const ctx = await startServer(
+    { DRIVE_TCP_MODE: 'full', DRIVE_TCP_TOKEN: TOKEN },
+    { mediaProxy: { enabled: true, type: 'emby', upstream: upstreamBase } },
+  );
+  try {
+    const forwarded = await request(ctx.base, '/emby/web/index.html');
+    assert.equal(forwarded.status, 200);
+    assert.equal(forwarded.body, 'upstream:/emby/web/index.html');
+
+    // 媒体反代开启后，/p/ 仍走本应用，不能被转发到 Emby。
+    const play = await request(ctx.base, '/p/123?sig=00');
+    assert.match(play.body, /播放地址无效|BAD_SIGNATURE/);
+    assert.doesNotMatch(play.body, /upstream:/);
+  } finally {
+    await stopServer(ctx);
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
+test('端口模式 + 媒体反代：Emby 目标可绑定独立端口', async () => {
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(`upstream:${req.url}`);
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const extraPort = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const ctx = await startServer(
+    { DRIVE_TCP_MODE: 'play' },
+    {
+      mediaProxy: {
+        // 2.2.1 起页面只保留 Emby；旧 fntv 目标启动时会被强制关闭，这里验证 Emby 独立监听。
+        emby: { enabled: true, upstream: upstreamBase, port: extraPort },
+        fntv: { enabled: false, upstream: '', port: 8098 },
+      },
+    },
+  );
+  try {
+    let forwarded = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      try {
+        forwarded = await request(`http://127.0.0.1:${extraPort}`, '/hello');
+        break;
+      } catch {
+        await sleep(100);
+      }
+    }
+    assert.ok(forwarded, `额外监听端口没有起来：${ctx.logs()}`);
+    assert.equal(forwarded.status, 200);
+    assert.equal(forwarded.body, 'upstream:/hello');
+  } finally {
+    await stopServer(ctx);
+    await new Promise((resolve) => upstream.close(resolve));
   }
 });
 

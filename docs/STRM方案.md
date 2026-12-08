@@ -24,7 +24,7 @@ QMediaSync（`.ref/qmediasync/`）并不是把 115 直链写进 strm，而是：
 
 **最终实现是 C 的加强版**：默认 `auto`，用**播放器自己的 UA** 换链并探测，能匿名取才 302，否则代理；302 失败不盲跳，代理遇到 403 还会重新换链重试一次。
 
-## 2. 播放端点设计（2.0.5 实际实现）
+## 2. 播放端点设计（2.2.0 实际实现）
 
 ```
 GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&exp=<到期秒>&v=2
@@ -32,14 +32,36 @@ GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&exp=<到期秒>&v=2
 
 - `sig = HMAC-SHA256(secret, 'strm:' + fileId + ':' + exp)` 前 32 位 hex；`exp` 按 90 天窗口取整到窗口末尾，抓不到 strm 的人无法伪造，旧链接最多 90 天后自然失效。设置页「更换密钥」会让所有链接立即失效，需要重建。
 - 校验：`exp` 缺失/非法/已过期，或 `sig` 不匹配 → 403 `BAD_SIGNATURE`；不再接受 1.6.3 的 `v=1` 旧签名。
-- 换链必须**用播放器请求的 User-Agent**：115 CDN 的直链签名绑定取链 UA（`f=1`），拿服务端 UA 换链再 302 给播放器会 403。播放器 UA 换链失败时退回服务端 UA，但只能走代理。
+- 换链必须**用播放器请求的 User-Agent**：115 CDN 的直链签名绑定取链 UA（`f=1`），拿服务端 UA 换链再 302 给播放器会 403。`auto` 模式播放器 UA 换链失败时可退回服务端 UA，但只能走代理；`redirect` 严格模式不允许这次回退。
 - 行为：
-  1. `resolvePlayLink(fileId, ua)` 换链；结果按「文件 + UA」缓存 120 秒并单飞；失败结果短缓存 30 秒，避免坏文件反复打 115。
-  2. `auto` / `redirect`：播放器 UA 换链成功后，用同一 UA 对直链做一次匿名 HEAD/Range 探测（默认 4 秒），能匿名取才 `302 Location: <原始直链>`；`redirect` 模式探测失败也回退代理，不盲跳。
-  3. 否则 `proxyStream`：带 `Cookie`（登录 + CDN Cookie）和换链 UA，透传 `Range` / `If-Range` / `If-None-Match`，回 206 与 `Content-Range`，并透出 `accept-ranges: bytes`。上游 403/410 时清缓存、强制重新换链、再代理一次（最多一次）。
+  1. `resolvePlayLink(fileId, ua)` 换链；结果按「文件 + UA」缓存（默认 120 秒，可在 302 页改）并单飞；失败结果短缓存 30 秒，避免坏文件反复打 115。
+  2. `auto`：播放器 UA 换链成功后，用同一 UA 对直链做一次匿名 HEAD/Range 探测（默认 4 秒），能匿名取才 `302 Location: <原始直链>`；探测失败回退代理，服务端 UA 兜底可关。
+  3. `redirect`（严格 302）：播放器没带 UA、播放器 UA 换链失败、探测失败，任一情况直接 502，不降级代理；只有换链成功且探测通过才 302。
+  4. `proxy`：始终走代理，不 302。
+  5. `proxyStream`：带 `Cookie`（登录 + CDN Cookie）和换链 UA，透传 `Range` / `If-Range` / `If-None-Match`，回 206 与 `Content-Range`，并透出 `accept-ranges: bytes`。上游 403/410 时清缓存、强制重新换链、再代理一次（最多一次）。
+- HEAD 探活：即使严格 302 也不要求播放器 UA；换链失败返回空 200（带 `Accept-Ranges`），避免 Emby/飞牛影音把探活失败当成文件不可播。
 - 并发：`strmSlots = Semaphore(config.strm.concurrency)`（1–8，默认 3），超过排队。
-- 统计：`playStats` 暴露 302 / 代理 / 降级 / 重试 / 失败 / 最近模式与错误，在设置页状态卡展示。
+- 统计：`playStats` 暴露 302 / 代理 / 降级 / 重试 / 失败 / 最近模式与错误，在「302 播放」页状态卡展示；媒体反代的 `mediaPlayStats` 单独统计 302 / 回退 / 失败 / 最近一次，并给出 `targets.emby`，页面每 3 秒自动刷新。
 - 可调项：`DRIVE_PLAY_PROBE_TIMEOUT_MS`、`DRIVE_PLAY_PROXY_TIMEOUT_MS`、`DRIVE_PLAY_SKIP_PROBE`、`DRIVE_PLAY_HEAD_302`（见 README）。
+
+### 2.1 媒体服务器反代（2.2.1 Emby / Jellyfin）
+
+`.strm` 里的 `/p/` 地址可能由 Emby / Jellyfin 的**媒体服务进程**请求，而不是播放器，这个进程不一定带播放器 UA；因此严格 302 在这种链路上会 502。媒体服务器反代把 302 提前到“播放器 → 媒体服务器”这一层：
+
+```
+播放器 → NAS:8099（本应用反代） → 上游 Emby / Jellyfin
+                 ↓ 命中 stream 请求
+        用播放器的 UA 换 115 直链 → 302
+```
+
+- 2.2.1 起产品只暴露 Emby / Jellyfin 一个目标：`config.mediaProxy.emby = {enabled,upstream,port}`，监听端口默认复用 8099。旧单目标 `{enabled,type,upstream}` 自动迁移到 `emby`；`fntv` 字段仅为旧配置兼容，页面不再提供，升级启动和保存设置时都会置为 disabled。
+- Emby：拦截 `/videos/<id>/(stream|original)`，从 query/header 取 `api_key`、`MediaSourceId`、播放器 UA；查上游 `/emby/Items?Fields=Path,MediaSources`，从 `MediaSource.Path` 识别本地 `.strm`、我们的 `/p/<fileId>`、115 `/d/<pickcode>`，换链后 302。
+- Emby PlaybackInfo 改写（2.1.2）：缓冲 `POST/GET /Items/<id>/PlaybackInfo` 的 JSON（gzip/br/deflate 解码，上限 2MB），对 strm 源设置 `SupportsDirectPlay=true`、`SupportsDirectStream=true`、`SupportsTranscoding=false`，删除 `TranscodingUrl` 等转码字段；`DirectStreamUrl` 改为 `/Videos/<id>/stream?MediaSourceId=…&Static=true&api_key=…`，**`Path` 保持 Emby 原来的值不动**（可能是本地 `.strm` 路径，也可能是 Emby 解析后的播放 URL）。如果改 `Path`，Emby 服务端会拿它自己 fetch，产生没有播放器 UA/token 的请求。改写时缓存原始 Path 与客户端 UA；stream 的 token 支持 `X-Emby-Token`、`X-MediaBrowser-Token`、`Authorization`、`X-Emby-Authorization`、`api_key`，丢 token/UA 时用缓存兜底。解析失败/超过上限时原样转发。
+- 飞牛影音不由本应用反代：客户端直接请求 `.strm` 里的 `/p/` URL，自己跟随 302 并保留播放器 UA。若飞牛影音服务端代请求导致 403，需要另做独立端口反代，不能和 Emby 共用入口。
+- 通用转发：流式请求/响应、Range/If-*、X-Forwarded-*、WebSocket `upgrade` 隧道、60 秒上游超时。
+- 任何失败（查不到 Path、没有 UA、换链失败、上游异常）都回退原样转发，不返回 5xx；不启用时 8099 行为不变。
+- 复用 8099 端口，不新增 `service_port`；`/p/`、`/api/status`、`/api/about` 仍由本应用处理，其余路径转发给上游。管理界面仍只走飞牛应用入口。
+- 限制：上游支持 http/https；需要 `DRIVE_TCP_MODE` 不是 `off`。
 
 ## 3. 生成器
 
@@ -88,14 +110,20 @@ GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&exp=<到期秒>&v=2
   - `GET /api/strm/preview` → 前 N 条「将生成/将删除」列表（UI 用）
 - 权限：输出目录必须在 `TRIM_DATA_SHARE_PATHS` / 已授权目录内（复用 `confine()`），否则 403。
 
-## 5. UI（设置页新增「STRM 媒体库」卡片）
+## 5. UI（侧边栏「STRM 媒体库」+「302 播放」两页）
 
-- 输出目录（用飞牛自带的目录选择器，已有 `pickUserDir`）
-- 过滤：扩展名、最小体积、排除关键词、包含目录
-- 播放模式：代理 / 302 / 自动
-- 播放并发与 host
-- 按钮：预览（dry-run）、开始、停止、全量重建、重新生成密钥
-- 进度：`已生成 / 新增 / 删除 / 跳过`，当前文件
+- **STRM 媒体库**：只负责生成文件
+  - 输出目录（用飞牛自带的目录选择器）
+  - 过滤：扩展名、最小体积、排除关键词、包含目录
+  - 播放地址只读，提示去「302 播放」页修改
+  - 按钮：预览（dry-run）、开始、停止、全量重建、重新生成密钥
+  - 进度：`已生成 / 新增 / 删除 / 跳过`，当前文件
+- **302 播放**：只负责播放链路
+  - 播放地址、失败策略（严格 302 / 自动回退代理 / 始终代理）
+  - 匿名探测开关、探测超时、换链缓存、服务端 UA 兜底
+  - 状态：成功率、302/代理/降级/重试/失败、最近一次与最近错误、服务信息
+  - 严格模式失败直接 502，不降级；自动模式才回退代理
+  - 底部「媒体服务器 302 反代（Emby / Jellyfin）」：启用开关、上游地址、监听端口、播放器应填地址与 302/回退次数；飞牛影音客户端直连，不提供反代选项
 
 ## 6. 里程碑
 
@@ -110,7 +138,8 @@ GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&exp=<到期秒>&v=2
 
 | 风险 | 对策 |
 | --- | --- |
-| 115 直链 403（Cookie/UA 绑定） | 用播放器 UA 换链；302 前匿名探测；探测/代理 403 都回退代理并重试一次 |
+| 115 直链 403（Cookie/UA 绑定） | 用播放器 UA 换链；302 前匿名探测；`auto` 探测/代理 403 回退代理并重试一次；`redirect` 严格模式直接 502 暴露问题；媒体服务器代请求没有 UA 时启用媒体反代 |
+| 媒体反代把外部请求转给媒体服务器 | 仅启用时转发；管理 API 不经过 8099；失败回退原样转发；WebSocket 独立隧道 |
 | NAS 带宽/CPU 被打满 | 播放并发默认 3、可降到 1；统计里能看到代理字节数 |
 | 大量小文件拖慢 SMB | 分批写入、稳定 mtime、避免重写；单目录文件数过多时提示用户分区 |
 | Emby 反复扫库 | 内容不变不重写；变更集中在增量末尾一次性落盘 |
@@ -121,8 +150,8 @@ GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&exp=<到期秒>&v=2
 ## 8. 测试计划
 
 - 单测：签名生成/校验、路径清洗、过滤规则、增量判定（内容一致不写）、清理 dry-run、`state.json` 往返、超长路径。
-- 集成：本地假 CDN（复用 `downloads.test.js` 的 `fakeCdn`）+ 假 api，验证 `/p/:id` 的 302/代理/Range/403。
-- 真机：Emby 添加媒体库 → 扫库 → 播放 → 拖进度 → 断点续播。
+- 集成：本地假 CDN（复用 `downloads.test.js` 的 `fakeCdn`）+ 假 api，验证 `/p/:id` 的 302/代理/Range/403；`mediaproxy.test.js` 用假 Emby 上游验证 302、回退、PlaybackInfo 改写和播放器 UA；`server-tcp.test.js` 验证 8099 转发、`/p/` 不被转发和端口隔离。
+- 真机：Emby 添加媒体库 → 扫库 → 播放 → 拖进度 → 断点续播；启用媒体反代后再验证一遍 302 是否生效。
 
 ## 9. 需要你确认的三件事
 

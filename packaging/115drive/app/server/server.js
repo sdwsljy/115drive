@@ -23,6 +23,7 @@ const { TransferStats } = require('./lib/stats');
 const { AccountPool } = require('./lib/accounts');
 const { TransferPipeline } = require('./lib/transfer');
 const { SyncManager } = require('./lib/sync');
+const { createMediaProxy } = require('./lib/mediaproxy');
 const fnos = require('./lib/fnos');
 const { makeRouter, createHandler } = require('./lib/routes');
 
@@ -43,7 +44,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '2.0.5',
+  version: '2.2.2',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -422,6 +423,12 @@ const DEFAULT_STRM_SETTINGS = Object.freeze({
   minSizeMB: 100,
   extensions: [],
   excludes: [],
+  // 302 播放策略：探测直链能否匿名访问；探测超时；换链缓存时长；
+  // 自动模式下播放器 UA 换链失败时是否允许退回服务端 UA 再代理。
+  probeEnabled: true,
+  probeTimeoutMs: 4000,
+  linkCacheSeconds: 120,
+  allowServerUaFallback: true,
   cids: [],
   secret: '',
   // 自动同步：每 30 分钟扫一次增量，每 24 小时做一次全量
@@ -442,7 +449,10 @@ function allowedStrmRoots(dir) {
 /** STRM 设置落盘并立即生效。 */
 async function applyStrmSettings(patch = {}, { persist = false } = {}) {
   const current = { ...DEFAULT_STRM_SETTINGS, ...(store.get('strmSettings') || {}), ...config.strm };
-  const next = { ...current, ...patch };
+  // 允许只提交部分字段（STRM 页只保存生成设置、302 页只保存播放设置），
+  // 不要把 undefined 当成“清空”覆盖掉已有值。
+  const changes = Object.fromEntries(Object.entries(patch || {}).filter(([, value]) => value !== undefined));
+  const next = { ...current, ...changes };
   const mode = ['auto', 'proxy', 'redirect'].includes(next.mode) ? next.mode : 'auto';
   const concurrency = Math.min(8, Math.max(1, Math.round(Number(next.concurrency) || 3)));
   const minSizeMB = Math.min(1024 * 100, Math.max(0, Math.round(Number(next.minSizeMB) || 0)));
@@ -474,6 +484,10 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
   const enabled = next.enabled !== false;
   const intervalMinutes = Math.min(1440, Math.max(5, Math.round(Number(next.intervalMinutes) || 30)));
   const fullIntervalHours = Math.min(168, Math.max(1, Math.round(Number(next.fullIntervalHours) || 24)));
+  const probeEnabled = next.probeEnabled !== false;
+  const probeTimeoutMs = Math.min(15000, Math.max(1000, Math.round(Number(next.probeTimeoutMs) || 4000)));
+  const linkCacheSeconds = Math.min(600, Math.max(10, Math.round(Number(next.linkCacheSeconds) || 120)));
+  const allowServerUaFallback = next.allowServerUaFallback !== false;
   config.strm = {
     dir,
     // 允许只填本机 IP：自动补 http:// 与 :8099，播放端直接访问应用端口。
@@ -483,6 +497,10 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
     minSizeMB,
     extensions,
     excludes,
+    probeEnabled,
+    probeTimeoutMs,
+    linkCacheSeconds,
+    allowServerUaFallback,
     cids: Array.isArray(next.cids) ? next.cids.map(String) : [],
     secret,
     enabled,
@@ -500,6 +518,10 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
         minSizeMB: config.strm.minSizeMB,
         extensions: config.strm.extensions,
         excludes: config.strm.excludes,
+        probeEnabled: config.strm.probeEnabled,
+        probeTimeoutMs: config.strm.probeTimeoutMs,
+        linkCacheSeconds: config.strm.linkCacheSeconds,
+        allowServerUaFallback: config.strm.allowServerUaFallback,
         cids: config.strm.cids,
         secret: config.strm.secret,
         enabled: config.strm.enabled,
@@ -509,6 +531,147 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
     });
   }
   return { ...config.strm, secret: undefined, hasSecret: Boolean(config.strm.secret) };
+}
+
+/**
+ * 媒体服务器 302 反代（可选）：把播放器指向 NAS 端口，302 必须发生在这一层才能拿到播放器 UA。
+ * Emby 和飞牛影音的播放路径、WebSocket 路径高度重叠，同一个端口无法可靠区分，
+ * 所以每个目标独立端口；其中一个可以复用 8099 主端口（应用管理接口仍只走网关）。
+ */
+const MEDIA_PROXY_TARGETS = ['emby', 'fntv'];
+const MEDIA_PROXY_NAMES = { emby: 'Emby / Jellyfin', fntv: '飞牛影音' };
+
+function mediaProxyMainPort() {
+  return Number(config.port) || 8099;
+}
+
+function normalizeProxyPort(value, fallback) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return fallback;
+  return port;
+}
+
+function normalizeProxyTarget(raw, fallbackPort) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: source.enabled === true,
+    upstream: String(source.upstream || '').trim().replace(/\/+$/, ''),
+    port: normalizeProxyPort(source.port, fallbackPort),
+  };
+}
+
+function defaultMediaProxySettings() {
+  const main = mediaProxyMainPort();
+  const extra = main === 8098 ? 8097 : 8098;
+  return {
+    emby: { enabled: false, upstream: '', port: main },
+    fntv: { enabled: false, upstream: '', port: extra },
+  };
+}
+
+/** 兼容 2.1.x 的 { enabled, type, upstream } 单目标配置。 */
+function normalizeMediaProxySettings(raw) {
+  const defaults = defaultMediaProxySettings();
+  const source = raw && typeof raw === 'object' ? raw : {};
+  if (source.emby || source.fntv) {
+    return {
+      emby: normalizeProxyTarget(source.emby, defaults.emby.port),
+      fntv: normalizeProxyTarget(source.fntv, defaults.fntv.port),
+    };
+  }
+  const type = source.type === 'fntv' ? 'fntv' : 'emby';
+  const other = type === 'emby' ? 'fntv' : 'emby';
+  const migrated = normalizeProxyTarget(
+    { enabled: source.enabled, upstream: source.upstream, port: source.port },
+    mediaProxyMainPort(),
+  );
+  return {
+    ...defaults,
+    [type]: migrated,
+    [other]: { ...defaults[other], enabled: false, upstream: '' },
+  };
+}
+
+function cleanProxyUpstream(value) {
+  let upstream = String(value || '').trim().replace(/\/+$/, '');
+  if (!upstream) return '';
+  let parsed;
+  try {
+    parsed = new URL(upstream);
+  } catch {
+    throw Object.assign(new Error('上游地址必须是 http(s):// 开头的完整地址'), { status: 400, code: 'BAD_UPSTREAM' });
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw Object.assign(new Error('上游地址只支持 http 或 https'), { status: 400, code: 'BAD_UPSTREAM' });
+  }
+  upstream = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  return upstream;
+}
+
+function mediaProxyAvailable(settings) {
+  const main = mediaProxyMainPort();
+  return config.tcpMode !== 'off' || MEDIA_PROXY_TARGETS.some((name) => settings[name].enabled && settings[name].port !== main);
+}
+
+async function applyMediaProxySettings(patch = {}, { persist = false } = {}) {
+  const current = normalizeMediaProxySettings({ ...(store.get('mediaProxy') || {}), ...(config.mediaProxy || {}) });
+  const body = patch && typeof patch === 'object' ? patch : {};
+  let next;
+  if (body.emby || body.fntv) {
+    next = {
+      emby: { ...current.emby, ...(body.emby && typeof body.emby === 'object' ? body.emby : {}) },
+      fntv: { ...current.fntv, ...(body.fntv && typeof body.fntv === 'object' ? body.fntv : {}) },
+    };
+  } else if (body.type !== undefined) {
+    // 旧版单目标接口：切到哪个目标就只启用哪个，避免升级后两个目标抢同一端口。
+    const selected = body.type === 'fntv' ? 'fntv' : 'emby';
+    next = {
+      emby: { ...current.emby, enabled: false, upstream: '' },
+      fntv: { ...current.fntv, enabled: false, upstream: '' },
+    };
+    next[selected] = {
+      ...next[selected],
+      enabled: body.enabled === true,
+      upstream: body.upstream !== undefined ? body.upstream : next[selected].upstream,
+      port: body.port !== undefined ? body.port : next[selected].port,
+    };
+  } else {
+    next = {
+      emby: { ...current.emby, ...(body.enabled !== undefined ? { enabled: body.enabled === true } : {}), ...(body.upstream !== undefined ? { upstream: body.upstream } : {}) },
+      fntv: current.fntv,
+    };
+  }
+
+  const normalized = {};
+  const usedPorts = new Map();
+  for (const name of MEDIA_PROXY_TARGETS) {
+    const target = normalizeProxyTarget(next[name], defaultMediaProxySettings()[name].port);
+    target.upstream = cleanProxyUpstream(target.upstream);
+    if (target.enabled && !target.upstream) {
+      throw Object.assign(new Error(`启用${MEDIA_PROXY_NAMES[name]}反代前要先填写上游地址`), { status: 400, code: 'BAD_UPSTREAM' });
+    }
+    if (target.enabled && target.port === mediaProxyMainPort() && config.tcpMode === 'off') {
+      throw Object.assign(new Error('端口模式已关闭，无法在 8099 主端口提供媒体反代'), { status: 400, code: 'TCP_OFF' });
+    }
+    if (target.enabled) {
+      if (usedPorts.has(target.port)) {
+        throw Object.assign(
+          new Error(`Emby 和飞牛影音不能使用同一个端口（都填了 ${target.port}）`),
+          { status: 400, code: 'PORT_CONFLICT' },
+        );
+      }
+      usedPorts.set(target.port, name);
+    }
+    normalized[name] = target;
+  }
+  config.mediaProxy = normalized;
+  if (persist) await store.set({ mediaProxy: { ...normalized, emby: { ...normalized.emby }, fntv: { ...normalized.fntv } } });
+  return {
+    ...normalized,
+    available: mediaProxyAvailable(normalized),
+    mainPort: mediaProxyMainPort(),
+    port: mediaProxyMainPort(),
+  };
 }
 
 /**
@@ -920,6 +1083,7 @@ const ctx = {
   applyIndexSettings,
   applyDownloads,
   applyStrmSettings,
+  applyMediaProxySettings,
   allowedSyncDirs: () => allowedSyncRoots(''),
   addGrantedDownloadDir,
   grantedDownloadDirs,
@@ -931,6 +1095,8 @@ const ctx = {
     console.error(line);
   },
 };
+
+ctx.mediaProxy = createMediaProxy({ getConfig: () => config.mediaProxy, getApi, getMainPort: mediaProxyMainPort });
 
 ctx.router = makeRouter(ctx);
 const handler = createHandler(ctx);
@@ -1093,6 +1259,26 @@ async function main() {
     `[115drive] strm: dir=${(st && st.dir) || '-'} mode=${st ? st.mode : '-'} files=${strm.entries.size} ` +
       `auto=${strmSchedule.enabled ? `每 ${strmSchedule.intervalMinutes} 分钟增量 / 每 ${strmSchedule.fullIntervalHours} 小时全量` : 'off'}`,
   );
+  const mp = await safeRestore(
+    '媒体反代设置',
+    // 2.2.1 起页面不再提供飞牛影音反代；旧配置即使还开着，也在启动时强制关闭。
+    () =>
+      applyMediaProxySettings(
+        { ...(store.get('mediaProxy') || {}), fntv: { enabled: false } },
+        { persist: false },
+      ),
+    () => applyMediaProxySettings({}, { persist: false }),
+  );
+  if (mp) {
+    const enabled = MEDIA_PROXY_TARGETS.filter((name) => mp[name] && mp[name].enabled);
+    console.log(
+      `[115drive] media proxy: ${
+        enabled.length
+          ? enabled.map((name) => `${name}(${mp[name].port}) -> ${mp[name].upstream}`).join(', ')
+          : 'off'
+      }`,
+    );
+  }
   // 同步：先拿到数据盘列表（作为可选根），再加载任务与基线。
   try {
     config.volumes = await listVolumes();
@@ -1161,6 +1347,20 @@ async function main() {
       if (transport === 'tcp') {
         const url = new URL(req.url, 'http://localhost');
         const pathname = tcpPathname(url);
+        const mediaTarget =
+          !tcpPublicPath(pathname) && ctx.mediaProxy && typeof ctx.mediaProxy.targetForPort === 'function'
+            ? ctx.mediaProxy.targetForPort(config.port)
+            : null;
+        if (mediaTarget) {
+          // 主端口分配给哪个媒体目标，非 /p/ 请求就转发给哪个；
+          // 管理接口不会因此暴露：它们只走网关 socket。
+          ctx.mediaProxy.handle(mediaTarget, req, res, url).catch((err) => {
+            ctx.onError(err);
+            if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(`媒体反代失败：${err.message}`);
+          });
+          return;
+        }
         if (!tcpPublicPath(pathname)) {
           if (config.tcpMode === 'play') {
             res.writeHead(403, {
@@ -1200,6 +1400,17 @@ async function main() {
         tcpRemember(req, res, url);
       }
       onRequest(req, res);
+    });
+    srv.on('upgrade', (req, socket, head) => {
+      const mediaTarget =
+        transport === 'tcp' && ctx.mediaProxy && typeof ctx.mediaProxy.targetForPort === 'function'
+          ? ctx.mediaProxy.targetForPort(config.port)
+          : null;
+      if (mediaTarget) {
+        ctx.mediaProxy.handleUpgrade(mediaTarget, req, socket, head);
+        return;
+      }
+      socket.destroy();
     });
     srv.on('clientError', (err, socket) => {
       if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
@@ -1249,9 +1460,21 @@ async function main() {
     await listenTcp(config.port);
   }
 
+  // 8099 之外的目标端口由媒体反代自己监听；某个端口失败只记在状态里，不影响主应用。
+  if (ctx.mediaProxy && typeof ctx.mediaProxy.sync === 'function') {
+    const mediaStatus = await ctx.mediaProxy.sync();
+    for (const item of mediaStatus.listening) {
+      console.log(`[115drive] media proxy ${item.target}: listening on http://0.0.0.0:${item.port}`);
+    }
+    for (const name of MEDIA_PROXY_TARGETS) {
+      if (mediaStatus.errors[name]) console.error(`[115drive] media proxy ${name}: ${mediaStatus.errors[name]}`);
+    }
+  }
+
   const shutdown = async (signal) => {
     console.log(`[115drive] ${signal} received, shutting down`);
     for (const srv of servers) srv.close();
+    if (ctx.mediaProxy && typeof ctx.mediaProxy.close === 'function') ctx.mediaProxy.close();
     // 升级 = 停进程再起新版：这里必须把内存里的索引/任务落到磁盘，
     // 否则「刚扫完还没到 800ms 防抖」的那部分会丢（表现为升级后索引回到旧状态）。
     const flushAll = Promise.all([
@@ -1270,7 +1493,11 @@ async function main() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-main().catch((err) => {
-  console.error('[115drive] fatal:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('[115drive] fatal:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = { normalizeMediaProxySettings, defaultMediaProxySettings, mediaProxyAvailable };

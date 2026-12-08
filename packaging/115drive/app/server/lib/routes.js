@@ -1618,14 +1618,93 @@ function makeRouter(ctx) {
     return {
       dir: s.dir || '',
       baseUrl: s.baseUrl || '',
-      mode: s.mode === 'redirect' ? 'redirect' : 'proxy',
+      mode: ['auto', 'redirect', 'proxy'].includes(s.mode) ? s.mode : 'auto',
       concurrency: Number(s.concurrency) || 3,
       minSizeMB: Number(s.minSizeMB) || 0,
       extensions: Array.isArray(s.extensions) ? s.extensions : [],
       excludes: Array.isArray(s.excludes) ? s.excludes : [],
+      probeEnabled: s.probeEnabled !== false,
+      probeTimeoutMs: Number(s.probeTimeoutMs) || 4000,
+      linkCacheSeconds: Number(s.linkCacheSeconds) || 120,
+      allowServerUaFallback: s.allowServerUaFallback !== false,
       hasSecret: Boolean(s.secret),
     };
   }
+
+  function playerBaseForPort(req, port) {
+    const base = playBaseFromRequest(req);
+    if (!base) return '';
+    try {
+      const url = new URL(base);
+      url.port = String(port);
+      return url.origin;
+    } catch {
+      return '';
+    }
+  }
+
+  function publicMediaProxySettings(req) {
+    const s = config.mediaProxy || {};
+    const mainPort = Number(config.port) || 8099;
+    const targets = {};
+    for (const name of ['emby', 'fntv']) {
+      const item = s[name] && typeof s[name] === 'object' ? s[name] : {};
+      const port = Number(item.port) || (name === 'emby' ? mainPort : 8098);
+      targets[name] = {
+        enabled: Boolean(item.enabled),
+        upstream: item.upstream || '',
+        port,
+        playerUrl: playerBaseForPort(req, port),
+      };
+    }
+    const enabled = ['emby', 'fntv'].filter((name) => targets[name].enabled);
+    const extraPort = enabled.some((name) => targets[name].port !== mainPort);
+    return {
+      emby: targets.emby,
+      fntv: targets.fntv,
+      mainPort,
+      port: mainPort,
+      available: config.tcpMode !== 'off' || extraPort,
+      tcpMode: config.tcpMode,
+      // 旧字段保留，避免旧页面/脚本读取时崩。
+      enabled: enabled.length > 0,
+      type: targets.fntv.enabled ? 'fntv' : 'emby',
+      upstream: (targets[targets.fntv.enabled ? 'fntv' : 'emby'] || {}).upstream || '',
+    };
+  }
+
+  function mediaProxyStatus() {
+    return ctx.mediaProxy && typeof ctx.mediaProxy.status === 'function'
+      ? ctx.mediaProxy.status()
+      : { listening: [], errors: { emby: '', fntv: '' }, mainPort: Number(config.port) || 8099 };
+  }
+
+  add('GET', /^\/api\/media-proxy\/settings$/, async (req, res) => {
+    sendJson(res, 200, {
+      ...publicMediaProxySettings(req),
+      playerUrl: playBaseFromRequest(req) || '',
+      status: mediaProxyStatus(),
+    });
+  });
+
+  add('POST', /^\/api\/media-proxy\/settings$/, async (req, res) => {
+    const body = await readJson(req);
+    const patch =
+      body.emby || body.fntv
+        ? { emby: body.emby, fntv: body.fntv }
+        : { enabled: body.enabled, type: body.type, upstream: body.upstream, port: body.port };
+    await ctx.applyMediaProxySettings(patch, { persist: true });
+    let status = mediaProxyStatus();
+    if (ctx.mediaProxy && typeof ctx.mediaProxy.sync === 'function') {
+      status = await ctx.mediaProxy.sync();
+    }
+    sendJson(res, 200, {
+      ok: true,
+      ...publicMediaProxySettings(req),
+      playerUrl: playBaseFromRequest(req) || '',
+      status,
+    });
+  });
 
   add('GET', /^\/api\/strm$/, async (req, res) => {
     // 播放地址前缀：优先用户配的（含 8099 默认），没配就用请求主机名兜底。
@@ -1637,6 +1716,8 @@ function makeRouter(ctx) {
       // 播放走的是 302 还是代理，以及自动模式里有多少次“直链不能匿名访问”的降级。
       playMode: (config.strm && config.strm.mode) || 'auto',
       playStats: { ...playStats },
+      // 媒体反代这一层的 302/回退统计，和直接请求 /p/ 的 playStats 分开显示。
+      mediaPlayStats: ctx.mediaProxy && typeof ctx.mediaProxy.getStats === 'function' ? ctx.mediaProxy.getStats() : null,
     });
   });
 
@@ -1652,6 +1733,10 @@ function makeRouter(ctx) {
         minSizeMB: body.minSizeMB,
         extensions: body.extensions,
         excludes: body.excludes,
+        probeEnabled: body.probeEnabled,
+        probeTimeoutMs: body.probeTimeoutMs,
+        linkCacheSeconds: body.linkCacheSeconds,
+        allowServerUaFallback: body.allowServerUaFallback,
       },
       { persist: true },
     );
@@ -1830,15 +1915,16 @@ function makeRouter(ctx) {
   // 播放端点：/app/115drive/p/<fileId>?sig=...&v=2
   // 只信任自己签出来的 sig；换链结果按「文件 + 播放器 UA」缓存 2 分钟，Range 分段不会每段都打 115。
   const PLAY_RE = /^\/p\/([^/]+)$/;
-  const PLAY_LINK_TTL_MS = 120000;
+  // 换链缓存时长可在「302 播放」页配置，默认 120 秒。
+  const playLinkTtlMs = () => Math.min(600, Math.max(10, Number(config.strm && config.strm.linkCacheSeconds) || 120)) * 1000;
   // redirect 模式可跳过 CDN 探测（用户明确接受 403 风险时用），默认仍然探测。
   const SKIP_REDIRECT_PROBE = /^(1|true|yes)$/i.test(String(process.env.DRIVE_PLAY_SKIP_PROBE || ''));
   // 个别播放器要求 HEAD 与 GET 返回同一状态码；默认关闭，避免破坏依赖 HEAD 取长度的客户端。
   const HEAD_REDIRECT = /^(1|true|yes)$/i.test(String(process.env.DRIVE_PLAY_HEAD_302 || ''));
-  // Emby 的 HEAD 请求会等这次探测，8 秒太久；4 秒还没结果就直接代理，别让播放器干等。
-  const PLAY_PROBE_TIMEOUT_MS = Math.min(
+  // 探测超时可在「302 播放」页配置；环境变量作为旧安装的兜底默认值。
+  const playProbeTimeoutMs = () => Math.min(
     15000,
-    Math.max(1000, Number(process.env.DRIVE_PLAY_PROBE_TIMEOUT_MS) || 4000),
+    Math.max(1000, Number(config.strm && config.strm.probeTimeoutMs) || Number(process.env.DRIVE_PLAY_PROBE_TIMEOUT_MS) || 4000),
   );
   const playLinkCache = new Map();
   const playLinkPending = new Map();
@@ -1857,6 +1943,26 @@ function makeRouter(ctx) {
     lastError: '',
     lastAt: 0,
   };
+
+  const playNoUaLogged = new Map();
+
+  /** Emby/飞牛影音的媒体服务进程经常不带 UA 来请求 /p/，同一条请求 30 秒内只提示一次。 */
+  function logNoPlayerUa(req, fileId) {
+    const key = `${fileId}|${req.method}|${(req.socket && req.socket.remoteAddress) || ''}`;
+    const last = playNoUaLogged.get(key) || 0;
+    if (Date.now() - last < 30000) return;
+    playNoUaLogged.set(key, Date.now());
+    if (playNoUaLogged.size > 200) {
+      const oldest = playNoUaLogged.keys().next().value;
+      if (oldest !== undefined) playNoUaLogged.delete(oldest);
+    }
+    const referer = String(req.headers.referer || '-').slice(0, 120);
+    const forwarded = String(req.headers['x-forwarded-for'] || '-').slice(0, 80);
+    console.warn(
+      `[115drive] STRM 播放请求没有 User-Agent：file=${fileId} method=${req.method} referer=${referer} xff=${forwarded} remote=${(req.socket && req.socket.remoteAddress) || '-'}；` +
+      '如果来自 Emby/飞牛影音，通常是媒体服务器进程代请求，建议把播放策略设为「自动回退代理」。',
+    );
+  }
 
   /** 日志里不打印完整 UA（可能很长/带设备信息），只留前 8 位 + 长度方便对照。 */
   function uaTag(ua) {
@@ -1897,7 +2003,7 @@ function makeRouter(ctx) {
     const key = `${fileId}\0${ua}`;
     if (!force) {
       const hit = playLinkCache.get(key);
-      if (hit && Date.now() - hit.at < PLAY_LINK_TTL_MS) return Promise.resolve(hit.value);
+      if (hit && Date.now() - hit.at < playLinkTtlMs()) return Promise.resolve(hit.value);
       const failed = playLinkFailures.get(key);
       if (failed && Date.now() - failed.at < PLAY_LINK_FAILURE_TTL_MS) return Promise.resolve(failed.value);
       if (playLinkPending.has(key)) return playLinkPending.get(key);
@@ -1934,10 +2040,16 @@ function makeRouter(ctx) {
       throw Object.assign(new Error('播放地址无效或已失效，请重新生成 STRM'), { status: 403, code: 'BAD_SIGNATURE' });
     }
 
-    const mode = (config.strm && config.strm.mode) || 'auto';
+    const mode = ['auto', 'redirect', 'proxy'].includes(config.strm && config.strm.mode)
+      ? config.strm.mode
+      : 'auto';
     const wantsRedirect = mode === 'redirect' || mode === 'auto';
     // 302 必须是播放器自己的 UA 去取链；代理模式用服务端 UA，避免把播放器 UA 写进服务端下载缓存。
     const playerUa = wantsRedirect ? sanitizeUserAgent(req.headers['user-agent']) : '';
+    if (!playerUa && req.method !== 'HEAD' && wantsRedirect) logNoPlayerUa(req, fileId);
+    const probeEnabled = !(config.strm && config.strm.probeEnabled === false);
+    // 严格 302 不允许任何降级；自动模式可由用户决定是否允许服务端 UA 兜底。
+    const allowServerFallback = mode !== 'redirect' && !(config.strm && config.strm.allowServerUaFallback === false);
     const resolve = async (ua, opts) => {
       try {
         return await resolvePlayLink(fileId, ua, opts);
@@ -1945,11 +2057,31 @@ function makeRouter(ctx) {
         return { ok: false, error: err.message, attempts: [] };
       }
     };
+    const sendFailure = (message) => {
+      playStats.error += 1;
+      playStats.lastError = message;
+      playStats.lastAt = Date.now();
+      console.error(`[115drive] STRM 播放失败：${fileId} ${message}`);
+      res.writeHead(502, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-115Drive-Play-Mode': mode,
+      });
+      res.end(`STRM 播放失败（${mode}）\n\n${message}\n\n如果文件确实还在网盘里，请到「STRM 媒体库」点「全量重建」再试；文件被删除或封禁时只能重新下一次。`);
+    };
+
+    // HEAD 是播放器/媒体服务器探活，不是真正取流。Emby/飞牛影音会先用无 UA 的 HEAD
+    // 取文件大小，这里必须放行；真正 GET 流时再执行严格 302 检查。
+    if (mode === 'redirect' && !playerUa && req.method !== 'HEAD') {
+      sendFailure('严格 302 需要播放器自己的 User-Agent，但这次请求没有带；严格模式不会降级代理。' +
+        '如果这是 Emby/飞牛影音在代请求，请把播放策略改成「自动回退代理」，或启用「媒体服务器反代」。');
+      return;
+    }
 
     let resolveUa = playerUa;
     let resolved = await resolve(resolveUa);
     let usedServerFallback = false;
-    if (!resolved.ok && wantsRedirect && playerUa) {
+    if (!resolved.ok && wantsRedirect && playerUa && allowServerFallback) {
       // 部分播放器 UA 不是 115 能识别的客户端标识：换链会失败。
       // 这时退回服务端 UA 换链，但只能走代理，不能再 302（CDN 签名对不上播放器 UA）。
       usedServerFallback = true;
@@ -1959,16 +2091,18 @@ function makeRouter(ctx) {
       resolved = await resolve(resolveUa);
     }
     if (!resolved.ok) {
+      // HEAD 只是探活：换链失败也不要回 502，否则 Emby/飞牛影音会直接判定文件不可播。
+      if (req.method === 'HEAD') {
+        console.log(`[115drive] STRM：HEAD 探活换链失败，返回空 200 让播放器继续：${fileId}`);
+        res.writeHead(200, { 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
       const why = (resolved.attempts || [])
         .map((it) => `${it.name}：${it.message || '失败'}`)
         .join('；');
       const message = resolved.error || `无法为这个文件换取播放地址（${why}）`;
-      playStats.error += 1;
-      playStats.lastError = message;
-      playStats.lastAt = Date.now();
-      console.error(`[115drive] STRM 播放失败：${fileId} ${message}`);
-      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(`STRM 播放失败\n\n${message}\n\n如果文件确实还在网盘里，请到「STRM 媒体库」点「全量重建」再试；文件被删除或封禁时只能重新下一次。`);
+      sendFailure(mode === 'redirect' ? `${message}（严格 302 不会降级代理）` : message);
       return;
     }
     const info = resolved.info;
@@ -1981,11 +2115,16 @@ function makeRouter(ctx) {
     // 只有「用播放器 UA 换链成功、且没有回退服务端 UA」才允许 302：
     // 115 CDN 的签名绑定取链 UA，UA 对不上 302 出去就是 403。
     const canRedirect = Boolean(wantsRedirect && playerUa && !usedServerFallback && signedUa === playerUa);
+    // HEAD 仍要能拿到大小；严格 302 的“不允许降级”约束只针对真正的取流请求。
+    if (mode === 'redirect' && !canRedirect && req.method !== 'HEAD') {
+      sendFailure('严格 302 没能用播放器自己的 UA 完成换链（播放器 UA 与 115 返回的签名 UA 不一致）；严格模式不会降级代理。');
+      return;
+    }
     const probeRedirect = () => (typeof ctx.probePlayLink === 'function'
       ? ctx.probePlayLink(fileId, info.url, playerUa)
       : playProbe.inspect(fileId, info.url, {
         ua: playerUa,
-        timeoutMs: PLAY_PROBE_TIMEOUT_MS,
+        timeoutMs: playProbeTimeoutMs(),
       }));
 
     if (req.method === 'HEAD' && HEAD_REDIRECT && canRedirect) {
@@ -2014,7 +2153,7 @@ function makeRouter(ctx) {
         // 未知大小时才探测；有播放器 UA 用播放器 UA，没有就用探测默认 UA。
         const head = await probeAnonymous(info.url, {
           ...(playerUa ? { ua: playerUa } : {}),
-          timeoutMs: PLAY_PROBE_TIMEOUT_MS,
+          timeoutMs: playProbeTimeoutMs(),
         }).catch(() => null);
         h = (head && head.headers) || {};
         if (head && head.ok) size = Number(h['content-length']) || 0;
@@ -2030,17 +2169,23 @@ function makeRouter(ctx) {
     }
 
     let useRedirect = false;
-    if (canRedirect && mode === 'redirect' && SKIP_REDIRECT_PROBE) {
-      // 用户显式跳过探测：直接 302，403 风险由调用方承担。
+    if (canRedirect && (!probeEnabled || (mode === 'redirect' && SKIP_REDIRECT_PROBE))) {
+      // 用户关闭匿名探测（或显式跳过）：直接 302，403 风险由调用方承担。
       useRedirect = true;
-      console.log(`[115drive] STRM：${fileId} 302（mode=redirect，跳过探测，ua=${uaTag(playerUa)}）`);
+      console.log(`[115drive] STRM：${fileId} 302（mode=${mode}，跳过探测，ua=${uaTag(playerUa)}）`);
     } else if (canRedirect) {
       // 只有 CDN 允许匿名取（播放器没有我们的 Cookie/Referer）时才敢 302，
-      // 否则 302 出去 Emby 那边就是 403 —— 自动退回代理。
+      // 否则 302 出去 Emby 那边就是 403。严格模式直接失败，自动模式退回代理。
       const probeStarted = Date.now();
       const probe = await probeRedirect();
       const probeMs = Date.now() - probeStarted;
       useRedirect = Boolean(probe && probe.ok);
+      if (!useRedirect && mode === 'redirect') {
+        sendFailure(
+          `严格 302 探测失败：CDN 返回 HTTP ${(probe && probe.status) || '无响应'}（${probeMs}ms），这条直链不能被播放器匿名访问；严格模式不会降级代理。`,
+        );
+        return;
+      }
       if (!useRedirect) {
         playStats.fallback += 1;
         console.log(

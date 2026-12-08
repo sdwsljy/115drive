@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>302 播放 · 多媒体服务器预览</title>
+  <link rel="stylesheet" href="../../web/style.css" />
+  <link rel="stylesheet" href="preview.css" />
+  <style>
+    body { overflow: hidden; }
+    .content { padding: 0 18px 18px; }
+    .mp-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    .mp-row { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; background: var(--panel); }
+    .mp-row.on { border-color: #cbd9ff; background: #f8fbff; }
+    .mp-head { display: flex; align-items: center; gap: 8px; }
+    .mp-head b { font-size: 13px; }
+    .mp-head .chip { margin-left: auto; }
+    .mp-fields { display: grid; grid-template-columns: minmax(0, 1fr) 124px 118px; gap: 8px; margin-top: 8px; align-items: end; }
+    .mp-fields .field { gap: 4px; }
+    .mp-fields .field label { font-size: 11px; }
+    .mp-fields .field input { padding: 7px 9px; }
+    .mp-addr { margin-top: 6px; font-size: 11px; color: var(--muted); }
+    .mp-addr code { font-family: ui-monospace, Consolas, monospace; color: #1f4fb8; background: #eef4ff; padding: 1px 5px; border-radius: 5px; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">115</div>
+      <div>
+        <div class="brand-title">115 网盘助手</div>
+        <div class="brand-sub">林小满</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button><span class="ico">🏠</span>首页</button>
+      <button><span class="ico">📁</span>我的文件</button>
+      <button><span class="ico">⬇️</span>离线下载</button>
+      <button><span class="ico">💾</span>下载任务 <span class="badge">3</span></button>
+      <button><span class="ico">🎬</span>STRM 媒体库</button>
+      <button class="active"><span class="ico">▶️</span>302 播放</button>
+      <button><span class="ico">🔗</span>分享链接</button>
+      <button><span class="ico">🧹</span>垃圾清理</button>
+      <button><span class="ico">🔄</span>目录同步</button>
+      <button><span class="ico">⚙️</span>设置</button>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div class="crumbs"><button>302 播放</button></div>
+      <div class="spacer"></div>
+      <div class="search"><input type="search" placeholder="搜索文件…" /><button class="btn">搜索</button></div>
+      <button class="btn ghost">⟳</button>
+    </div>
+
+    <div class="content">
+      <div class="strm-grid" style="padding-top:14px">
+        <div class="stack">
+          <div class="card">
+            <div class="row" style="margin-bottom:6px">
+              <h3 style="margin:0">302 播放</h3>
+              <span class="chip ok">自动回退</span>
+            </div>
+            <p class="small muted" style="margin:0 0 12px">只负责把 /p/&lt;文件id&gt; 换成 115 直链并 302 给播放器；不生成 STRM，也不会在严格 302 失败时偷偷降级代理。</p>
+
+            <div class="field" style="margin-bottom:4px">
+              <label>播放地址（写入 STRM 的前缀）</label>
+              <input value="192.168.31.205" />
+              <div class="hint">只填 IP 会自动补 http://IP:8099。改这里会触发一次增量重写，让已生成的 STRM 用上新地址。<br /><span class="mono">http://192.168.31.205:8099/p/&lt;文件id&gt;?sig=…</span></div>
+            </div>
+
+            <div class="small muted" style="margin:12px 0 6px">失败策略</div>
+            <div class="strm-modes">
+              <label class="strm-mode">
+                <input type="radio" name="mode" />
+                <b>严格 302</b>
+                <span>失败返回 502，播放器看到错误；不降级。</span>
+              </label>
+              <label class="strm-mode active">
+                <input type="radio" name="mode" checked />
+                <b>自动回退代理</b>
+                <span>302 不可用时 NAS 中转播放，会产生降级。</span>
+              </label>
+              <label class="strm-mode">
+                <input type="radio" name="mode" />
+                <b>始终代理</b>
+                <span>不 302，所有流量走 NAS，最稳但占带宽。</span>
+              </label>
+            </div>
+            <div class="hint small" style="margin-top:6px">自动回退：优先 302；探测失败或播放器 UA 不可用时按下面的兜底设置走代理，兼容性最好。</div>
+
+            <label class="small" style="display:flex;align-items:center;gap:6px;margin-top:8px"><input type="checkbox" checked style="width:auto" />匿名探测 CDN 直链（推荐）</label>
+            <div class="hint small" style="margin-bottom:10px">换链后先用播放器 UA 匿名请求一次，确认 CDN 不要 Cookie 再 302；关闭后直接 302，403 风险由客户端承担。</div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <div class="field"><label>探测超时（毫秒）</label><input value="4000" /></div>
+              <div class="field"><label>换链缓存（秒）</label><input value="120" /></div>
+            </div>
+
+            <label class="small" style="display:flex;align-items:center;gap:6px;margin-top:10px"><input type="checkbox" checked style="width:auto" />播放器 UA 不可用时，允许服务端 UA 兜底（仅自动模式）</label>
+            <div class="hint small" style="margin-bottom:12px">关闭后更严格：播放器 UA 换链失败直接报错，避免“看起来成功、播放器却 403”的假 302。</div>
+
+            <div class="row">
+              <button class="btn primary">保存设置</button>
+              <button class="btn">去 STRM 媒体库</button>
+            </div>
+            <div class="hint small" style="margin-top:10px">播放策略修改即时生效，不需要重建 STRM；只有播放地址变化才会自动重写文件。</div>
+          </div>
+
+          <div class="card" style="margin-top:12px">
+            <div class="row" style="margin-bottom:4px">
+              <h3 style="margin:0">媒体服务器 302 反代 <span class="small muted" style="font-weight:400">（可同时启用）</span></h3>
+              <span class="chip ok">2 个监听中</span>
+            </div>
+            <p class="small muted" style="margin:0 0 10px">让 Emby、飞牛影音都走 302。两个目标路径相同，必须各用独立端口；播放器里分别填各自的地址，其它页面、API、WebSocket 原样转发。</p>
+
+            <div class="mp-list">
+              <div class="mp-row on">
+                <div class="mp-head">
+                  <input type="checkbox" checked style="width:auto" />
+                  <b>Emby / Jellyfin</b>
+                  <span class="chip ok">监听中</span>
+                </div>
+                <div class="mp-fields">
+                  <div class="field"><label>上游地址</label><input value="http://127.0.0.1:8096" /></div>
+                  <div class="field"><label>监听端口</label><input value="8099" /></div>
+                  <div class="field"><label>状态</label><input value="正常" readonly /></div>
+                </div>
+                <div class="mp-addr">播放器地址：<code>http://192.168.31.205:8099</code> · 302 126 次 / 回退 3 次</div>
+              </div>
+
+              <div class="mp-row on">
+                <div class="mp-head">
+                  <input type="checkbox" checked style="width:auto" />
+                  <b>飞牛影音</b>
+                  <span class="chip ok">监听中</span>
+                </div>
+                <div class="mp-fields">
+                  <div class="field"><label>上游地址</label><input value="http://127.0.0.1:8005" /></div>
+                  <div class="field"><label>监听端口</label><input value="8098" /></div>
+                  <div class="field"><label>状态</label><input value="正常" readonly /></div>
+                </div>
+                <div class="mp-addr">播放器地址：<code>http://192.168.31.205:8098</code> · 302 58 次 / 回退 1 次</div>
+              </div>
+            </div>
+
+            <div class="row" style="margin-top:10px">
+              <button class="btn primary">保存媒体反代设置</button>
+              <span class="hint small">两个端口不能相同；端口冲突会在这里提示，不会影响应用启动。</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <h3>状态</h3>
+            <div class="stat-list">
+              <div class="stat">
+                <div class="stat-k">直连 /p/ 成功率</div>
+                <div class="stat-v">68.1%<span class="stat-s">最近 1269 次播放</span></div>
+              </div>
+              <div class="stat">
+                <div class="stat-k">302 直连</div>
+                <div class="stat-v">864<span class="stat-s">次</span></div>
+              </div>
+              <div class="stat">
+                <div class="stat-k">媒体反代 302</div>
+                <div class="stat-v">184<span class="stat-s">次</span></div>
+                <div class="stat-s">Emby 126 · 飞牛 58 · 回退 4 · 失败 1</div>
+              </div>
+              <div class="stat">
+                <div class="stat-k">代理</div>
+                <div class="stat-v">402<span class="stat-s">次 · 自动降级 20 次</span></div>
+              </div>
+              <div class="stat">
+                <div class="stat-k">重试 / 失败</div>
+                <div class="stat-v">7 / 3<span class="stat-s">直链 403 重换 / 播放失败</span></div>
+              </div>
+              <div class="stat">
+                <div class="stat-k">最近一次</div>
+                <div class="stat-v" style="font-size:15px">媒体反代 302 · 02:51:08</div>
+              </div>
+            </div>
+            <div class="kv" style="margin-top:8px"><span class="k">服务信息</span><span class="v mono">http://192.168.31.205:8099/p</span></div>
+            <div class="kv"><span class="k">模式</span><span class="v">auto · 探测 4000ms · 缓存 120s</span></div>
+            <div class="hint small" style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px">
+              播放链路：STRM 文件 → GET /p/&lt;文件id&gt; → 校验签名 → 用播放器 UA 换链 → 匿名探测 → 302 Location<br />
+              媒体反代：播放器 → NAS:8099/8098 → 反代层拿播放器 UA → 换链 → 302；失败回退原样转发。
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>媒体反代状态</h3>
+            <div class="kv"><span class="k">Emby</span><span class="v">302 126 · 回退 3 · 失败 0</span></div>
+            <div class="kv"><span class="k">飞牛影音</span><span class="v">302 58 · 回退 1 · 失败 1</span></div>
+            <div class="kv"><span class="k">监听端口</span><span class="v mono">8099 / 8098</span></div>
+            <div class="kv"><span class="k">刷新</span><span class="v">播放时每 3 秒</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

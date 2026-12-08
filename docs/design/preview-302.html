@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>302 播放 · 设计预览</title>
+<link rel="stylesheet" href="../../web/style.css" />
+<link rel="stylesheet" href="preview.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">115</div>
+      <div>
+        <div class="brand-title">115 网盘助手</div>
+        <div class="brand-sub">林小满</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button><span class="ico">🏠</span>首页</button>
+      <button><span class="ico">📁</span>我的文件</button>
+      <button><span class="ico">⬇️</span>离线下载</button>
+      <button><span class="ico">💾</span>下载任务 <span class="badge">3</span></button>
+      <button><span class="ico">🎬</span>STRM 媒体库</button>
+      <button class="active"><span class="ico">▶️</span>302 播放</button>
+      <button><span class="ico">🔗</span>分享链接</button>
+      <button><span class="ico">🧹</span>垃圾清理</button>
+      <button><span class="ico">🔄</span>目录同步</button>
+      <button><span class="ico">⚙️</span>设置</button>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div class="crumbs"><span>STRM 媒体库</span><span class="sep">/</span><span>302 播放</span></div>
+      <div class="spacer"></div>
+      <div class="search">
+        <input type="search" placeholder="搜索文件…" />
+        <button class="btn">搜索</button>
+      </div>
+      <button class="btn ghost" title="刷新">⟳</button>
+    </div>
+
+    <div class="content">
+      <div class="page-head">
+        <div>
+          <div class="page-title">302 播放 <span class="tag ok">严格 302</span></div>
+          <div class="page-sub">只负责把 <span class="mono">/p/&lt;文件id&gt;</span> 换成 115 直链并 302 给播放器。不生成 STRM，也不会在探测失败时偷偷降级到代理。</div>
+        </div>
+        <div class="page-actions">
+          <button class="btn">测试一条链接</button>
+          <button class="btn primary">保存设置</button>
+        </div>
+      </div>
+
+      <div class="split">
+        <div class="stack">
+          <div class="card">
+            <div class="card-title-row">
+              <h3>302 策略</h3>
+              <span class="tag plain">播放器 UA 换链</span>
+            </div>
+
+            <div class="field">
+              <label>播放地址（写进 STRM 的前缀）</label>
+              <input value="http://192.168.1.20:8099" />
+              <div class="hint">STRM 文件里保存的是 <span class="mono">http://192.168.1.20:8099/p/&lt;文件id&gt;?sig=…&amp;exp=…</span>，播放时由这里换链。</div>
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label>失败策略</label>
+              <div class="mode-grid">
+                <div class="mode active">
+                  <span class="dot"></span>
+                  <b>严格 302</b>
+                  <span>探测失败直接返回 502，播放器看到错误。</span>
+                  <em>推荐，行为可预期</em>
+                </div>
+                <div class="mode">
+                  <span class="dot"></span>
+                  <b>自动回退代理</b>
+                  <span>302 不可用时，NAS 中转播放。</span>
+                  <em style="color:#8a5a00">会产生降级</em>
+                </div>
+                <div class="mode">
+                  <span class="dot"></span>
+                  <b>始终代理</b>
+                  <span>不 302，所有流量走 NAS。</span>
+                  <em style="color:#8a5a00">最稳但占带宽</em>
+                </div>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label class="inline-check" style="border-color:#cfe0ff;background:#f7faff">
+                <input type="checkbox" checked />
+                <span><b>匿名探测 CDN 直链</b><span>换链后先用播放器 UA 匿名请求一次，确认 CDN 不要求 Cookie 再 302。关闭后直接 302，失败归播放器。</span></span>
+              </label>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">
+              <div class="field">
+                <label>探测超时（毫秒）</label>
+                <input type="number" value="4000" />
+              </div>
+              <div class="field">
+                <label>换链缓存（秒）</label>
+                <input type="number" value="120" />
+              </div>
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label class="inline-check">
+                <input type="checkbox" />
+                <span><b>播放器 UA 不可用时，允许服务端 UA 兜底</b><span>关闭时直接 502，避免“看起来成功、播放器却 403”的假 302。</span></span>
+              </label>
+            </div>
+
+            <div class="card-actions" style="margin-top:14px">
+              <button class="btn primary">保存设置</button>
+              <button class="btn">恢复推荐值</button>
+              <span class="muted-line" style="margin-left:auto;align-self:center">修改会立即生效，不需要重建 STRM</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>播放链路</h3>
+            <div class="flow">
+              <div class="node"><b>STRM 文件</b><span>一行播放地址</span></div>
+              <div class="arrow">→</div>
+              <div class="node"><b>GET /p/&lt;id&gt;</b><span>校验 sig + exp</span></div>
+              <div class="arrow">→</div>
+              <div class="node"><b>换链</b><span>播放器 UA</span></div>
+              <div class="arrow">→</div>
+              <div class="node hot"><b>匿名探测</b><span>CDN 是否 403</span></div>
+              <div class="arrow">→</div>
+              <div class="node"><b>302 Location</b><span>播放器直连</span></div>
+            </div>
+            <div class="mini-stats">
+              <div class="mini"><div class="k">平均换链</div><div class="v">210 ms</div></div>
+              <div class="mini"><div class="k">平均探测</div><div class="v">380 ms</div></div>
+              <div class="mini"><div class="k">缓存命中</div><div class="v">92%</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title-row">
+              <h3>最近播放</h3>
+              <span class="muted small">最近 20 条</span>
+            </div>
+            <table class="log">
+              <thead><tr><th style="width:86px">时间</th><th>文件</th><th style="width:86px">方式</th><th style="width:130px">结果</th></tr></thead>
+              <tbody>
+                <tr><td class="muted">01:42:10</td><td class="name">山海之间.2026.2160p.HDR.mkv</td><td><span class="tag blue">302</span></td><td><span class="tag ok">206 Range</span></td></tr>
+                <tr><td class="muted">01:40:55</td><td class="name">城市漫游.2025.1080p.mp4</td><td><span class="tag blue">302</span></td><td><span class="tag ok">200</span></td></tr>
+                <tr><td class="muted">01:39:21</td><td class="name">老电影修复版.mkv</td><td><span class="tag plain">严格 302</span></td><td><span class="tag red">502 CDN 403</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <h3>状态</h3>
+            <div class="health">
+              <div class="big">96.8%</div>
+              <div class="txt"><b>302 成功率</b><span>最近 1,326 次播放 · 今日</span></div>
+            </div>
+            <div class="stat-list" style="margin-top:12px">
+              <div class="stat"><div class="stat-k">302 直连</div><div class="stat-v">1,284<span class="stat-s">次</span></div><div class="stat-s">省 NAS 上行带宽</div></div>
+              <div class="stat"><div class="stat-k">代理回退</div><div class="stat-v">0<span class="stat-s">次</span></div><div class="stat-s">严格模式已关闭回退</div></div>
+              <div class="stat"><div class="stat-k">失败</div><div class="stat-v">42<span class="stat-s">次</span></div><div class="stat-s">最近：CDN 403</div></div>
+            </div>
+            <div class="errbox" style="margin-top:12px">
+              最近错误 <span class="muted">01:39:21</span><br />
+              <span class="mono">302 探测失败：CDN 返回 403（文件 1827364）</span>
+            </div>
+            <div class="kv" style="margin-top:8px"><span class="k">当前策略</span><span class="v">严格 302</span></div>
+            <div class="kv"><span class="k">最近一次</span><span class="v">302 · 01:42:10</span></div>
+            <div class="kv"><span class="k">换链缓存</span><span class="v">120 秒 / 按 UA</span></div>
+          </div>
+
+          <div class="card">
+            <h3>服务信息</h3>
+            <div class="kv"><span class="k">播放入口</span><span class="v mono">:8099/p/&lt;id&gt;</span></div>
+            <div class="kv"><span class="k">端口模式</span><span class="v">play（仅播放）</span></div>
+            <div class="kv"><span class="k">签名有效期</span><span class="v">90 天窗口</span></div>
+            <div class="kv"><span class="k">失败缓存</span><span class="v">30 秒</span></div>
+            <div class="kv"><span class="k">代理超时</span><span class="v">60 秒</span></div>
+            <div class="kv"><span class="k">最近 302 延迟</span><span class="v">590 ms</span></div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

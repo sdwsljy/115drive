@@ -347,6 +347,33 @@ th.sortable .arrow { margin-left: 4px; font-size: 11px; color: var(--text-2); }
 .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .strm-sample, .strm-preview-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
 .strm-preview-list { padding: 8px 10px; max-height: 280px; overflow: auto; background: #f7f8fa; border-radius: 8px; }
+.mp-targets { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
+.mp-targets.single { grid-template-columns: 1fr; }
+.mp-target { border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: var(--panel-2); }
+.mp-target.on { border-color: #b9cdf5; background: #f7f9ff; }
+.mp-check { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.mp-check input { width: auto; margin: 0; }
+@media (max-width: 1100px) { .mp-targets { grid-template-columns: 1fr; } }
+
+.strm-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 760px) { .strm-modes { grid-template-columns: 1fr; } }
+.strm-mode {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 30px 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+  cursor: pointer;
+}
+.strm-mode input { position: absolute; top: 10px; right: 10px; width: auto; margin: 0; }
+.strm-mode b { font-size: 13px; }
+.strm-mode span { font-size: 12px; color: var(--muted); line-height: 1.45; }
+.strm-mode.active { border-color: var(--primary); background: #f2f7ff; }
+a.link { color: var(--primary); text-decoration: none; font-weight: 600; }
+a.link:hover { text-decoration: underline; }
 .strm-sample li { margin: 2px 0; }
 
 .strm-samples { display:flex; flex-direction:column; gap:6px; }
