@@ -71,6 +71,29 @@ function getClientUA() {
 }
 
 /**
+ * 播放器 UA 只用于换链，不能信任客户端任意长/带控制字符的字符串。
+ * 115 的 CDN 会把取链时的 UA 签进直链（f=1），302 后播放器用自己的 UA
+ * 请求必须能对上，所以这里保留原值，只做换行/NUL 清理和长度截断。
+ */
+const PLAYER_UA_MAX = 512;
+
+function sanitizeUserAgent(value) {
+  const cleaned = String(value || '')
+    .replace(/[\r\n\0]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // 超长 UA 不截断：截断后的 UA 与播放器真正发出去的不一致，
+  // 拿它换链再 302 依然会被 CDN 判 403。直接当没有 UA，让调用方回退服务端 UA/代理。
+  if (!cleaned || cleaned.length > PLAYER_UA_MAX) return '';
+  return cleaned;
+}
+
+/** 直链缓存按「取链 UA」隔离：不同播放器 UA 拿到的签名不能混用。 */
+function uaCacheKey(ua) {
+  return crypto.createHash('sha1').update(String(ua || '')).digest('hex').slice(0, 16);
+}
+
+/**
  * 取链 / 下载请求的公共请求头。
  *
  * 115 的取链接口除了 UA/Cookie 还会检查 `X-Requested-With` 与 `Accept`，
@@ -748,13 +771,13 @@ class Api115 {
    * （它会带上电脑端 UA 与 CDN Cookie）。文件详情有 15s 缓存，同一个视频被
    * 播放器反复请求时不至于每次都打 115。
    */
-  async downloadUrlByFileId(fileId) {
+  async downloadUrlByFileId(fileId, { ua = '' } = {}) {
     const list = await this.getFileInfo(fileId);
     const file = Array.isArray(list) ? list[0] : null;
     if (!file) throw new ApiError('文件不存在或已删除', { code: 404, status: 404 });
     if (file.isDir) throw new ApiError('这是文件夹，不能播放', { code: 400, status: 400 });
     if (!file.pickCode) throw new ApiError('该文件缺少下载码，请刷新目录后重试', { code: 409, status: 409 });
-    const info = await this.downloadUrl(file.pickCode);
+    const info = await this.downloadUrl(file.pickCode, { ua });
     return {
       ...info,
       fileId: String(file.id || fileId),
@@ -770,7 +793,7 @@ class Api115 {
    * 网页端对大文件 50028），所以播放失败时要把三条路径的结果都摊开，
    * 才能判断是文件真没了、还是接口挑错了。
    */
-  async explainLink(fileId) {
+  async explainLink(fileId, { ua = '' } = {}) {
     const list = await this.getFileInfo(fileId);
     const file = Array.isArray(list) ? list[0] : null;
     if (!file) return { ok: false, attempts: [], error: '文件不存在或已删除' };
@@ -778,6 +801,8 @@ class Api115 {
     if (!file.pickCode) return { ok: false, attempts: [], error: '该文件缺少下载码，请刷新目录后重试' };
 
     const pick = file.pickCode;
+    // 302 场景必须用播放器 UA 取链，否则 CDN 签名对不上（f=1）。
+    const linkUa = sanitizeUserAgent(ua) || getClientUA();
     const attempts = [];
     const runOne = async (name, fn) => {
       try {
@@ -795,19 +820,23 @@ class Api115 {
       }
     };
 
-    let info = await runOne('电脑端', () => this.appDownloadUrl(pick));
+    let info = await runOne('电脑端', () => this.appDownloadUrl(pick, linkUa));
     if (!info) {
       await refreshClientVersion(true);
-      info = await runOne('电脑端(刷新版本)', () => this.appDownloadUrl(pick));
+      info = await runOne('电脑端(刷新版本)', () => this.appDownloadUrl(pick, linkUa));
     }
-    if (!info) info = await runOne('网页端', () => this.webDownloadUrl(pick));
+    if (!info) info = await runOne('网页端', () => this.webDownloadUrl(pick, linkUa));
 
     const base = { file: { id: String(file.id || fileId), name: file.name, size: Number(file.size) || 0, pickCode: pick } };
     if (!info) return { ok: false, ...base, attempts };
     return {
       ok: true,
       ...base,
-      info: { ...info, cookie: mergeCookies(this.cookieHeader, info.cdnCookie || '') },
+      info: {
+        ...info,
+        ua: info.ua || linkUa,
+        cookie: mergeCookies(this.cookieHeader, info.cdnCookie || ''),
+      },
       attempts,
     };
   }
@@ -905,25 +934,31 @@ class Api115 {
    * 两个接口都会在 `Set-Cookie` 里下发 900 秒的 CDN Cookie，必须并进下载请求的
    * Cookie，否则 CDN 回 403 `no cookie value`。
    */
-  async downloadUrl(pickCode) {
-    return this.cached(`link:${pickCode}`, 120000, async () => {
+  async downloadUrl(pickCode, { ua = '' } = {}) {
+    // 302 给播放器时，直链必须用播放器自己的 UA 取；代理则用服务端 UA。
+    const linkUa = sanitizeUserAgent(ua) || getClientUA();
+    return this.cached(`link:${pickCode}:${uaCacheKey(linkUa)}`, 120000, async () => {
       const attempts = [
-        ['电脑端', () => this.appDownloadUrl(pickCode)],
+        ['电脑端', () => this.appDownloadUrl(pickCode, linkUa)],
         [
           '电脑端(刷新版本)',
           async () => {
             await refreshClientVersion(true);
-            return this.appDownloadUrl(pickCode);
+            return this.appDownloadUrl(pickCode, linkUa);
           },
         ],
-        ['网页端', () => this.webDownloadUrl(pickCode)],
+        ['网页端', () => this.webDownloadUrl(pickCode, linkUa)],
       ];
       const errors = [];
       let lastStatus = 0;
       for (const [label, attempt] of attempts) {
         try {
           const info = await attempt();
-          return { ...info, cookie: mergeCookies(this.cookieHeader, info.cdnCookie || '') };
+          return {
+            ...info,
+            ua: info.ua || linkUa,
+            cookie: mergeCookies(this.cookieHeader, info.cdnCookie || ''),
+          };
         } catch (err) {
           lastStatus = (err && err.status) || 0;
           errors.push(`${label}：${(err && err.message) || String(err)}`);
@@ -948,25 +983,25 @@ class Api115 {
   }
 
   /** 网页端换链：GET webapi/files/download?pickcode=…，返回 data 里带 url。 */
-  async webDownloadUrl(pickCode) {
+  async webDownloadUrl(pickCode, ua = getClientUA()) {
     await refreshClientVersion();
-    const ua = getClientUA();
+    const linkUa = sanitizeUserAgent(ua) || getClientUA();
     const { json, headers } = await this.call(
       `${BASE.web}/files/download?pickcode=${encodeURIComponent(pickCode)}`,
       {
-        headers: downloadHeaders({ ua, method: 'GET' }),
+        headers: downloadHeaders({ ua: linkUa, method: 'GET' }),
         timeout: 30000,
         wantHeaders: true,
       }
     );
-    const info = normalizeDownload(json.data, pickCode, ua);
+    const info = normalizeDownload(json.data, pickCode, linkUa);
     return { ...info, cdnCookie: cookiesFromHeaders(headers) };
   }
 
   /** 旧 app 客户端换链（m115 加密）：大文件只能走它。 */
-  async appDownloadUrl(pickCode) {
+  async appDownloadUrl(pickCode, ua = getClientUA()) {
     await refreshClientVersion();
-    const ua = getClientUA();
+    const linkUa = sanitizeUserAgent(ua) || getClientUA();
     const key = m115.generateKey();
     const payload = JSON.stringify({ pickcode: pickCode });
     const encoded = m115.encode(Buffer.from(payload, 'utf8'), key);
@@ -974,7 +1009,7 @@ class Api115 {
       `${BASE.pro}/app/chrome/downurl?t=${Math.floor(Date.now() / 1000)}`,
       {
         form: { data: encoded },
-        headers: downloadHeaders({ ua }),
+        headers: downloadHeaders({ ua: linkUa }),
         timeout: 60000,
         wantHeaders: true,
       }
@@ -986,7 +1021,7 @@ class Api115 {
     } catch {
       throw new ApiError('cannot decode download url payload', { body: decoded.slice(0, 200) });
     }
-    const info = normalizeDownload(parsed[pickCode] || Object.values(parsed)[0], pickCode, ua);
+    const info = normalizeDownload(parsed[pickCode] || Object.values(parsed)[0], pickCode, linkUa);
     return { ...info, cdnCookie: cookiesFromHeaders(headers) };
   }
 
@@ -1283,6 +1318,7 @@ module.exports = {
   toNumber,
   clientUa,
   getClientUA,
+  sanitizeUserAgent,
   parseClientVersion,
   downloadHeaders,
   refreshClientVersion,

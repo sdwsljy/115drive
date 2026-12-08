@@ -11,7 +11,7 @@ const { decompressBlock } = require('../lib/lz4');
 const m115 = require('../lib/crypto-m115');
 const { Ec115Cipher, crc32 } = require('../lib/crypto-ec115');
 const { RateLimiter, TtlCache, Semaphore, isThrottleError } = require('../lib/ratelimit');
-const { Api115 } = require('../lib/api115');
+const { Api115, sanitizeUserAgent } = require('../lib/api115');
 
 const tests = [];
 function test(name, fn) {
@@ -242,6 +242,15 @@ test('api115: cached() de-duplicates concurrent requests', async () => {
   api.invalidate();
   await api.cached('files:k', 1000, fn);
   assert.strictEqual(calls, 2);
+});
+
+test('api115: 播放器 UA 清理控制字符，超长 UA 直接弃用而不是截断', () => {
+  assert.equal(sanitizeUserAgent('  Emby/4.8.0.0\r\nX-Test: 1  '), 'Emby/4.8.0.0 X-Test: 1');
+  assert.equal(sanitizeUserAgent(''), '');
+  assert.equal(sanitizeUserAgent(null), '');
+  // 超长时截断会让「换链用的 UA」和播放器真正发出的 UA 不一致，只能整体弃用。
+  assert.equal(sanitizeUserAgent('a'.repeat(513)), '');
+  assert.equal(sanitizeUserAgent('a'.repeat(512)).length, 512);
 });
 
 (async () => {

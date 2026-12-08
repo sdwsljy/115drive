@@ -92,6 +92,23 @@ function normalizeSettings(raw = {}) {
 }
 
 /** 单个路径段消毒：网盘文件名不可信，`.`、`..`、NUL 一律不能进入本地路径。 */
+/**
+ * Windows 上杀毒软件/索引服务偶尔会短暂占用刚写出的临时文件，rename 报 EPERM/EBUSY。
+ * 这不是数据错误，退避重试几次即可；Linux 上通常一次成功。
+ */
+async function renameWithRetry(from, to, attempts = 5) {
+  for (let i = 0; ; i += 1) {
+    try {
+      await fsp.rename(from, to);
+      return;
+    } catch (err) {
+      const transient = err && ['EPERM', 'EBUSY', 'EACCES'].includes(err.code);
+      if (!transient || i >= attempts - 1) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 50 * (i + 1)));
+    }
+  }
+}
+
 function safeRelSegment(value) {
   return String(value)
     .replace(/\\/g, '/')
@@ -912,7 +929,7 @@ class SyncManager {
       await fsp.mkdir(this.dir, { recursive: true });
       const tmp = `${this.indexFile()}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       await fsp.writeFile(tmp, JSON.stringify(payload), { mode: 0o600 });
-      await fsp.rename(tmp, this.indexFile());
+      await renameWithRetry(tmp, this.indexFile());
     };
     this.indexChain = (this.indexChain || Promise.resolve()).then(run, run);
     return this.indexChain;
@@ -925,7 +942,7 @@ class SyncManager {
     const file = this.stateFile(task.id);
     const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     await fsp.writeFile(tmp, JSON.stringify({ version: STATE_VERSION, entries }), { mode: 0o600 });
-    await fsp.rename(tmp, file);
+    await renameWithRetry(tmp, file);
   }
 
   async persist(task) {

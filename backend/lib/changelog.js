@@ -8,6 +8,17 @@
  */
 const CHANGELOG = [
   {
+    version: '2.0.5',
+    date: '2026-12-09',
+    items: [
+      '302 播放改用播放器自己的 User-Agent 换链并匿名探测；探测失败自动回退代理，不再出现「302 出去 403」',
+      '代理播放遇到 115 直链 403/410 时，自动清缓存、强制重新换链并重试一次；换链失败结果只缓存 30 秒，坏文件不会反复打 115',
+      '播放链接按「文件 + 播放器 UA」缓存 2 分钟，拖动进度条产生的 Range 请求不再每段都换链',
+      '代理透传 If-Range / If-None-Match，播放统计增加重试、失败和最近一次播放方式',
+      '新增 DRIVE_PLAY_PROBE_TIMEOUT_MS、DRIVE_PLAY_PROXY_TIMEOUT_MS、DRIVE_PLAY_SKIP_PROBE、DRIVE_PLAY_HEAD_302 调优项',
+    ],
+  },
+  {
     version: '2.0.4',
     date: '2026-12-08',
     items: [

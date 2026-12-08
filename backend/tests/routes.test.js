@@ -45,12 +45,14 @@ function fakeCtx(options = {}) {
       const file = FILES[id];
       return file ? [file] : [];
     },
-    async downloadUrl(pickCode) {
+    async downloadUrl(pickCode, opts = {}) {
       state.downloadCalls.push(pickCode);
       const url = options.cdn ? `${options.cdn}/${pickCode}` : `https://cdn.test/${pickCode}`;
-      return { url, fileName: `${pickCode}.mkv` };
+      return { url, fileName: `${pickCode}.mkv`, ua: opts.ua || 'Mozilla/5.0 115Browser/36.0.1' };
     },
-    async explainLink(fileId) {
+    async explainLink(fileId, opts = {}) {
+      state.explainUas = state.explainUas || [];
+      state.explainUas.push(opts.ua || '');
       const list = await this.getFileInfo(fileId);
       const file = Array.isArray(list) ? list[0] : null;
       if (!file) return { ok: false, attempts: [], error: '文件不存在或已删除' };
@@ -63,11 +65,11 @@ function fakeCtx(options = {}) {
           attempts: [{ name: '电脑端', ok: false, status: 403, message: 'HTTP 403 文件已删除或封禁' }],
         };
       }
-      const info = await this.downloadUrl(file.pickCode);
+      const info = await this.downloadUrl(file.pickCode, { ua: opts.ua });
       return {
         ok: true,
         file: { id: file.id, name: file.name, size: Number(file.size) || 0, pickCode: file.pickCode },
-        info: { ...info, ua: 'Mozilla/5.0 115Browser/36.0.1', cookie: 'UID=1; CID=2' },
+        info: { ...info, ua: opts.ua || 'Mozilla/5.0 115Browser/36.0.1', cookie: 'UID=1; CID=2' },
         attempts: [{ name: '电脑端', ok: true, status: 200, message: '' }],
       };
     },
@@ -401,9 +403,9 @@ async function withServer(fn, options = {}) {
   }
 }
 
-function get(base, p) {
+function get(base, p, options = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.get(base + p, (res) => {
+    const req = http.get(base + p, { headers: options.headers || {} }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => (body += chunk));
@@ -543,10 +545,17 @@ test('索引树：已展开目录读本地，未展开目录回源并补录（�
 });
 
 /** 起一个假 CDN，记录收到的请求头，并回固定内容。 */
-async function fakeCdn(payload = 'hello-115') {
+async function fakeCdn(payload = 'hello-115', { failFirst = 0 } = {}) {
   const seen = [];
+  let failures = failFirst;
   const server = http.createServer((req, res) => {
     seen.push({ url: req.url, headers: req.headers });
+    if (failures > 0) {
+      failures -= 1;
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('expired');
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'video/x-matroska', 'Content-Length': Buffer.byteLength(payload) });
     res.end(payload);
   });
@@ -1131,15 +1140,65 @@ test('文件夹下载按相对当前目录的路径建根目录', async () => {
   });
 });
 
-test('STRM 播放：自动模式探测到直链可匿名访问 → 302 跳转', async () => {
+test('STRM 播放：自动模式探测到直链可匿名访问 → 302 跳转（用播放器 UA 换链）', async () => {
+  await withServer(async (base, state) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const playerUa = 'Emby/4.8.0.0 (Linux; Android 12)';
+    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`, {
+      headers: { 'user-agent': playerUa },
+    });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.location, `https://cdn.test/${FILES[id].pickCode}`);
+    assert.equal(res.headers['content-length'], '0');
+    assert.equal(res.headers['cache-control'], 'no-store');
+    assert.deepEqual(state.explainUas, [playerUa]);
+  });
+});
+
+test('STRM 播放：302 模式探测失败也要回退代理，不能盲跳', async () => {
+  const payload = Buffer.from('redirect-fallback-bytes');
+  const cdn = await fakeCdn(payload);
   await withServer(async (base) => {
     const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
     const exp = sigExpiry();
     const sig = sign('test-secret', id, exp);
-    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`);
-    assert.equal(res.status, 302);
-    assert.match(String(res.headers.location), /^https:\/\//);
-    assert.equal(res.headers['cache-control'], 'no-store');
+    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`, {
+      headers: { 'user-agent': 'Emby/4.8.0.0' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body, payload.toString());
+  }, { cdn: cdn.base, strmMode: 'redirect', probeRedirect: false });
+  await cdn.close();
+});
+
+test('STRM 播放：不同播放器 UA 不能共用换链缓存', async () => {
+  await withServer(async (base, state) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const url = `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`;
+    const one = await get(base, url, { headers: { 'user-agent': 'Emby/4.8.0.0' } });
+    const two = await get(base, url, { headers: { 'user-agent': 'VLC/3.0.20 LibVLC/3.0.20' } });
+    assert.equal(one.status, 302);
+    assert.equal(two.status, 302);
+    assert.deepEqual(state.explainUas, ['Emby/4.8.0.0', 'VLC/3.0.20 LibVLC/3.0.20']);
+  });
+});
+
+test('STRM 播放：同一文件 + 同一 UA 的换链在 2 分钟内只做一次', async () => {
+  await withServer(async (base, state) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const url = `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`;
+    const ua = 'Emby/4.8.0.0 (Linux; Android 12)';
+    const one = await get(base, url, { headers: { 'user-agent': ua } });
+    const two = await get(base, url, { headers: { 'user-agent': ua } });
+    assert.equal(one.status, 302);
+    assert.equal(two.status, 302);
+    assert.equal(state.explainUas.length, 1, '重复播放应复用换链结果');
   });
 });
 
@@ -1156,6 +1215,37 @@ test('STRM 播放：探测到直链不能匿名访问 → 自动退回代理并�
     assert.equal(res.headers['accept-ranges'], 'bytes');
   }, { cdn: cdn.base, probeRedirect: false });
   await cdn.close();
+});
+
+test('STRM 播放：代理遇到 403 会清缓存重新换链再重试一次', async () => {
+  const payload = Buffer.from('retry-after-403');
+  const cdn = await fakeCdn(payload, { failFirst: 1 });
+  await withServer(async (base, state) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    // 不带 UA：走代理；第一次 CDN 403，路由应重新换链并重试一次。
+    const res = await get(base, `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.body, payload.toString());
+    assert.equal(cdn.seen.length, 2, '第一次 403 后应重新请求一次 CDN');
+    assert.equal(state.explainUas.length, 2, '403 后应强制重新换链');
+  }, { cdn: cdn.base });
+  await cdn.close();
+});
+
+test('STRM 播放：换链失败结果短缓存，连续请求不会反复打 115', async () => {
+  await withServer(async (base, state) => {
+    const id = Object.keys(FILES).find((k) => FILES[k].pickCode && !FILES[k].isDir);
+    const exp = sigExpiry();
+    const sig = sign('test-secret', id, exp);
+    const url = `/p/${encodeURIComponent(id)}?sig=${sig}&exp=${exp}`;
+    const one = await get(base, url);
+    const two = await get(base, url);
+    assert.equal(one.status, 502);
+    assert.equal(two.status, 502);
+    assert.equal(state.explainUas.length, 1, '30 秒内应复用失败结果');
+  }, { linkBroken: true, probeRedirect: false });
 });
 
 test('STRM 播放：签名不对返回 403', async () => {

@@ -64,34 +64,43 @@ async function probeAnonymous(url, { ua = PROBE_UA, timeoutMs = 8000 } = {}) {
 
 /** 带 TTL 的探测结果缓存（key 用 fileId，避免同名文件互相影响）。 */
 class LinkProbe {
-  constructor({ ttlMs = 5 * 60 * 1000, max = 500 } = {}) {
+  constructor({ ttlMs = 5 * 60 * 1000, failureTtlMs = 30 * 1000, max = 500 } = {}) {
     this.ttlMs = ttlMs;
+    // 失败结果只短缓存：CDN 节点抽风/限流是暂时的，30 秒后让播放再试一次，
+    // 不然一次探测失败会让这个文件在 5 分钟内都只能走代理。
+    this.failureTtlMs = failureTtlMs;
     this.max = max;
     this.map = new Map();
   }
 
-  get(fileId) {
-    const hit = this.map.get(String(fileId));
+  get(key) {
+    const hit = this.map.get(key);
     if (!hit) return null;
-    if (Date.now() - hit.at > this.ttlMs) {
-      this.map.delete(String(fileId));
+    if (Date.now() - hit.at > (hit.ttlMs || this.ttlMs)) {
+      this.map.delete(key);
       return null;
     }
     return hit;
   }
 
-  set(fileId, value) {
-    const key = String(fileId);
+  set(key, value) {
     this.map.delete(key);
-    this.map.set(key, { ...value, at: Date.now() });
+    this.map.set(key, { ...value, at: Date.now(), ttlMs: value.ok ? this.ttlMs : this.failureTtlMs });
     if (this.map.size > this.max) {
       const oldest = this.map.keys().next().value;
       if (oldest !== undefined) this.map.delete(oldest);
     }
   }
 
-  clear() {
-    this.map.clear();
+  clear(fileId) {
+    if (fileId === undefined) {
+      this.map.clear();
+      return;
+    }
+    const prefix = `${String(fileId)}\0`;
+    for (const key of this.map.keys()) {
+      if (key.startsWith(prefix)) this.map.delete(key);
+    }
   }
 
   /**
@@ -100,11 +109,14 @@ class LinkProbe {
    * @param {string} url 换到的直链
    */
   async inspect(fileId, url, options = {}) {
-    const cached = this.get(fileId);
+    // 302 后播放器用自己的 UA 请求 CDN，探测也必须用同一个 UA；
+    // 不同播放器的结果不能共用缓存，否则会把「这个 UA 能播」错误地套到另一个 UA 上。
+    const key = `${String(fileId)}\0${String(options.ua || '')}`;
+    const cached = this.get(key);
     if (cached && cached.url === url) return cached;
     const result = await probeAnonymous(url, options);
     const value = { ...result, url };
-    this.set(fileId, value);
+    this.set(key, value);
     return value;
   }
 }

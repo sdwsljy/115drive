@@ -12,7 +12,7 @@ const { LinkProbe, probeAnonymous } = require('./linkprobe');
 const { mimeFor } = require('./util');
 const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
-const { ApiError, UA } = require('./api115');
+const { ApiError, UA, sanitizeUserAgent } = require('./api115');
 const login = require('./login');
 const { request } = require('./http');
 const { Semaphore } = require('./ratelimit');
@@ -22,6 +22,11 @@ const { verify, normalizeBase, currentPlayPort } = require('./strm');
 const { fingerprintFiles } = require('./index');
 
 const MAX_JSON_BODY = 2 * 1024 * 1024;
+// 代理播放的上游超时：磁盘慢/大文件首包慢时可调大，默认 60 秒。
+const PROXY_TIMEOUT_MS = Math.min(
+  300000,
+  Math.max(5000, Number(process.env.DRIVE_PLAY_PROXY_TIMEOUT_MS) || 60000),
+);
 // 单文件上传上限：默认 10GB；防止端口一旦可达就把数据盘打满。
 const MAX_UPLOAD_BYTES = Math.max(
   1024 * 1024,
@@ -143,8 +148,8 @@ function contentDisposition(name, inline) {
   return `${inline ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
-/** Streams a remote 115 url to the client as a file download. */
-async function proxyStream(req, res, url, { fileName = '', cookie = '', ua = '' } = {}) {
+/** 打开一个到 115 CDN 的 GET，返回未消费的 IncomingMessage（Range 等由调用方决定）。 */
+async function openProxyUpstream(req, url, { cookie = '', ua = '' } = {}) {
   const headers = {
     'User-Agent': ua || UA.desktop,
     Referer: 'https://115.com/',
@@ -153,19 +158,41 @@ async function proxyStream(req, res, url, { fileName = '', cookie = '', ua = '' 
   if (cookie) headers.Cookie = cookie;
   // 透传 Range：浏览器/下载器续传、部分播放器都靠它，丢掉就只能整文件重下。
   if (req.headers.range) headers.Range = req.headers.range;
+  // 续传/条件请求相关的头也透传，避免播放器拖动后拿到整文件 200。
+  for (const key of ['if-range', 'if-none-match']) {
+    if (req.headers[key]) headers[key] = req.headers[key];
+  }
 
-  const upstream = await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const target = new URL(url);
     const transport = target.protocol === 'http:' ? require('node:http') : require('node:https');
     const r = transport.request(
       target,
-      { method: 'GET', headers, timeout: 60000 },
+      { method: 'GET', headers, timeout: PROXY_TIMEOUT_MS },
       (response) => resolve(response)
     );
     r.on('timeout', () => r.destroy(new Error('upstream timeout')));
     r.on('error', reject);
     r.end();
   });
+}
+
+/** Streams a remote 115 url to the client as a file download. */
+async function proxyStream(req, res, url, { fileName = '', cookie = '', ua = '', onAuthError = null } = {}) {
+  let link = { url, cookie, ua };
+  let upstream = await openProxyUpstream(req, link.url, link);
+  let retried = false;
+
+  // 115 直链可能比缓存更早失效：代理时第一次遇到 403/410，清缓存换一条新链再试一次。
+  if ((upstream.statusCode === 403 || upstream.statusCode === 410) && typeof onAuthError === 'function') {
+    upstream.resume();
+    const fresh = await Promise.resolve(onAuthError(upstream.statusCode)).catch(() => null);
+    if (fresh && fresh.url) {
+      retried = true;
+      link = { url: fresh.url, cookie: fresh.cookie || link.cookie, ua: fresh.ua || link.ua };
+      upstream = await openProxyUpstream(req, link.url, link);
+    }
+  }
 
   const passthrough = ['content-type', 'content-length', 'last-modified', 'etag', 'content-range', 'accept-ranges'];
   const outHeaders = {};
@@ -190,6 +217,7 @@ async function proxyStream(req, res, url, { fileName = '', cookie = '', ua = '' 
     if (!res.headersSent) res.writeHead(502);
     res.destroy(err);
   }
+  return { retried, status: upstream.statusCode };
 }
 
 /** 115 的缩略图/CDN 域名白名单（含子域）。
@@ -1799,13 +1827,99 @@ function makeRouter(ctx) {
     sendJson(res, 200, { ok: true, tasks: sync.list() });
   });
 
-  // 播放端点：/app/115drive/p/<fileId>?sig=...&v=1
-  // 只信任自己签出来的 sig（不过期），换链接口按需调用，不做任何缓存落盘。
+  // 播放端点：/app/115drive/p/<fileId>?sig=...&v=2
+  // 只信任自己签出来的 sig；换链结果按「文件 + 播放器 UA」缓存 2 分钟，Range 分段不会每段都打 115。
   const PLAY_RE = /^\/p\/([^/]+)$/;
-  // 直链可用性探测（302 能不能用），按文件缓存 5 分钟。
-  const playProbe = new LinkProbe({ ttlMs: 5 * 60 * 1000 });
+  const PLAY_LINK_TTL_MS = 120000;
+  // redirect 模式可跳过 CDN 探测（用户明确接受 403 风险时用），默认仍然探测。
+  const SKIP_REDIRECT_PROBE = /^(1|true|yes)$/i.test(String(process.env.DRIVE_PLAY_SKIP_PROBE || ''));
+  // 个别播放器要求 HEAD 与 GET 返回同一状态码；默认关闭，避免破坏依赖 HEAD 取长度的客户端。
+  const HEAD_REDIRECT = /^(1|true|yes)$/i.test(String(process.env.DRIVE_PLAY_HEAD_302 || ''));
+  // Emby 的 HEAD 请求会等这次探测，8 秒太久；4 秒还没结果就直接代理，别让播放器干等。
+  const PLAY_PROBE_TIMEOUT_MS = Math.min(
+    15000,
+    Math.max(1000, Number(process.env.DRIVE_PLAY_PROBE_TIMEOUT_MS) || 4000),
+  );
+  const playLinkCache = new Map();
+  const playLinkPending = new Map();
+  const playLinkFailures = new Map();
+  const PLAY_LINK_FAILURE_TTL_MS = 30 * 1000;
+  // 直链可用性探测（302 能不能用），按「文件 + UA」缓存；失败只缓存 30 秒。
+  const playProbe = new LinkProbe({ ttlMs: 5 * 60 * 1000, failureTtlMs: 30 * 1000 });
   // 播放方式统计，给「STRM 媒体库」状态卡展示，也方便排查 Emby 那边到底走的是哪种。
-  const playStats = { redirect: 0, proxy: 0, fallback: 0 };
+  const playStats = {
+    redirect: 0,
+    proxy: 0,
+    fallback: 0,
+    retry: 0,
+    error: 0,
+    lastMode: '',
+    lastError: '',
+    lastAt: 0,
+  };
+
+  /** 日志里不打印完整 UA（可能很长/带设备信息），只留前 8 位 + 长度方便对照。 */
+  function uaTag(ua) {
+    if (!ua) return '-';
+    return `${ua.slice(0, 8)}…(${ua.length})`;
+  }
+
+  function rememberPlayLink(key, value) {
+    playLinkFailures.delete(key);
+    playLinkCache.delete(key);
+    playLinkCache.set(key, { at: Date.now(), value });
+    if (playLinkCache.size > 300) {
+      const oldest = playLinkCache.keys().next().value;
+      if (oldest !== undefined) playLinkCache.delete(oldest);
+    }
+  }
+
+  function rememberPlayFailure(key, value) {
+    playLinkFailures.delete(key);
+    playLinkFailures.set(key, { at: Date.now(), value });
+    if (playLinkFailures.size > 300) {
+      const oldest = playLinkFailures.keys().next().value;
+      if (oldest !== undefined) playLinkFailures.delete(oldest);
+    }
+  }
+
+  function forgetPlayLink(fileId, ua) {
+    const key = `${fileId}\0${ua}`;
+    playLinkCache.delete(key);
+    playLinkFailures.delete(key);
+  }
+
+  /**
+   * 同一个文件 + 同一个播放器 UA 的换链只做一次。
+   * 115 的 CDN 签名绑定取链 UA（f=1），所以 key 必须带 UA，不能跨播放器复用。
+   */
+  function resolvePlayLink(fileId, ua, { force = false } = {}) {
+    const key = `${fileId}\0${ua}`;
+    if (!force) {
+      const hit = playLinkCache.get(key);
+      if (hit && Date.now() - hit.at < PLAY_LINK_TTL_MS) return Promise.resolve(hit.value);
+      const failed = playLinkFailures.get(key);
+      if (failed && Date.now() - failed.at < PLAY_LINK_FAILURE_TTL_MS) return Promise.resolve(failed.value);
+      if (playLinkPending.has(key)) return playLinkPending.get(key);
+    }
+    const pending = getApi()
+      .explainLink(fileId, ua ? { ua } : {})
+      .then((value) => {
+        if (value && value.ok) rememberPlayLink(key, value);
+        else if (!force) rememberPlayFailure(key, value || { ok: false, error: '换链失败' });
+        return value;
+      })
+      .catch((err) => {
+        const failure = { ok: false, error: err.message, attempts: [] };
+        if (!force) rememberPlayFailure(key, failure);
+        return failure;
+      })
+      .finally(() => {
+        if (playLinkPending.get(key) === pending) playLinkPending.delete(key);
+      });
+    playLinkPending.set(key, pending);
+    return pending;
+  }
 
   async function playStrm(req, res, url, match) {
     let fileId;
@@ -1819,13 +1933,39 @@ function makeRouter(ctx) {
     if (!secret || !verify(secret, fileId, sig, url.searchParams.get('exp'))) {
       throw Object.assign(new Error('播放地址无效或已失效，请重新生成 STRM'), { status: 403, code: 'BAD_SIGNATURE' });
     }
-    // 播放失败时要把三条换链路径的原始错误带给用户，而不是一句 403。
-    const resolved = await getApi().explainLink(fileId);
+
+    const mode = (config.strm && config.strm.mode) || 'auto';
+    const wantsRedirect = mode === 'redirect' || mode === 'auto';
+    // 302 必须是播放器自己的 UA 去取链；代理模式用服务端 UA，避免把播放器 UA 写进服务端下载缓存。
+    const playerUa = wantsRedirect ? sanitizeUserAgent(req.headers['user-agent']) : '';
+    const resolve = async (ua, opts) => {
+      try {
+        return await resolvePlayLink(fileId, ua, opts);
+      } catch (err) {
+        return { ok: false, error: err.message, attempts: [] };
+      }
+    };
+
+    let resolveUa = playerUa;
+    let resolved = await resolve(resolveUa);
+    let usedServerFallback = false;
+    if (!resolved.ok && wantsRedirect && playerUa) {
+      // 部分播放器 UA 不是 115 能识别的客户端标识：换链会失败。
+      // 这时退回服务端 UA 换链，但只能走代理，不能再 302（CDN 签名对不上播放器 UA）。
+      usedServerFallback = true;
+      resolveUa = '';
+      playStats.fallback += 1;
+      console.log(`[115drive] STRM 播放器 UA 换链失败，改用服务端 UA 兜底并走代理：${fileId} ${resolved.error || ''}`);
+      resolved = await resolve(resolveUa);
+    }
     if (!resolved.ok) {
       const why = (resolved.attempts || [])
         .map((it) => `${it.name}：${it.message || '失败'}`)
         .join('；');
       const message = resolved.error || `无法为这个文件换取播放地址（${why}）`;
+      playStats.error += 1;
+      playStats.lastError = message;
+      playStats.lastAt = Date.now();
       console.error(`[115drive] STRM 播放失败：${fileId} ${message}`);
       res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(`STRM 播放失败\n\n${message}\n\n如果文件确实还在网盘里，请到「STRM 媒体库」点「全量重建」再试；文件被删除或封禁时只能重新下一次。`);
@@ -1836,15 +1976,49 @@ function makeRouter(ctx) {
     if (!info.contentType && typeof mimeFor === 'function') {
       try { info.contentType = mimeFor(info.fileName || (resolved.file && resolved.file.name) || ''); } catch {}
     }
+
+    const signedUa = sanitizeUserAgent(info.ua);
+    // 只有「用播放器 UA 换链成功、且没有回退服务端 UA」才允许 302：
+    // 115 CDN 的签名绑定取链 UA，UA 对不上 302 出去就是 403。
+    const canRedirect = Boolean(wantsRedirect && playerUa && !usedServerFallback && signedUa === playerUa);
+    const probeRedirect = () => (typeof ctx.probePlayLink === 'function'
+      ? ctx.probePlayLink(fileId, info.url, playerUa)
+      : playProbe.inspect(fileId, info.url, {
+        ua: playerUa,
+        timeoutMs: PLAY_PROBE_TIMEOUT_MS,
+      }));
+
+    if (req.method === 'HEAD' && HEAD_REDIRECT && canRedirect) {
+      const headProbe = await probeRedirect();
+      if (headProbe && headProbe.ok) {
+        playStats.redirect += 1;
+        playStats.lastMode = 'redirect';
+        playStats.lastAt = Date.now();
+        res.writeHead(302, {
+          Location: String(info.url),
+          'Content-Length': '0',
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+    }
+
     if (req.method === 'HEAD') {
       // Emby/Jellyfin 会先 HEAD 拿长度再决定能不能拖进度：长度必须给真实的文件大小。
-      // 注意不能盲信上游的 content-length —— 探测失败时那是 403 错误页的长度（如 77 字节），
-      // 播放器会以为整个视频只有 77 字节。只有探测成功（2xx）时才用上游的值。
-      const head = await probeAnonymous(info.url, { timeoutMs: 6000 }).catch(() => null);
-      const h = (head && head.headers) || {};
-      const upstreamLen = head && head.ok ? Number(h['content-length']) : 0;
+      // 换链响应里通常已经带 size，直接用它，避免每次 HEAD 都去 CDN 探测一次。
       const knownLen = Number(info.size) || Number(resolved.file && resolved.file.size) || 0;
-      const size = upstreamLen > 0 ? upstreamLen : knownLen;
+      let size = knownLen;
+      let h = {};
+      if (!size) {
+        // 未知大小时才探测；有播放器 UA 用播放器 UA，没有就用探测默认 UA。
+        const head = await probeAnonymous(info.url, {
+          ...(playerUa ? { ua: playerUa } : {}),
+          timeoutMs: PLAY_PROBE_TIMEOUT_MS,
+        }).catch(() => null);
+        h = (head && head.headers) || {};
+        if (head && head.ok) size = Number(h['content-length']) || 0;
+      }
       res.writeHead(200, {
         'Content-Type': info.contentType || h['content-type'] || 'application/octet-stream',
         ...(size > 0 ? { 'Content-Length': String(size) } : {}),
@@ -1854,40 +2028,68 @@ function makeRouter(ctx) {
       res.end();
       return;
     }
-    const mode = (config.strm && config.strm.mode) || 'auto';
-    let useRedirect = mode === 'redirect';
-    if (mode === 'auto') {
+
+    let useRedirect = false;
+    if (canRedirect && mode === 'redirect' && SKIP_REDIRECT_PROBE) {
+      // 用户显式跳过探测：直接 302，403 风险由调用方承担。
+      useRedirect = true;
+      console.log(`[115drive] STRM：${fileId} 302（mode=redirect，跳过探测，ua=${uaTag(playerUa)}）`);
+    } else if (canRedirect) {
       // 只有 CDN 允许匿名取（播放器没有我们的 Cookie/Referer）时才敢 302，
       // 否则 302 出去 Emby 那边就是 403 —— 自动退回代理。
-      const probe =
-        typeof ctx.probePlayLink === 'function'
-          ? await ctx.probePlayLink(fileId, info.url)
-          : await playProbe.inspect(fileId, info.url);
+      const probeStarted = Date.now();
+      const probe = await probeRedirect();
+      const probeMs = Date.now() - probeStarted;
       useRedirect = Boolean(probe && probe.ok);
       if (!useRedirect) {
         playStats.fallback += 1;
-        console.log(`[115drive] STRM 自动模式：${fileId} 直链不允许匿名访问（HTTP ${probe && probe.status}），改用代理`);
+        console.log(
+          `[115drive] STRM：${fileId} 播放器 UA 不可匿名访问（HTTP ${probe && probe.status}，${probeMs}ms），改用代理`,
+        );
+      } else {
+        console.log(
+          `[115drive] STRM：${fileId} 302（mode=${mode}，ua=${uaTag(playerUa)}，探测 ${probeMs}ms）`,
+        );
       }
     }
     if (useRedirect) {
       playStats.redirect += 1;
-      // 顺手把 http 升到 https：部分播放器/Emby 对混合内容更挑剔。
-      const location = String(info.url).replace(/^http:\/\//i, 'https://');
+      playStats.lastMode = 'redirect';
+      playStats.lastAt = Date.now();
+      // 不要擅自把 http 升成 https：115 的 CDN 节点不一定支持 https，原样 302 最稳。
       res.writeHead(302, {
-        Location: location,
+        Location: String(info.url),
+        'Content-Length': '0',
         'Cache-Control': 'no-store',
       });
       res.end();
       return;
     }
     playStats.proxy += 1;
-    await strmSlots.run(() =>
-      proxyStream(req, res, info.url, {
+    playStats.lastMode = 'proxy';
+    playStats.lastAt = Date.now();
+    await strmSlots.run(async () => {
+      await proxyStream(req, res, info.url, {
         fileName: info.fileName,
         cookie: info.cookie,
         ua: info.ua,
-      }),
-    );
+        // 缓存直链提前失效：清掉「文件 + UA」的换链缓存，强制换一条新链再代理一次。
+        onAuthError: async (status) => {
+          playStats.retry += 1;
+          console.log(`[115drive] STRM：${fileId} 直链返回 HTTP ${status}，清缓存重新换链后重试`);
+          forgetPlayLink(fileId, resolveUa);
+          const fresh = await resolve(resolveUa, { force: true });
+          if (fresh && fresh.ok && fresh.info && fresh.info.url) {
+            playStats.lastError = '';
+            return fresh.info;
+          }
+          playStats.error += 1;
+          playStats.lastError = (fresh && fresh.error) || `重新换链失败（HTTP ${status}）`;
+          playStats.lastAt = Date.now();
+          return null;
+        },
+      });
+    });
   }
 
   add('GET', PLAY_RE, playStrm);

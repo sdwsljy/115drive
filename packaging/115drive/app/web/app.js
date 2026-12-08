@@ -3290,9 +3290,16 @@ function fmtSize(bytes) {
             <div class="stat-v small">${(() => {
               const ps = (state.strm && state.strm.playStats) || {};
               const pm = (state.strm && state.strm.playMode) || 'auto';
-              return '302 ' + (ps.redirect || 0) + ' · 代理 ' + (ps.proxy || 0) + ' · 降级 ' + (ps.fallback || 0) + '（' + pm + '）';
+              return '302 ' + (ps.redirect || 0) + ' · 代理 ' + (ps.proxy || 0) + ' · 降级 ' + (ps.fallback || 0)
+                + ' · 重试 ' + (ps.retry || 0) + ' · 失败 ' + (ps.error || 0) + '（' + pm + '）';
             })()}</div>
-            <div class="stat-s">降级一直涨说明这批文件必须走代理</div>
+            <div class="stat-s">${(() => {
+              const ps = (state.strm && state.strm.playStats) || {};
+              if (!ps.lastAt) return '还没有播放记录';
+              const at = new Date(ps.lastAt).toLocaleTimeString('zh-CN', { hour12: false });
+              const mode = ps.lastMode === 'redirect' ? '302' : ps.lastMode === 'proxy' ? '代理' : (ps.lastMode || '—');
+              return '最近一次：' + mode + ' · ' + at + (ps.lastError ? ' · ' + ps.lastError : '');
+            })()}</div>
           </div>
           <div class="stat"><div class="stat-k">播放地址前缀</div><div class="stat-v small mono">${esc((st.playUrl || '') + '/<文件id>?sig=…')}</div></div>
           </div>

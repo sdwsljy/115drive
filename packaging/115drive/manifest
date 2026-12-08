@@ -1,5 +1,5 @@
 appname                = 115drive
-version                = 2.0.4
+version                = 2.0.5
 display_name           = 115 网盘助手
 desc                   = 115 网盘助手（非官方第三方客户端）：本地索引秒开目录，上传/下载、离线下载、分享浏览与单文件下载、多账号并行加速、目录同步、垃圾清理、STRM 媒体库与 403 修复；管理界面走飞牛统一网关，8099 端口仅用于播放。
 source                 = thirdparty
@@ -14,4 +14,4 @@ ctl_stop               = true
 micro_app              = true
 desktop_uidir          = ui
 desktop_applaunchname  = 115drive.main
-changelog              = 2.0.4 修复系统目录选择器、缓存/STRM 目录副作用，移除辅助账号解除限速按钮
+changelog              = 2.0.5 播放兼容性：302 用播放器 UA、直链 403 自动重换、代理条件头与统计

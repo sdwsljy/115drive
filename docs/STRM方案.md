@@ -22,22 +22,24 @@ QMediaSync（`.ref/qmediasync/`）并不是把 115 直链写进 strm，而是：
 | **B. 代理流** | 同上 URL，但不 302，由 NAS 拉 CDN 再转发给客户端 | 一定可播，支持 Range/拖动 | NAS 出带宽翻倍（CDN→NAS→客户端），4K 原盘对 NAS 网络/CPU 有压力 |
 | **C. 混合** | 默认 B，若某条直链允许匿名访问则自动 302（A） | 能省就省 | 需要探测与缓存判定 |
 
-**推荐 C**：默认代理，302 作为优化开关（`strm.mode = proxy | redirect`，默认 `proxy`）。
+**最终实现是 C 的加强版**：默认 `auto`，用**播放器自己的 UA** 换链并探测，能匿名取才 302，否则代理；302 失败不盲跳，代理遇到 403 还会重新换链重试一次。
 
-## 2. 播放端点设计
+## 2. 播放端点设计（2.0.5 实际实现）
 
 ```
-GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&v=1
+GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&exp=<到期秒>&v=2
 ```
 
-- `sig = HMAC-SHA256(secret, fileId + ':' + v)`，只签 fileId（**不设过期**）：strm 是长期文件，设过期就要定期批量重写；安全性靠「内网 + 可选密钥轮换」——设置页提供「重新生成密钥」按钮，点了必须重建 strm。
-- 校验：`sig` 不匹配 → 403；`fileId` 不在索引里 → 404。
+- `sig = HMAC-SHA256(secret, 'strm:' + fileId + ':' + exp)` 前 32 位 hex；`exp` 按 90 天窗口取整到窗口末尾，抓不到 strm 的人无法伪造，旧链接最多 90 天后自然失效。设置页「更换密钥」会让所有链接立即失效，需要重建。
+- 校验：`exp` 缺失/非法/已过期，或 `sig` 不匹配 → 403 `BAD_SIGNATURE`；不再接受 1.6.3 的 `v=1` 旧签名。
+- 换链必须**用播放器请求的 User-Agent**：115 CDN 的直链签名绑定取链 UA（`f=1`），拿服务端 UA 换链再 302 给播放器会 403。播放器 UA 换链失败时退回服务端 UA，但只能走代理。
 - 行为：
-  1. `api.downloadUrl(pickCode)` 拿新鲜直链（已有 120s 缓存 + 走风控限流）；
-  2. `mode=redirect` 或探测到直链匿名可访问 → `302 Location: <直链>`；
-  3. 否则走 `proxyStream`：带上 `Cookie`（登录 + CDN Cookie）和签发时的 UA，透传 `Range`，回 206 与 `Content-Range`，并透出 `accept-ranges: bytes`（Emby 靠这个判断能不能拖进度条）。
-- 并发：新增 `strmSlots = Semaphore(3)`（可配 1–8），超过就排队——避免一屋子人同时拉 4K 把 NAS 打满。
-- 统计：命中数、代理字节数、302 次数、403 次数，在设置页展示。
+  1. `resolvePlayLink(fileId, ua)` 换链；结果按「文件 + UA」缓存 120 秒并单飞；失败结果短缓存 30 秒，避免坏文件反复打 115。
+  2. `auto` / `redirect`：播放器 UA 换链成功后，用同一 UA 对直链做一次匿名 HEAD/Range 探测（默认 4 秒），能匿名取才 `302 Location: <原始直链>`；`redirect` 模式探测失败也回退代理，不盲跳。
+  3. 否则 `proxyStream`：带 `Cookie`（登录 + CDN Cookie）和换链 UA，透传 `Range` / `If-Range` / `If-None-Match`，回 206 与 `Content-Range`，并透出 `accept-ranges: bytes`。上游 403/410 时清缓存、强制重新换链、再代理一次（最多一次）。
+- 并发：`strmSlots = Semaphore(config.strm.concurrency)`（1–8，默认 3），超过排队。
+- 统计：`playStats` 暴露 302 / 代理 / 降级 / 重试 / 失败 / 最近模式与错误，在设置页状态卡展示。
+- 可调项：`DRIVE_PLAY_PROBE_TIMEOUT_MS`、`DRIVE_PLAY_PROXY_TIMEOUT_MS`、`DRIVE_PLAY_SKIP_PROBE`、`DRIVE_PLAY_HEAD_302`（见 README）。
 
 ## 3. 生成器
 
@@ -59,7 +61,7 @@ GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&v=1
 
 - 目录镜像网盘结构：`<输出目录>/<网盘路径>/<文件名>.strm`；
 - 文件名清洗：替换 `\ / : * ? " < > |` 与控制字符（SMB/Windows 客户端兼容），超长截断（保留扩展名）；
-- 内容：**一行** `http://<host>:<port>/app/115drive/p/<fileId>?sig=…&v=1`，`host` 取自设置（默认按请求的 `Host` 头生成，也允许填固定域名/IP，便于反向代理）；
+- 内容：**一行** `http://<host>:<port>/app/115drive/p/<fileId>?sig=<签名>&exp=<到期秒>&v=2`，`host` 取自设置（默认按请求的 `Host` 头生成，也允许填固定域名/IP，便于反向代理）；
 - 写盘：先写 `<file>.tmp` 再 `rename`（原子），已存在且内容一致则**不写**（避免 Emby 反复扫库）。
 
 ### 3.4 增量与清理
@@ -108,7 +110,7 @@ GET/HEAD  /app/115drive/p/<fileId>?sig=<hmac>&v=1
 
 | 风险 | 对策 |
 | --- | --- |
-| 115 直链 403（Cookie/UA 绑定） | 默认代理模式；302 仅作可选优化 |
+| 115 直链 403（Cookie/UA 绑定） | 用播放器 UA 换链；302 前匿名探测；探测/代理 403 都回退代理并重试一次 |
 | NAS 带宽/CPU 被打满 | 播放并发默认 3、可降到 1；统计里能看到代理字节数 |
 | 大量小文件拖慢 SMB | 分批写入、稳定 mtime、避免重写；单目录文件数过多时提示用户分区 |
 | Emby 反复扫库 | 内容不变不重写；变更集中在增量末尾一次性落盘 |
