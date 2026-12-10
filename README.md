@@ -10,7 +10,7 @@
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**2.2.2** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**2.3.0** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -127,13 +127,17 @@ Releases 里保留了历史构建，需要回退时直接装旧版即可（覆�
 | 方式 | 地址 | 说明 |
 | --- | --- | --- |
 | 统一网关 | `http://<NAS地址>:5666/app/115drive/` | 应用中心卡片点开是这个，需要 NAS 登录态、支持 WebSocket；**管理界面只从这里进** |
-| 端口模式 | `http://<NAS地址>:8099/` | 默认只提供 302 播放（`/p/<fileId>`），不暴露管理 API；开启 Emby 媒体服务器反代后，非 `/p/` 请求转发给该端口绑定的 Emby / Jellyfin |
+| 端口模式 | `http://<NAS地址>:<安装端口>/` | 默认只提供 302 播放（`/p/<fileId>`），不暴露管理 API；开启 Emby 媒体服务器反代后，非 `/p/` 请求转发给该端口绑定的 Emby / Jellyfin |
 
-`8099` 已在 `manifest` 里用 `service_port` 声明，安装/启动前系统会检查端口冲突。服务端仍然会监听 TCP，但按 `DRIVE_TCP_MODE` 过滤请求：
+安装端口由飞牛安装向导的 `wizard_port` 决定，默认 `8099`，范围 **1024–65535**，已用 `service_port = ${wizard_port}` 写进 `manifest`；`checkport = true` 会在启动前检查端口冲突。2.3.0 起应用内**不能修改端口**，STRM 和媒体反代都强制使用这个安装端口。安装时报端口被占用，就在向导里换一个端口（例如 `18115`）再装，不需要改任何配置文件。
+
+> 自定义安装端口需要 fnOS **1.2.1200 或更高**。更老的 fnOS 请继续用 2.2.2（固定 8099）。
+
+服务端仍然会监听 TCP，但按 `DRIVE_TCP_MODE` 过滤请求：
 
 - `play`（默认）：只允许 `/p/<fileId>`、`/api/status`、`/api/about`，其它路径一律 403 `TCP_PLAY_ONLY`。Emby / Jellyfin / Infuse 走这一层就够了；如果启用了「媒体服务器反代」，其它路径会先转发给该端口绑定的上游媒体服务器，不再 403。
 - `full`：完整界面和 API 可用，但每个请求都要带访问令牌（`Authorization: Bearer <token>`、`?token=<token>`，或第一次带 `?token=` 后写入的 `drive_tcp_token` Cookie）。没有设置 `DRIVE_TCP_TOKEN` 时，服务会拒绝以 `full` 启动。
-- `off`：完全不监听 TCP，只保留网关 socket；不需要 8099 时用这个。
+- `off`：完全不监听 TCP，只保留网关 socket；不需要端口模式时用这个。
 
 需要把完整界面反代出去时，在 `$TRIM_PKGETC/tcp.env`（默认 `/var/apps/115drive/etc/tcp.env`，没有就新建）里写：
 
@@ -146,7 +150,7 @@ DRIVE_TCP_TOKEN=换成一串随机字符
 
 ```nginx
 location /115drive/ {
-    proxy_pass http://127.0.0.1:8099/;
+    proxy_pass http://127.0.0.1:8099/;   # 8099 换成安装时选的端口
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -155,7 +159,7 @@ location /115drive/ {
 }
 ```
 
-子路径反代（`https://example.com/115drive/`）在 `full` 模式下也能用：前端会自动识别前缀，接口、静态资源、STRM 播放地址都跟着走。
+子路径反代（`https://example.com/115drive/`）在 `full` 模式下也能用：前端会自动识别前缀，接口和静态资源跟着走。STRM 播放地址不跟反代路径，它始终是 `http://<本机IP>:<安装端口>/p/...`，端口不能省略。
 
 > 文件列表的实时更新走 SSE 长连接（`/api/events`）。服务端已经带上 `X-Accel-Buffering: no`，反代只需允许长连接；如果中间层强制缓冲 `text/event-stream`，实时事件会延迟，但原有刷新逻辑仍可用。单实例最多 20 条 SSE（可用 `DRIVE_MAX_SSE_CLIENTS` 调整，超出返回 503），前端断线按 3s → 6s → … → 60s 退避重连，不会每 3 秒硬撞一次。
 
@@ -430,7 +434,7 @@ token 的时间戳：115 目前认**秒级**（`t = 秒`），早期实现用的
 把索引里的视频生成为 `.strm` 文件，Emby / Jellyfin / Infuse 扫描这个目录就能播放，NAS 上不占空间、也不消耗上传带宽。
 
 - **输出目录自己设置**：在「STRM 媒体库」页点「选择文件夹」，用飞牛自带的目录选择器选一个共享盘目录（会一并获得写权限）。
-- **播放地址**：默认走应用自己的端口 `8099`，只需要填本机 IP（例如 `192.168.1.10`），自动补成 `http://192.168.1.10:8099`；也可以填完整地址（例如 `http://192.168.1.10:5666/app/115drive`）。留空时用「当前访问的主机名 + 8099」兜底。播放端要能访问这个地址。
+- **播放地址只填本机 IP**（例如 `192.168.1.10`），端口固定使用安装端口，应用内不提供端口或完整 URL 输入。生成时由后端统一写成 `http://192.168.1.10:<安装端口>/p/...`：安装端口是 `8099` 就写 `:8099`，是 `18115` 就写 `:18115`。端口必须显式出现在 `.strm` 里，不能省略，也不能依赖播放器默认端口。旧配置里如果保存过完整 URL，只提取其中的 IP，旧端口和路径丢弃。
 - **播放策略拆到独立页面**：侧边栏「302 播放」专门配置播放方式、探测和统计；「STRM 媒体库」只负责生成文件。两页共享同一份设置，不需要重建 STRM。
 - **播放模式**（在「302 播放」页切换，默认 `auto`）：
   - `auto`（默认）：先**用播放器自己的 User-Agent** 换链，再探测这条直链「不带 Cookie/Referer 能不能取到」——能就 302 让播放器直连（省 NAS 带宽），不能就自动代理回源。115 的 CDN 签名绑定取链时的 UA，所以不能拿服务端 UA 换链再丢给播放器。
@@ -443,7 +447,8 @@ token 的时间戳：115 目前认**秒级**（`t = 秒`），早期实现用的
 - **HEAD 探活**：Emby 等媒体服务器会先用 HEAD 拿文件大小。HEAD 不要求播放器 UA，也不会因为换链失败回 502；拿不到大小时返回空 200，让播放器继续发 GET。真正 GET 流时才执行严格 302 规则。
 - **播放**：应用内不再内置播放器。生成完成后，状态卡里的「最近生成」每条都有「打开」按钮，点开就是 302 直链，交给系统默认播放器；Emby / Jellyfin 则直接扫描输出目录。
 - **改访问地址会自动重写**：`.strm` 里写的是播放地址前缀，改完「访问地址」保存时会自动按新地址做一次增量重写（整批文件内容更新，路径不变），不需要手动点「全量重建」。全部重写的判定依据是「地址 + 密钥 + 签名有效期窗口」的内容指纹，存在 `strm/state.json` 里。
-- **生成内容**：每个视频一行 `http://…/app/115drive/p/<fileId>?sig=<签名>&exp=<到期时间戳>`，115 直链每次播放时现场换，不会写进文件。签名带 **90 天有效期**；过期、或者从 1.6.3 及更早版本升级上来的旧 `.strm`（只有 `sig` 没有 `exp`）会 403，执行一次「全量重建」即可。
+- **生成内容**：每个视频一行 `http://<本机IP>:<安装端口>/p/<fileId>?sig=<签名>&exp=<到期时间戳>&v=2`，端口必须显式存在；115 直链每次播放时现场换，不会写进文件。签名带 **90 天有效期**；过期、或者从 1.6.3 及更早版本升级上来的旧 `.strm`（只有 `sig` 没有 `exp`）会 403，执行一次「全量重建」即可。
+- **安装端口变了会自动重建**：升级或重装时把安装端口从 `8099` 改成别的端口，应用启动后会提示并自动做一次全量重建，把旧 `:8099` 全部改成新端口；重建失败会在下次启动重试。端口没变时不会重写旧 `.strm`。
 - **过滤**：视频扩展名、最小体积（默认 100 MB）、排除词（默认 `sample,trailer,预告,花絮`）；只处理本地索引里的文件，不进索引的子目录不会生成。
 - **增量**：只写新增/变化的文件，内容相同不重写；网盘删掉的文件对应的 strm 会被清理，空目录也会删掉（只删自己写过的）。
 - **自动同步**（默认开启）：每 **30 分钟**做一次增量（只读本地索引、按内容差异写盘，不请求 115），每 **24 小时**做一次全量。
@@ -470,13 +475,13 @@ token 的时间戳：115 目前认**秒级**（`t = 秒`），早期实现用的
 
 Emby / Jellyfin 通常会由媒体服务器进程去请求 `.strm` 里的 `/p/` 地址，这个进程**不一定带播放器自己的 User-Agent**；而 115 CDN 的签名绑定取链 UA，所以这种请求不能安全地 302。媒体服务器反代把 302 提前到“播放器 → 媒体服务器”这一层。
 
-- 在「302 播放」页底部勾选「Emby / Jellyfin」，填上游地址（例如 `http://127.0.0.1:8096`）和监听端口（默认复用 `8099`）。
-- 播放器里把 Emby / Jellyfin 服务器地址改成 `http://<NAS地址>:8099`，上游仍保留原媒体服务器地址。播放器请求流时先到本应用，本应用拿播放器的 UA 换 115 直链后 302；其它页面、API、WebSocket、Range 请求原样转发到上游。
+- 在「302 播放」页底部勾选「Emby / Jellyfin」，只填上游地址（例如 `http://127.0.0.1:8096`）。反代端口固定复用安装端口，应用内不能修改；安装时端口是 `18115`，反代就监听 `18115`。
+- 播放器里把 Emby / Jellyfin 服务器地址改成 `http://<NAS地址>:<安装端口>`，上游仍保留原媒体服务器地址。播放器请求流时先到本应用，本应用拿播放器的 UA 换 115 直链后 302；其它页面、API、WebSocket、Range 请求原样转发到上游。
 - 拦截 `/videos/<id>/stream|original`，通过 Emby API 查 `MediaSources[].Path`，识别我们的 `/p/<fileId>` 或 115 `/d/<pickcode>`。
 - 改写 `PlaybackInfo`：把 strm 媒体源的 `DirectStreamUrl` 指回本应用（`/Videos/<id>/stream?...&Static=true`），标记 DirectPlay、关闭转码并删除转码地址；`Path` 保持 Emby 原来的值不动（可能是本地 `.strm` 路径，也可能是 Emby 解析后的播放 URL）。否则客户端会绕过反代，或 Emby 服务端拿 `Path` 自己 fetch、产生没有播放器 UA 的请求，302 都不会发生。改写时会缓存原始 Path 和客户端 UA，stream 丢 token/UA 也能继续 302。
 - 任何一步失败（上游连不上、查不到 Path、没有 UA、换链失败）都**回退原样转发**，不会把媒体服务器自己的错误处理打乱；反代不启用时端口行为和以前完全一样。
 - 「302 播放」页状态卡会统计媒体反代自己的 302 / 回退 / 失败次数，播放过程中每 3 秒刷新；它和直接请求 `/p/` 的统计分开显示。
-- 需要 `DRIVE_TCP_MODE` 不是 `off`；管理界面仍只走飞牛应用入口，不会因为这个端口暴露管理 API。
+- 需要 `DRIVE_TCP_MODE` 不是 `off`；管理界面仍只走飞牛应用入口，不会因为媒体反代暴露管理 API。
 - **飞牛影音不在这个反代里**：飞牛影音客户端直接请求 `.strm` 里的 `/p/` URL，由播放器自己跟随 302 并保留 UA，不需要中间反代。若以后遇到飞牛影音服务端代请求导致 403，应单独做独立端口的反代，不能和 Emby 共用入口。
 
 接口：`GET /api/media-proxy/settings`、`POST /api/media-proxy/settings`。
@@ -529,7 +534,7 @@ STRM 播放失败
 | `downloadSettings.multiSource` | `false` | 多账号并行下载开关（默认关闭 = 转存加速），设置页切换后立即写盘 |
 | `downloadSettings.nightStart` | 空 | 夜间开始时间（`HH:MM`），配合批量下载 |
 | `grantedDownloadDirs` | 空 | 系统目录选择器授权过的目录（最多 20 条） |
-| `mediaProxy` | Emby 关闭 | 媒体服务器反代：`emby` 含 `enabled`、`upstream`、`port`；在「302 播放」页启用和修改。`fntv` 仅为 2.2.0 旧配置兼容字段，页面不再提供，升级启动和保存设置时都会自动关闭 |
+| `mediaProxy` | Emby 关闭 | 媒体服务器反代：只保留 `emby`，含 `enabled`、`upstream`；端口强制等于安装端口，不单独配置。`fntv` 仅为 2.2.0 旧配置兼容字段，升级启动和保存时都会忽略/关闭 |
 | `junkRules` | 内置 6 条 | 垃圾清理规则与上次扫描指纹 |
 | `index` | 每天 03:00 / 深度 20 / 自动核对 15s | 索引定时更新、索引深度与「自动核对」间隔（秒，0 = 关闭） |
 | `storage.indexDir` / `storage.cacheDir` | 空（用默认） | 设置页「数据位置」里迁过的索引 / 缓存目录 |
@@ -611,6 +616,7 @@ STRM 播放失败
 ```bash
 # 起本地服务（默认 8099，走 TCP；设置 socketPath 才用 unix socket）
 DATA_DIR=./.devdata PORT=8099 node backend/server.js
+# 本地验证自定义端口：TRIM_SERVICE_PORT=18115 PORT=18115 node backend/server.js
 
 # 打开 http://127.0.0.1:8099/
 ```
@@ -619,6 +625,7 @@ Windows PowerShell：
 
 ```powershell
 $env:DATA_DIR = ".\.devdata"; $env:PORT = "8099"
+# 自定义端口：$env:TRIM_SERVICE_PORT = "18115"; $env:PORT = "18115"
 node backend\server.js
 ```
 
@@ -626,17 +633,17 @@ node backend\server.js
 
 ```bash
 cd backend
-node --test        # 305 项（含 unit.test.js 的 20 项，全量跑）
+node --test        # 307 项（含 unit.test.js 的 20 项，全量跑）
 ```
 
-合计 **305** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试；2.0.0 补了符号链接逃逸（`safepath.test.js`）、播放路径放行和 token 退避用例；2.0.1/2.0.2 补了网关改写 Host、应用内自定义头识别 CSRF 的回归测试；2.0.4 补了目录选择器参数与辅助账号按钮的静态回归测试（`web-picker.test.js`）；2.0.5 补了直链 403 重试、换链失败短缓存、按 UA 隔离播放链接的回归测试；2.0.6 补了严格 302 失败直接 502、自动模式仍回退代理、无播放器 UA 严格 502、302 页只保存播放字段、设置页 auto 回显不被归一成 proxy 的回归测试；2.1.0 补了媒体反代（`mediaproxy.test.js`：Emby 302/无 UA 回退、飞牛 PlaybackInfo 缓存）、8099 转发与 `/p/` 不转发的端口测试、HEAD 换链失败空 200 的回归测试；2.1.1 补了 Emby PlaybackInfo 改写后客户端走回反代、再用播放器 UA 302 的回归测试；2.1.2 补了 header token、stream 丢 token/UA 仍靠 PlaybackInfo 缓存 302 的回归测试，并断言不再改写 `Path`；2.2.0 补了 Emby/飞牛影音双目标按端口隔离、独立端口监听、目标统计隔离的回归测试；2.2.1 补了只保留 Emby 目标时旧飞牛配置启动自动关闭、单目标独立端口监听的回归测试；2.2.2 补了顶部刷新按钮必须刷新当前页、不能跳回文件页的静态回归测试（`web-refresh.test.js`）。
+合计 **307** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试；2.0.0 补了符号链接逃逸（`safepath.test.js`）、播放路径放行和 token 退避用例；2.0.1/2.0.2 补了网关改写 Host、应用内自定义头识别 CSRF 的回归测试；2.0.4 补了目录选择器参数与辅助账号按钮的静态回归测试（`web-picker.test.js`）；2.0.5 补了直链 403 重试、换链失败短缓存、按 UA 隔离播放链接的回归测试；2.0.6 补了严格 302 失败直接 502、自动模式仍回退代理、无播放器 UA 严格 502、302 页只保存播放字段、设置页 auto 回显不被归一成 proxy 的回归测试；2.1.0 补了媒体反代（`mediaproxy.test.js`：Emby 302/无 UA 回退、飞牛 PlaybackInfo 缓存）、8099 转发与 `/p/` 不转发的端口测试、HEAD 换链失败空 200 的回归测试；2.1.1 补了 Emby PlaybackInfo 改写后客户端走回反代、再用播放器 UA 302 的回归测试；2.1.2 补了 header token、stream 丢 token/UA 仍靠 PlaybackInfo 缓存 302 的回归测试，并断言不再改写 `Path`；2.2.0 补了 Emby/飞牛影音双目标按端口隔离、独立端口监听、目标统计隔离的回归测试；2.2.1 补了只保留 Emby 目标时旧飞牛配置启动自动关闭、单目标独立端口监听的回归测试；2.2.2 补了顶部刷新按钮必须刷新当前页、不能跳回文件页的静态回归测试（`web-refresh.test.js`）；2.3.0 补了安装端口 8100 时 `normalizeBase`/STRM 必须显式写出 `:8100`、旧 URL 端口路径丢弃、manifest `${wizard_port}`/向导端口规则、媒体反代单 Emby 且强制复用安装端口的回归测试；`server-tcp.test.js` 还验证真实进程监听 `TRIM_SERVICE_PORT` 指定的安装端口，而不是回退 8099。
 
 ### 打包
 
 ```bash
 node scripts/build-fpk.js      # 拷 backend/web 到 packaging，再打成 dist/115drive_<version>_all.fpk
 node scripts/verify-fpk.js     # 解包 → 校验 checksum → 用包内代码起服务做冒烟（9 项断言）
-node scripts/bump.js 2.2.2 "改动说明"   # 同步 package.json ×2 / server.js / manifest
+node scripts/bump.js 2.3.0 "改动说明"   # 同步 package.json ×2 / server.js / manifest
 ```
 
 `fnpack` 1.3.3 在 Windows 上对输出文件 fsync 会报 `Access is denied`（连官方模板也失败），所以这里的 fpk 由 `scripts/make-fpk.js` 直接按 fnOS 的格式写 tar+gzip，产物与 fnpack 一致。
@@ -652,8 +659,9 @@ node scripts/bump.js 2.2.2 "改动说明"   # 同步 package.json ×2 / server.j
 | `desktop_applaunchname` | `115drive.main`，与 `app/ui/config` 的入口 ID 一致 |
 | 入口类型 | `iframe` + 统一网关 `gatewayPrefix=/app/115drive`、`gatewaySocket=app.sock` |
 | 入口可见性 | `allUsers: false`，只有管理员能打开（应用是全局单账号，避免普通用户操作管理员账号） |
-| `service_port` / `checkport` | `8099` / `true`：系统启动前检查端口冲突 |
-| `os_min_version` | `1.2.0401`（目录授权 API 的最低版本） |
+| `service_port` / `checkport` | `${wizard_port}` / `true`：安装向导选端口（默认 8099），启动前检查冲突 |
+| `wizard/install` / `wizard/upgrade` | `wizard_port` 数字输入，1024–65535，`TRIM_SERVICE_PORT` 由系统注入 |
+| `os_min_version` | `1.2.1200`（`${wizard_port}` 与目录授权 API 的最低版本） |
 | `cmd/main` 退出码 | 运行中 `0`、失败 `1`、未运行 `3`；失败原因写 `$TRIM_TEMP_LOGFILE` |
 | 启动就绪 | `cmd/main` 最多等 20 秒，通过 socket 请求 `/api/status` 确认返回 200 才算成功，失败会 kill 掉进程并报错 |
 | 端口安全 | TCP 默认只提供 `/p/` 播放；完整 API 要 `DRIVE_TCP_TOKEN`；管理接口只走网关 socket |
@@ -667,9 +675,9 @@ node scripts/bump.js 2.2.2 "改动说明"   # 同步 package.json ×2 / server.j
 - 应用中心里启动失败：点开应用详情，能看到 `$TRIM_TEMP_LOGFILE` 里的原因和最后 20 行日志。
 - 端口/socket 没建出来：看 `115drive.log` 里的 `starting:` 和 `fatal:` 两行。
 - 应用中心提示「启动失败」：弹窗会带 `fatal:` 那行和日志尾部。0.7.4 起启动时逐项恢复设置，单项配置坏掉只打一行「恢复失败，已退回默认值」不会阻塞启动；`cmd/main` 有 `set -u`，未赋值的环境变量会让脚本在写日志前就退出（0.7.2 修过 `GATEWAY_ONLY`，打包测试有静态检查守着）。
-- 反向代理打开是空白/403：默认 `play` 模式只提供 `/p/` 播放，打开界面会 403 `TCP_PLAY_ONLY`；要反代完整界面，按「两种访问方式」在 `tcp.env` 开 `full` + token。日志里应出现 `listening on http://0.0.0.0:8099 (play)`。
+- 反向代理打开是空白/403：默认 `play` 模式只提供 `/p/` 播放，打开界面会 403 `TCP_PLAY_ONLY`；要反代完整界面，按「两种访问方式」在 `tcp.env` 开 `full` + token。日志里应出现 `listening on http://0.0.0.0:<安装端口> (play)`。
 - 端口模式返回 401 `TCP_UNAUTHORIZED`：`full` 模式没带 token，用 `?token=…` 打开一次或加 `Authorization: Bearer …`。
-- 启动报端口 8099 被占用：`service_port` 已声明，系统会检查；释放占用，或在 `tcp.env` 写 `DRIVE_TCP_MODE=off` 只保留网关（STRM 的 8099 直连播放会受影响，需要把播放地址改成网关地址）。
+- 安装时报端口被占用：2.3.0 起在安装向导里改一个端口（1024–65535）即可，安装器会按 `service_port = ${wizard_port}` 检查冲突；已安装用户可在应用中心重装并选新端口，启动后会自动把 STRM 里的旧端口改掉。也可以写 `DRIVE_TCP_MODE=off` 只保留网关，但 STRM 的端口直连播放会受影响。
 - 下载失败：任务行「诊断」；或 `GET /app/115drive/api/debug/download/<pickcode>`。
 - 下载报「请重新登录」：这是 115 换链接口拒绝了当前 Cookie（浏览走本地索引，所以列表看着正常）。看 `GET /app/115drive/api/diag/login`：`cookie` 里 `seid`/`kid` 为 false 说明登录信息不完整，去「设置 → 账号」退出后重新扫码或粘 Cookie；重新登录成功后，因登录失效失败的任务会自动排回队列并接着已下载的部分续传（任务行也有「重新登录」按钮）。启动日志里 `cookie:` 一行同样能看到四个键是否齐全。
 - 首页配额显示不对：`GET /app/115drive/api/debug/quota` 会把 115 的原始 JSON 一起返回。
@@ -689,7 +697,7 @@ node scripts/bump.js 2.2.2 "改动说明"   # 同步 package.json ×2 / server.j
 ## 安全与免责
 
 - Cookie 与配置只存在 NAS 本机（`$TRIM_PKGVAR/data/config.json`，权限 0600），不会上传到任何第三方。配置里是明文登录态，别把 `config.json` 或带 Cookie 的日志发给别人。
-- 管理界面只走飞牛统一网关（unix socket）；8099 默认只提供 `/p/` 播放和健康检查，完整 API 必须显式开 `full` 并设置 `DRIVE_TCP_TOKEN`。入口 `allUsers: false`，只有管理员能打开——应用是全局单账号，普通用户不应该能操作管理员的 115 账号。
+- 管理界面只走飞牛统一网关（unix socket）；安装端口默认只提供 `/p/` 播放和健康检查，完整 API 必须显式开 `full` 并设置 `DRIVE_TCP_TOKEN`。入口 `allUsers: false`，只有管理员能打开——应用是全局单账号，普通用户不应该能操作管理员的 115 账号。
 - 网关会注入 `X-Trim-Userid`，应用会按它校验文件访问范围：下载目录必须在白名单（数据共享盘 / 下载目录 / 系统授权目录）之内；目录同步只接受已授权的共享目录，拒绝 `/vol*` 通配、`..`、反斜杠和编码变体。
 - 路径校验会解析符号链接：授权目录里如果有指向目录外的链接（或悬空链接），下载、同步、STRM 写盘都会拒绝，不能借链接逃出授权根。
 - 端口模式响应带 `Referrer-Policy: no-referrer` 和 `X-Content-Type-Options: nosniff`；`full` 模式的访问令牌连续失败 10 次后按 IP 退避 10 分钟（429），成功验证立即清零。

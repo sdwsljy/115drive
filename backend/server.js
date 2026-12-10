@@ -18,7 +18,7 @@ const { Api115 } = require('./lib/api115');
 const { Uploader } = require('./lib/upload');
 const { DriveIndex } = require('./lib/index');
 const { DownloadManager } = require('./lib/downloads');
-const { StrmLibrary, normalizeBase } = require('./lib/strm');
+const { StrmLibrary, normalizeBase, basePortOf } = require('./lib/strm');
 const { TransferStats } = require('./lib/stats');
 const { AccountPool } = require('./lib/accounts');
 const { TransferPipeline } = require('./lib/transfer');
@@ -44,13 +44,15 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '2.2.2',
+  version: '2.3.0',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
   tmpDir: path.join(dataDir, 'tmp'),
   socketPath: process.env.SOCKET_PATH || '',
-  port: Number(process.env.PORT || process.env.TRIM_SERVICE_PORT || 8099),
+  // fnOS 通过 manifest 的 service_port=${wizard_port} 注入 TRIM_SERVICE_PORT；
+  // PORT 只用于本地开发和测试。两者都没有时才回退 8099。
+  port: Number(process.env.TRIM_SERVICE_PORT || process.env.PORT || 8099),
   // 上架安全边界：端口模式默认只放行 STRM 播放与健康检查。
   //   play  -> 只放行 /p/、/api/status、/api/about（管理 API 只能走统一网关）
   //   full  -> 端口模式提供完整界面，但必须带 DRIVE_TCP_TOKEN
@@ -70,6 +72,10 @@ if (!['play', 'full', 'off'].includes(config.tcpMode)) {
 }
 if (config.tcpMode === 'full' && !config.tcpToken) {
   console.error('[115drive] DRIVE_TCP_MODE=full 必须同时设置 DRIVE_TCP_TOKEN，否则端口模式等于无鉴权');
+  process.exit(1);
+}
+if (!Number.isInteger(config.port) || config.port < 1024 || config.port > 65535) {
+  console.error(`[115drive] 应用端口非法：${config.port}，应由 fnOS 安装向导传入 1024-65535 的端口`);
   process.exit(1);
 }
 
@@ -479,6 +485,24 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
       throw err;
     }
   }
+
+  // 2.3.0：端口由 fnOS 安装向导分配，STRM 地址必须始终显式带当前安装端口。
+  // 旧版本保存的完整 URL 只保留主机名；如果旧端口和现在安装端口不同，
+  // 已生成的 STRM 全部失效，必须整批重建（不能只改 UI）。
+  const installPort = Number(config.port) || 8099;
+  const storedSettings = { ...DEFAULT_STRM_SETTINGS, ...(store.get('strmSettings') || {}) };
+  const previousBase = String(storedSettings.baseUrl || '').trim();
+  const previousInstallPort = Number(storedSettings.installPort) || basePortOf(previousBase) || null;
+  const normalizedBase = normalizeBase(next.baseUrl);
+  const portChanged = Boolean(previousBase && previousInstallPort && previousInstallPort !== installPort);
+  const baseChanged = Boolean(previousBase) && normalizedBase !== previousBase;
+  const migrationRequired = Boolean(normalizedBase && dir && (portChanged || baseChanged));
+  const migration = {
+    required: migrationRequired,
+    fullRebuild: portChanged,
+    previousPort: previousInstallPort,
+    installPort,
+  };
   // 密钥用于给 /p/<fileId> 生成签名；没有就生成一个，并且只在“轮换”时才覆盖。
   const secret = String(next.secret || '') || crypto.randomBytes(24).toString('hex');
   const enabled = next.enabled !== false;
@@ -490,8 +514,10 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
   const allowServerUaFallback = next.allowServerUaFallback !== false;
   config.strm = {
     dir,
-    // 允许只填本机 IP：自动补 http:// 与 :8099，播放端直接访问应用端口。
-    baseUrl: normalizeBase(next.baseUrl),
+    // 用户只填本机 IP；端口固定用 fnOS 分配的安装端口，并且在 STRM 里显式写出。
+    baseUrl: normalizedBase,
+    installPort,
+    migration,
     mode,
     concurrency,
     minSizeMB,
@@ -513,6 +539,7 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
       strmSettings: {
         dir: config.strm.dir,
         baseUrl: config.strm.baseUrl,
+        installPort: config.strm.installPort,
         mode: config.strm.mode,
         concurrency: config.strm.concurrency,
         minSizeMB: config.strm.minSizeMB,
@@ -534,61 +561,43 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
 }
 
 /**
- * 媒体服务器 302 反代（可选）：把播放器指向 NAS 端口，302 必须发生在这一层才能拿到播放器 UA。
- * Emby 和飞牛影音的播放路径、WebSocket 路径高度重叠，同一个端口无法可靠区分，
- * 所以每个目标独立端口；其中一个可以复用 8099 主端口（应用管理接口仍只走网关）。
+ * 媒体服务器 302 反代（可选）：把播放器指向 NAS 的安装端口，302 必须发生在这一层才能拿到播放器 UA。
+ * 2.3.0 起只保留 Emby / Jellyfin，并且强制复用应用安装端口；不再单独监听 8098 等端口。
+ * 管理接口仍只走飞牛统一网关，不会因为媒体反代暴露在端口上。
  */
-const MEDIA_PROXY_TARGETS = ['emby', 'fntv'];
-const MEDIA_PROXY_NAMES = { emby: 'Emby / Jellyfin', fntv: '飞牛影音' };
+const MEDIA_PROXY_TARGETS = ['emby'];
+const MEDIA_PROXY_NAMES = { emby: 'Emby / Jellyfin' };
 
 function mediaProxyMainPort() {
   return Number(config.port) || 8099;
 }
 
-function normalizeProxyPort(value, fallback) {
-  const port = Number(value);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) return fallback;
-  return port;
-}
-
-function normalizeProxyTarget(raw, fallbackPort) {
+function normalizeProxyTarget(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   return {
     enabled: source.enabled === true,
     upstream: String(source.upstream || '').trim().replace(/\/+$/, ''),
-    port: normalizeProxyPort(source.port, fallbackPort),
+    // 端口不允许应用内修改：永久等于 fnOS 安装时分配的端口。
+    port: mediaProxyMainPort(),
   };
 }
 
 function defaultMediaProxySettings() {
-  const main = mediaProxyMainPort();
-  const extra = main === 8098 ? 8097 : 8098;
   return {
-    emby: { enabled: false, upstream: '', port: main },
-    fntv: { enabled: false, upstream: '', port: extra },
+    emby: { enabled: false, upstream: '', port: mediaProxyMainPort() },
   };
 }
 
-/** 兼容 2.1.x 的 { enabled, type, upstream } 单目标配置。 */
+/** 兼容 2.1.x/2.2.x 的旧配置；飞牛影音目标统一关闭，端口统一改成安装端口。 */
 function normalizeMediaProxySettings(raw) {
-  const defaults = defaultMediaProxySettings();
   const source = raw && typeof raw === 'object' ? raw : {};
-  if (source.emby || source.fntv) {
-    return {
-      emby: normalizeProxyTarget(source.emby, defaults.emby.port),
-      fntv: normalizeProxyTarget(source.fntv, defaults.fntv.port),
-    };
-  }
-  const type = source.type === 'fntv' ? 'fntv' : 'emby';
-  const other = type === 'emby' ? 'fntv' : 'emby';
-  const migrated = normalizeProxyTarget(
-    { enabled: source.enabled, upstream: source.upstream, port: source.port },
-    mediaProxyMainPort(),
-  );
+  // 旧的飞牛影音目标不再支持，不能把它的上游当成 Emby 上游启用。
+  const legacy = source.emby || (source.type === 'fntv' ? {} : source);
   return {
-    ...defaults,
-    [type]: migrated,
-    [other]: { ...defaults[other], enabled: false, upstream: '' },
+    emby: normalizeProxyTarget({
+      enabled: legacy.enabled,
+      upstream: legacy.upstream,
+    }),
   };
 }
 
@@ -608,67 +617,37 @@ function cleanProxyUpstream(value) {
   return upstream;
 }
 
-function mediaProxyAvailable(settings) {
-  const main = mediaProxyMainPort();
-  return config.tcpMode !== 'off' || MEDIA_PROXY_TARGETS.some((name) => settings[name].enabled && settings[name].port !== main);
+function mediaProxyAvailable() {
+  // 媒体反代使用主端口；端口模式关闭时没有 TCP 入口，自然不可用。
+  return config.tcpMode !== 'off';
 }
 
 async function applyMediaProxySettings(patch = {}, { persist = false } = {}) {
   const current = normalizeMediaProxySettings({ ...(store.get('mediaProxy') || {}), ...(config.mediaProxy || {}) });
   const body = patch && typeof patch === 'object' ? patch : {};
-  let next;
-  if (body.emby || body.fntv) {
-    next = {
-      emby: { ...current.emby, ...(body.emby && typeof body.emby === 'object' ? body.emby : {}) },
-      fntv: { ...current.fntv, ...(body.fntv && typeof body.fntv === 'object' ? body.fntv : {}) },
-    };
-  } else if (body.type !== undefined) {
-    // 旧版单目标接口：切到哪个目标就只启用哪个，避免升级后两个目标抢同一端口。
-    const selected = body.type === 'fntv' ? 'fntv' : 'emby';
-    next = {
-      emby: { ...current.emby, enabled: false, upstream: '' },
-      fntv: { ...current.fntv, enabled: false, upstream: '' },
-    };
-    next[selected] = {
-      ...next[selected],
-      enabled: body.enabled === true,
-      upstream: body.upstream !== undefined ? body.upstream : next[selected].upstream,
-      port: body.port !== undefined ? body.port : next[selected].port,
-    };
-  } else {
-    next = {
-      emby: { ...current.emby, ...(body.enabled !== undefined ? { enabled: body.enabled === true } : {}), ...(body.upstream !== undefined ? { upstream: body.upstream } : {}) },
-      fntv: current.fntv,
-    };
+  const incoming =
+    body.emby && typeof body.emby === 'object'
+      ? body.emby
+      : { enabled: body.enabled, upstream: body.upstream };
+  const next = {
+    ...current.emby,
+    ...(incoming.enabled !== undefined ? { enabled: incoming.enabled === true } : {}),
+    ...(incoming.upstream !== undefined ? { upstream: incoming.upstream } : {}),
+  };
+  const target = normalizeProxyTarget(next);
+  target.upstream = cleanProxyUpstream(target.upstream);
+  if (target.enabled && !target.upstream) {
+    throw Object.assign(new Error('启用 Emby / Jellyfin 反代前要先填写上游地址'), { status: 400, code: 'BAD_UPSTREAM' });
   }
-
-  const normalized = {};
-  const usedPorts = new Map();
-  for (const name of MEDIA_PROXY_TARGETS) {
-    const target = normalizeProxyTarget(next[name], defaultMediaProxySettings()[name].port);
-    target.upstream = cleanProxyUpstream(target.upstream);
-    if (target.enabled && !target.upstream) {
-      throw Object.assign(new Error(`启用${MEDIA_PROXY_NAMES[name]}反代前要先填写上游地址`), { status: 400, code: 'BAD_UPSTREAM' });
-    }
-    if (target.enabled && target.port === mediaProxyMainPort() && config.tcpMode === 'off') {
-      throw Object.assign(new Error('端口模式已关闭，无法在 8099 主端口提供媒体反代'), { status: 400, code: 'TCP_OFF' });
-    }
-    if (target.enabled) {
-      if (usedPorts.has(target.port)) {
-        throw Object.assign(
-          new Error(`Emby 和飞牛影音不能使用同一个端口（都填了 ${target.port}）`),
-          { status: 400, code: 'PORT_CONFLICT' },
-        );
-      }
-      usedPorts.set(target.port, name);
-    }
-    normalized[name] = target;
+  if (target.enabled && config.tcpMode === 'off') {
+    throw Object.assign(new Error(`端口模式已关闭，无法在 ${mediaProxyMainPort()} 安装端口提供媒体反代`), { status: 400, code: 'TCP_OFF' });
   }
+  const normalized = { emby: target };
   config.mediaProxy = normalized;
-  if (persist) await store.set({ mediaProxy: { ...normalized, emby: { ...normalized.emby }, fntv: { ...normalized.fntv } } });
+  if (persist) await store.set({ mediaProxy: { emby: { ...target } } });
   return {
     ...normalized,
-    available: mediaProxyAvailable(normalized),
+    available: mediaProxyAvailable(),
     mainPort: mediaProxyMainPort(),
     port: mediaProxyMainPort(),
   };
@@ -1259,14 +1238,34 @@ async function main() {
     `[115drive] strm: dir=${(st && st.dir) || '-'} mode=${st ? st.mode : '-'} files=${strm.entries.size} ` +
       `auto=${strmSchedule.enabled ? `每 ${strmSchedule.intervalMinutes} 分钟增量 / 每 ${strmSchedule.fullIntervalHours} 小时全量` : 'off'}`,
   );
+  // 安装端口变了（例如升级时把 8099 改成 8100）：旧 STRM 里的端口全部失效。
+  // 启动后自动重建一次；失败就先保留旧配置，下次启动继续重试，页面也会显示待重建。
+  if (st && st.migration && st.migration.required) {
+    console.log(
+      `[115drive] strm: 安装端口 ${st.migration.previousPort || '?'} -> ${st.migration.installPort}，` +
+        `启动后按${st.migration.fullRebuild ? '全量' : '增量'}重建 STRM`,
+    );
+    const timer = setTimeout(async () => {
+      if (!config.strm.dir || strm.status().state === 'running') return;
+      try {
+        await strm.scan({
+          baseUrl: config.strm.baseUrl,
+          mode: st.migration.fullRebuild ? 'full' : 'incremental',
+        });
+        await applyStrmSettings({ baseUrl: config.strm.baseUrl, dir: config.strm.dir }, { persist: true });
+        // 落盘成功后清掉待迁移标记，页面不再提示；下次启动也不会重复重建。
+        config.strm.migration = { required: false, fullRebuild: false, previousPort: null, installPort: config.strm.installPort };
+        console.log('[115drive] strm: 安装端口/播放地址迁移重建完成');
+      } catch (err) {
+        console.error('[115drive] strm: 安装端口迁移重建失败，下次启动重试：', err.message);
+      }
+    }, 8000);
+    if (timer.unref) timer.unref();
+  }
   const mp = await safeRestore(
     '媒体反代设置',
-    // 2.2.1 起页面不再提供飞牛影音反代；旧配置即使还开着，也在启动时强制关闭。
-    () =>
-      applyMediaProxySettings(
-        { ...(store.get('mediaProxy') || {}), fntv: { enabled: false } },
-        { persist: false },
-      ),
+    // 2.3.0 起只保留 Emby，并且强制使用 fnOS 安装端口；旧 fntv/独立端口配置在这里被归一化。
+    () => applyMediaProxySettings(store.get('mediaProxy') || {}, { persist: false }),
     () => applyMediaProxySettings({}, { persist: false }),
   );
   if (mp) {
@@ -1460,7 +1459,8 @@ async function main() {
     await listenTcp(config.port);
   }
 
-  // 8099 之外的目标端口由媒体反代自己监听；某个端口失败只记在状态里，不影响主应用。
+  // 2.3.0 媒体反代只复用主安装端口，不再额外监听端口；sync 保留为空操作兼容。
+  // 额外端口若因旧配置残留而失败，只记状态，不影响主应用。
   if (ctx.mediaProxy && typeof ctx.mediaProxy.sync === 'function') {
     const mediaStatus = await ctx.mediaProxy.sync();
     for (const item of mediaStatus.listening) {

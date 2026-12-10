@@ -59,7 +59,7 @@ async function withServer(config, fn) {
   }
   const port = await freePort();
   const child = spawn(process.execPath, [SERVER], {
-    env: { ...process.env, DATA_DIR: dataDir, PORT: String(port), SOCKET_PATH: '', GATEWAY_PREFIX: '' },
+    env: { ...process.env, DATA_DIR: dataDir, PORT: String(port), TRIM_SERVICE_PORT: String(port), SOCKET_PATH: '', GATEWAY_PREFIX: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';

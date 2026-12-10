@@ -3214,6 +3214,8 @@ function fmtSize(bytes) {
     const st = state.strm || {};
     const s = st.settings || {};
     const running = st.state === 'running';
+    const playPort = Number(s.port) || 8099;
+    const baseIp = String(s.baseUrl || '').replace(/^https?:\/\//, '').replace(/:\d+$/, '');
     const secretTip = s.hasSecret ? '已有密钥（换一次会让所有播放地址失效）' : '还没有密钥（第一次生成时自动创建）';
     $('#content').innerHTML = `
       <div class="strm-grid">
@@ -3221,6 +3223,7 @@ function fmtSize(bytes) {
           <h3>STRM 媒体库</h3>
           <p class="muted small">把索引里的视频写成 <code>.strm</code> 文件，Emby / Jellyfin / Infuse 直接扫描这个目录就能播放。
             文件里只是一行播放地址，115 的直链每次播放时现场换，不会过期，也不会写进文件。</p>
+          ${s.migrationRequired ? '<div class="banner warn">安装端口/播放地址和旧版本不一致，旧 STRM 里的端口已失效；应用正在自动重建一次。如果一直失败，请点下面「全量重建」。</div>' : ''}
 
           <div class="field">
             <label>输出目录</label>
@@ -3239,10 +3242,10 @@ function fmtSize(bytes) {
           <div class="field">
             <label>播放地址（在「302 播放」页修改）</label>
             <div class="row" style="gap:8px">
-              <input id="strmBase" value="${esc(s.baseUrl || '')}" readonly style="flex:1" />
+              <input id="strmBase" value="${esc(baseIp)}" readonly style="flex:1" placeholder="还没有设置本机 IP" />
               <a class="btn" href="?view=play302" data-go="play302">去修改</a>
             </div>
-            <div class="hint">生成时会把 <code>/p/&lt;文件id&gt;?sig=…&amp;exp=…</code> 拼到这个前缀后面；播放地址只影响之后新生成的 STRM。</div>
+            <div class="hint">只填本机 IP；端口固定使用 fnOS 安装时选择的 <code>${playPort}</code>。生成的 STRM 会显式写成 <code>http://IP:${playPort}/p/&lt;文件id&gt;?sig=…</code>。</div>
           </div>
 
           <div class="row" style="gap:12px;flex-wrap:wrap">
@@ -3454,8 +3457,8 @@ function fmtSize(bytes) {
     const ps = st.playStats || {};
     const playUrl = st.playUrl || '';
     const mp = state.mediaProxy || {};
-    const mpBase = mp.playerUrl || (playUrl ? playUrl.replace(/\/p$/, '') : '');
-    const mpMainPort = Number(mp.mainPort) || 8099;
+    // 端口只有一个来源：fnOS 安装时选择的端口；页面不再提供修改入口。
+    const mpMainPort = Number(s.port) || Number(mp.mainPort) || 8099;
     const mpStats = ((st.mediaPlayStats || {}).targets) || {};
     const mpRows = [
       { key: 'emby', label: 'Emby / Jellyfin' },
@@ -3473,9 +3476,9 @@ function fmtSize(bytes) {
           </div>
 
           <div class="field" style="margin-top:16px">
-            <label>播放地址（写入 STRM 的前缀）</label>
-            <input id="play302Base" value="${esc(s.baseUrl || '')}" placeholder="192.168.1.10 或 http://192.168.1.10:8099" />
-            <div class="hint">只填 IP 会自动补 <code>http://IP:8099</code>。改这里会触发一次增量重写，让已生成的 STRM 用上新地址。</div>
+            <label>播放地址（只填本机 IP）</label>
+            <input id="play302Base" value="${esc(s.baseUrl ? s.baseUrl.replace(/^https?:\/\//, '').replace(/:\d+$/, '') : '')}" placeholder="例如 192.168.1.10" />
+            <div class="hint">只填本机 IP，端口固定使用安装时选择的 <code>${mpMainPort}</code>，应用内不能修改。STRM 地址会显式写成 <code>http://IP:${mpMainPort}/p/…</code>。</div>
             <div class="hint mono" id="play302BasePreview">${esc(playUrl ? playUrl + '/<文件id>?sig=…' : '还没设置播放地址')}</div>
           </div>
 
@@ -3556,12 +3559,12 @@ function fmtSize(bytes) {
         <div class="row" style="justify-content:space-between;align-items:flex-start">
           <div>
             <h3 style="margin-bottom:4px">媒体服务器 302 反代（Emby / Jellyfin）</h3>
-            <div class="muted small">把 Emby / Jellyfin 播放器的服务器地址指向 NAS 的 8099 端口，由本应用转发给上游，
-              并在“播放器 → 媒体服务器”这一层用播放器 UA 换链。飞牛影音客户端直接请求 <code>/p/</code> 播放，不需要这一层。</div>
+            <div class="muted small">把 Emby / Jellyfin 播放器的服务器地址指向本机 <code>http://NAS_IP:${mpMainPort}</code>，由本应用转发给上游，
+              并在“播放器 → 媒体服务器”这一层用播放器 UA 换链。端口固定使用 fnOS 安装时选择的端口，应用内不能修改。</div>
           </div>
-          <span class="tag ${mpEnabledCount ? 'ok' : 'plain'}">${mpEnabledCount ? mpEnabledCount + ' 个已启用' : '未启用'}</span>
+          <span class="tag ${mpEnabledCount ? 'ok' : 'plain'}">${mpEnabledCount ? '已启用' : '未启用'}</span>
         </div>
-        ${mp.available === false ? '<div class="banner warn" style="margin-top:12px">端口模式已关闭，且没有可用的独立端口；媒体反代不可用。</div>' : ''}
+        ${mp.available === false ? '<div class="banner warn" style="margin-top:12px">端口模式已关闭；媒体反代和播放都不可用。</div>' : ''}
         <div class="mp-targets single">
           ${mpRows
             .map(
@@ -3573,18 +3576,12 @@ function fmtSize(bytes) {
                   </label>
                   <span class="tag ${row.target.enabled ? 'ok' : 'plain'}">${row.target.enabled ? '已启用' : '未启用'}</span>
                 </div>
-                <div class="row" style="gap:12px;flex-wrap:wrap;margin-top:10px">
-                  <div class="field" style="flex:1;min-width:220px;margin:0">
-                    <label>上游地址</label>
-                    <input id="mp-${row.key}-upstream" value="${esc(row.target.upstream || '')}" placeholder="http://127.0.0.1:8096" />
-                  </div>
-                  <div class="field" style="flex:0 0 120px;margin:0">
-                    <label>监听端口</label>
-                    <input id="mp-${row.key}-port" type="number" min="1024" max="65535" value="${Number(row.target.port) || mpMainPort}" />
-                  </div>
+                <div class="field" style="margin-top:10px">
+                  <label>上游地址</label>
+                  <input id="mp-${row.key}-upstream" value="${esc(row.target.upstream || '')}" placeholder="http://127.0.0.1:8096" />
                 </div>
-                <div class="hint">播放器地址：<code>${esc(row.target.playerUrl || (mpBase ? mpBase.replace(/:\d+$/, '') + ':' + (row.target.port || mpMainPort) : '-'))}</code>
-                  ${Number(row.target.port) === mpMainPort ? '（复用 8099 主端口）' : '（独立端口）'}</div>
+                <div class="hint">播放器地址：<code>http://NAS_IP:${mpMainPort}</code>（端口来自安装设置，应用内只读）</div>
+                <div class="hint">2.3.0 起不再监听 8098 等独立端口；以前 Emby 填过独立端口地址的，请改成上面的安装端口。</div>
                 <div class="hint">${row.target.enabled ? `302 ${fmtCount(row.stats.redirect || 0)} 次 · 回退 ${fmtCount(row.stats.fallback || 0)} 次` : '启用后播放器走这个端口，才能拿到播放器 UA。'}</div>
                 ${row.error ? `<div class="hint" style="color:#c0392b">${esc(row.error)}</div>` : ''}
               </div>`,
@@ -3592,12 +3589,12 @@ function fmtSize(bytes) {
             .join('')}
         </div>
         <div class="banner" style="background:#eef4ff;border:1px solid #dbe7ff;margin:10px 0">
-          上游仍填原来的 Emby / Jellyfin 地址，播放器地址改成上面的 NAS 端口。飞牛影音走客户端直连，这里不再提供反代选项；
-          如果以后需要，它应使用独立端口，不能和 Emby 共用。
+          上游填原来的 Emby / Jellyfin 地址；播放器服务器地址改成 <code>http://NAS_IP:${mpMainPort}</code>。
+          端口与 STRM 使用同一个安装端口，应用内不提供修改。飞牛影音客户端直接请求 <code>/p/</code> 播放，不需要这一层。
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn primary" id="mpSave">保存媒体反代设置</button>
-          <span class="muted small">${mpEnabledCount ? 'Emby 媒体反代已开启，保存后会重建监听' : '勾选 Emby 并填写上游后保存'}</span>
+          <span class="muted small">${mpEnabledCount ? 'Emby 媒体反代已开启' : '勾选 Emby 并填写上游后保存'}</span>
         </div>
       </div>`;
 
@@ -3633,11 +3630,10 @@ function fmtSize(bytes) {
         if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
         try {
           const url = new URL(raw);
-          if (!url.port) url.port = '8099';
-          const pathPart = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
-          box.textContent = `${url.protocol}//${url.host}${pathPart}/<文件id>?sig=…`;
+          const host = url.hostname.replace(/\.$/, '');
+          box.textContent = `http://${host}:${mpMainPort}/<文件id>?sig=…`;
         } catch {
-          box.textContent = '地址格式不对，填 IP 或完整地址';
+          box.textContent = '地址格式不对，只填本机 IP，例如 192.168.1.10';
         }
       });
     }
@@ -3645,8 +3641,20 @@ function fmtSize(bytes) {
     syncPlay302StatsTimer();
   }
 
+  /** 只接受本机 IPv4；端口/协议/路径都不让用户填，统一由安装端口拼接。 */
+  function isLanIpInput(value) {
+    const raw = String(value || '').trim();
+    if (!raw || raw.includes('/') || raw.includes('://')) return false;
+    const parts = raw.split('.');
+    if (parts.length !== 4) return false;
+    return parts.every((part) => part !== '' && /^\d{1,3}$/.test(part) && Number(part) <= 255);
+  }
+
   async function savePlay302Settings() {
     const values = play302FormValues();
+    if (values.baseUrl.trim() && !isLanIpInput(values.baseUrl)) {
+      return toast('播放地址只填本机 IP（例如 192.168.1.10），不要带端口、http:// 或路径', 'error');
+    }
     if (values.probeTimeoutMs < 1000 || values.probeTimeoutMs > 15000) return toast('探测超时要在 1000–15000 毫秒之间', 'error');
     if (values.linkCacheSeconds < 10 || values.linkCacheSeconds > 600) return toast('换链缓存要在 10–600 秒之间', 'error');
     try {
@@ -3664,10 +3672,7 @@ function fmtSize(bytes) {
       emby: {
         enabled: Boolean(($('#mp-emby-enabled') || {}).checked),
         upstream: ((($('#mp-emby-upstream') || {}).value) || '').trim(),
-        port: Number(($('#mp-emby-port') || {}).value),
       },
-      // 2.2.1 起页面不再提供飞牛影音反代；保存时显式关闭旧版本留下的配置。
-      fntv: { enabled: false, upstream: '' },
     };
   }
 
@@ -3677,9 +3682,6 @@ function fmtSize(bytes) {
     if (emby.enabled) {
       if (!emby.upstream) return toast('启用 Emby 反代前先填上游媒体服务器地址', 'error');
       if (!/^https?:\/\//i.test(emby.upstream)) return toast('Emby 的上游地址要填 http:// 或 https:// 开头的完整地址', 'error');
-      if (!Number.isInteger(emby.port) || emby.port < 1024 || emby.port > 65535) {
-        return toast('Emby 的监听端口要在 1024–65535 之间', 'error');
-      }
     }
     try {
       const saved = await api('/api/media-proxy/settings', { method: 'POST', body: values });

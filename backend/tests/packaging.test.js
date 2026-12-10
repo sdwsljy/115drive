@@ -58,10 +58,10 @@ test('manifest：字段齐备且编码干净', () => {
   assert.equal(fields.distributor, '胖啥胖');
   assert.equal(fields.ctl_stop, 'true');
   assert.equal(fields.desktop_uidir, 'ui');
-  // 1.6.4：端口服务必须在 manifest 声明，让系统启动前检查冲突。
-  assert.equal(fields.service_port, '8099');
+  // 2.3.0：端口在安装向导里选择，manifest 用 ${wizard_port} 交给系统检查。
+  assert.equal(fields.service_port, '${wizard_port}');
   assert.equal(fields.checkport, 'true');
-  assert.equal(fields.os_min_version, '1.2.0401', '目录授权 API 需要 1.2.0401+');
+  assert.equal(fields.os_min_version, '1.2.1200', 'service_port 向导变量需要 1.2.1200+');
   assert.match(fields.desc, /非官方/, '应用介绍要明确非官方，避免被当成官方客户端');
 });
 
@@ -92,8 +92,39 @@ test('应用入口：启动入口是网关 iframe，端口入口可选且是数�
     assert.ok(e.url.startsWith('/'), `入口 ${id} 的 url 必须以 / 开头`);
   }
 
-  // service_port 可写可不写；写了就必须是数字（不写不影响 TCP 监听，端口由 PORT/8099 决定）
-  if (fields.service_port) assert.match(fields.service_port, /^\d+$/);
+  // 2.3.0：service_port 必须是安装向导变量，或纯数字（兼容旧包）
+  if (fields.service_port) assert.match(fields.service_port, /^(\$\{wizard_port\}|\d+)$/);
+});
+
+test('安装/升级向导：wizard_port 默认 8099 且校验 1024-65535', () => {
+  for (const name of ['install', 'upgrade']) {
+    const file = path.join(PACK, 'wizard', name);
+    assert.ok(fs.existsSync(file), `缺少 wizard/${name}`);
+    const text = fs.readFileSync(file, 'utf8');
+    assert.ok(!text.includes('\r'), `wizard/${name} 必须使用 LF`);
+    const steps = JSON.parse(text);
+    assert.ok(Array.isArray(steps) && steps.length > 0, `wizard/${name} 必须是非空步骤数组`);
+    const items = steps.flatMap((step) => (Array.isArray(step.items) ? step.items : []));
+    const port = items.find((item) => item.field === 'wizard_port');
+    assert.ok(port, `wizard/${name} 缺少 wizard_port`);
+    assert.equal(port.type, 'text');
+    assert.equal(port.initValue, '8099');
+    const portRules = port.rules || [];
+    const ruleNames = portRules.map((rule) => Object.keys(rule)[0]);
+    assert.ok(ruleNames.includes('required'), 'wizard_port 必填');
+    // fnOS 的 min/max 在 text 字段上按长度解释，8099 会被误判为“小于 1024”。
+    // 范围校验必须放在一条正则里，不能再用 min/max。
+    assert.ok(!portRules.some((rule) => 'min' in rule || 'max' in rule), 'wizard_port 不能使用 min/max');
+    const patterns = portRules.filter((rule) => rule.pattern).map((rule) => rule.pattern);
+    assert.equal(patterns.length, 1, 'wizard_port 需要一条严格范围正则');
+    const portRe = new RegExp(patterns[0]);
+    for (const valid of ['1024', '1025', '8099', '8100', '9999', '10000', '10240', '65535']) {
+      assert.ok(portRe.test(valid), `wizard_port 应接受 ${valid}`);
+    }
+    for (const invalid of ['0', '80', '1023', '65536', '99999', '8099a', '', ' 8099']) {
+      assert.ok(!portRe.test(invalid), `wizard_port 应拒绝 ${invalid}`);
+    }
+  }
 });
 
 test('生命周期脚本：set -u 下不引用未赋值的变量（否则启动直接失败）', () => {

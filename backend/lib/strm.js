@@ -99,15 +99,15 @@ function currentPlayPort() {
 }
 
 /**
- * 解析「播放地址」：
- * - 只填 IP / 主机名（例如 192.168.1.10）→ 自动补成 http://192.168.1.10:8099
- * - 填了不带端口的域名 → 同样补 :8099
- * - 填完整地址（含端口、含 /app/115drive 这类前缀）→ 原样保留
+ * 解析「播放地址」：用户只填本机 IP / 主机名，端口一律用应用安装端口。
+ *
+ * 2.3.0 起这是硬规则：STRM 里必须显式带端口，并且只能是 http://<IP>:<安装端口>。
+ * 旧版本保存的完整 URL（可能带 8099、/app/115drive 前缀）只取主机名，
+ * 端口和路径都丢掉，避免升级后 STRM 还指向旧端口或网关地址。
  */
 function normalizeBase(value) {
   let raw = String(value || '').trim();
   if (!raw) return '';
-  raw = raw.replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
   let parsed;
   try {
@@ -116,9 +116,22 @@ function normalizeBase(value) {
     return '';
   }
   if (!parsed.hostname) return '';
-  if (!parsed.port) parsed.port = currentPlayPort();
-  const pathPart = parsed.pathname === '/' ? '' : parsed.pathname;
-  return `${parsed.protocol}//${parsed.host}${pathPart}`.replace(/\/+$/, '');
+  const host = parsed.hostname.replace(/\.$/, '');
+  if (!host) return '';
+  return `http://${host}:${currentPlayPort()}`;
+}
+
+/** 从旧 baseUrl / 用户输入里提取端口，仅用于升级时判断安装端口是否变化。 */
+function basePortOf(value) {
+  let raw = String(value || '').trim();
+  if (!raw) return null;
+  if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
+  try {
+    const parsed = new URL(raw);
+    return parsed.port ? Number(parsed.port) : null;
+  } catch {
+    return null;
+  }
 }
 
 function strmContent(baseUrl, fileId, secret) {
@@ -608,6 +621,7 @@ async function pruneEmptyDirs(root, relDir) {
 module.exports = {
   StrmLibrary,
   normalizeBase,
+  basePortOf,
   PLAY_PORT,
   currentPlayPort,
   sigExpiry,

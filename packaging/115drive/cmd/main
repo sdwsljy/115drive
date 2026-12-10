@@ -23,7 +23,9 @@ DATA_DIR="${TRIM_PKGVAR}/data"
 LOG_FILE="${TRIM_PKGVAR}/${APP_NAME}.log"
 PID_FILE="${TRIM_PKGVAR}/${APP_NAME}.pid"
 SOCKET_PATH="${TRIM_APPDEST}/app.sock"
-PORT="${TRIM_SERVICE_PORT:-8099}"
+# 2.3.0：端口只来自 fnOS 安装向导（manifest service_port=${wizard_port}）。
+# 这里不再回退 8099，避免系统端口和实际监听端口不一致。
+PORT="${TRIM_SERVICE_PORT:-}"
 GATEWAY_PREFIX="/app/${APP_NAME}"
 
 # 可选覆盖：端口模式的配置放 etc/tcp.env（升级不会覆盖），例如
@@ -109,6 +111,19 @@ start_app() {
         return 0
     fi
 
+    # 端口由 fnOS 根据 wizard_port 注入；缺失或非法时明确报错，不能偷偷用 8099。
+    if [ -z "${PORT}" ]; then
+        report "没有拿到应用端口。请在应用中心重新安装/升级并填写端口（默认 8099）"
+    fi
+    case "${PORT}" in
+        *[!0-9]*)
+            report "应用端口必须是数字，收到：${PORT}"
+            ;;
+    esac
+    if [ "${PORT}" -lt 1024 ] || [ "${PORT}" -gt 65535 ]; then
+        report "应用端口必须在 1024-65535 之间，收到：${PORT}"
+    fi
+
     [ -f "${APP_DIR}/server.js" ] || report "缺少 ${APP_DIR}/server.js，安装包可能不完整"
     [ -d "${WEB_DIR}" ] || report "缺少 ${WEB_DIR}，安装包可能不完整"
 
@@ -122,7 +137,7 @@ start_app() {
         mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null
     fi
 
-    log_msg "starting: node=${node_bin} ($("${node_bin}" -v 2>/dev/null)) socket=${SOCKET_PATH} data=${DATA_DIR}"
+    log_msg "starting: node=${node_bin} ($("${node_bin}" -v 2>/dev/null)) socket=${SOCKET_PATH} port=${PORT} data=${DATA_DIR}"
     DATA_DIR="${DATA_DIR}" \
     WEB_DIR="${WEB_DIR}" \
     SOCKET_PATH="${SOCKET_PATH}" \
@@ -168,7 +183,7 @@ start_app() {
     if [ "${ready}" != "1" ]; then
         kill -TERM "$(cat "${PID_FILE}")" 2>/dev/null || true
         rm -f "${PID_FILE}" "${SOCKET_PATH}"
-        report "启动失败（20 秒内 socket 未就绪或 /api/status 探活失败，可能端口/socket 被占用）"
+        report "启动失败（20 秒内 socket 未就绪或 /api/status 探活失败，可能端口 ${PORT} 或 socket 被占用）"
     fi
 
     # 网关以系统身份连接 socket，运行用户需要读写权限；chown 仅在 root 下执行。

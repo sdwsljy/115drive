@@ -1593,9 +1593,9 @@ function makeRouter(ctx) {
   const strmSlots = new Semaphore((config.strm && config.strm.concurrency) || 3);
 
   /**
-   * 默认播放地址：用请求里的主机名 + 应用端口 8099。
-   * 这样用户什么都不填，strm 里写的就是 http://<本机IP>:8099/p/<文件id>?sig=...
-   * （即使当前是从网关地址 /app/115drive 打开的也一样，播放器直连 8099 更省事。）
+   * 默认播放地址：用请求里的主机名 + fnOS 安装端口。
+   * 这样用户什么都不填，strm 里写的就是 http://<本机IP>:<安装端口>/p/<文件id>?sig=...
+   * （即使当前是从网关地址 /app/115drive 打开的也一样，播放器直连应用端口更省事。）
    */
   function playBaseFromRequest(req) {
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
@@ -1618,6 +1618,9 @@ function makeRouter(ctx) {
     return {
       dir: s.dir || '',
       baseUrl: s.baseUrl || '',
+      // 2.3.0：端口由 fnOS 安装向导决定，页面只读展示，不再让用户填 8099。
+      port: Number(config.port) || 8099,
+      migrationRequired: Boolean(s.migration && s.migration.required),
       mode: ['auto', 'redirect', 'proxy'].includes(s.mode) ? s.mode : 'auto',
       concurrency: Number(s.concurrency) || 3,
       minSizeMB: Number(s.minSizeMB) || 0,
@@ -1644,39 +1647,37 @@ function makeRouter(ctx) {
   }
 
   function publicMediaProxySettings(req) {
-    const s = config.mediaProxy || {};
+    const item = (config.mediaProxy && config.mediaProxy.emby) || {};
     const mainPort = Number(config.port) || 8099;
-    const targets = {};
-    for (const name of ['emby', 'fntv']) {
-      const item = s[name] && typeof s[name] === 'object' ? s[name] : {};
-      const port = Number(item.port) || (name === 'emby' ? mainPort : 8098);
-      targets[name] = {
+    return {
+      emby: {
         enabled: Boolean(item.enabled),
         upstream: item.upstream || '',
-        port,
-        playerUrl: playerBaseForPort(req, port),
-      };
-    }
-    const enabled = ['emby', 'fntv'].filter((name) => targets[name].enabled);
-    const extraPort = enabled.some((name) => targets[name].port !== mainPort);
-    return {
-      emby: targets.emby,
-      fntv: targets.fntv,
+        // 只读：端口永远等于 fnOS 安装时选择的端口，应用内不能改。
+        port: mainPort,
+        playerUrl: playerBaseForPort(req, mainPort),
+      },
       mainPort,
       port: mainPort,
-      available: config.tcpMode !== 'off' || extraPort,
+      available: config.tcpMode !== 'off',
       tcpMode: config.tcpMode,
       // 旧字段保留，避免旧页面/脚本读取时崩。
-      enabled: enabled.length > 0,
-      type: targets.fntv.enabled ? 'fntv' : 'emby',
-      upstream: (targets[targets.fntv.enabled ? 'fntv' : 'emby'] || {}).upstream || '',
+      enabled: Boolean(item.enabled),
+      type: 'emby',
+      upstream: item.upstream || '',
     };
   }
 
   function mediaProxyStatus() {
-    return ctx.mediaProxy && typeof ctx.mediaProxy.status === 'function'
-      ? ctx.mediaProxy.status()
-      : { listening: [], errors: { emby: '', fntv: '' }, mainPort: Number(config.port) || 8099 };
+    if (ctx.mediaProxy && typeof ctx.mediaProxy.status === 'function') {
+      const status = ctx.mediaProxy.status();
+      return {
+        ...status,
+        errors: { emby: (status.errors && status.errors.emby) || '' },
+        mainPort: Number(config.port) || 8099,
+      };
+    }
+    return { listening: [], errors: { emby: '' }, mainPort: Number(config.port) || 8099 };
   }
 
   add('GET', /^\/api\/media-proxy\/settings$/, async (req, res) => {
@@ -1689,10 +1690,10 @@ function makeRouter(ctx) {
 
   add('POST', /^\/api\/media-proxy\/settings$/, async (req, res) => {
     const body = await readJson(req);
-    const patch =
-      body.emby || body.fntv
-        ? { emby: body.emby, fntv: body.fntv }
-        : { enabled: body.enabled, type: body.type, upstream: body.upstream, port: body.port };
+    // 2.3.0：只接受 Emby/Jellyfin，端口固定用安装端口；旧页面的 port 字段直接忽略。
+    const patch = body.emby && typeof body.emby === 'object'
+      ? { emby: body.emby }
+      : { enabled: body.enabled, upstream: body.upstream };
     await ctx.applyMediaProxySettings(patch, { persist: true });
     let status = mediaProxyStatus();
     if (ctx.mediaProxy && typeof ctx.mediaProxy.sync === 'function') {
@@ -1707,7 +1708,7 @@ function makeRouter(ctx) {
   });
 
   add('GET', /^\/api\/strm$/, async (req, res) => {
-    // 播放地址前缀：优先用户配的（含 8099 默认），没配就用请求主机名兜底。
+    // 播放地址前缀：优先用户配的（端口固定安装端口），没配就用请求主机名兜底。
     const playBase = normalizeBase((config.strm && config.strm.baseUrl) || playBaseFromRequest(req));
     sendJson(res, 200, {
       ...strm.status(),
@@ -1946,7 +1947,7 @@ function makeRouter(ctx) {
 
   const playNoUaLogged = new Map();
 
-  /** Emby/飞牛影音的媒体服务进程经常不带 UA 来请求 /p/，同一条请求 30 秒内只提示一次。 */
+  /** Emby/Jellyfin 的媒体服务进程经常不带 UA 来请求 /p/，同一条请求 30 秒内只提示一次。 */
   function logNoPlayerUa(req, fileId) {
     const key = `${fileId}|${req.method}|${(req.socket && req.socket.remoteAddress) || ''}`;
     const last = playNoUaLogged.get(key) || 0;
@@ -1960,7 +1961,7 @@ function makeRouter(ctx) {
     const forwarded = String(req.headers['x-forwarded-for'] || '-').slice(0, 80);
     console.warn(
       `[115drive] STRM 播放请求没有 User-Agent：file=${fileId} method=${req.method} referer=${referer} xff=${forwarded} remote=${(req.socket && req.socket.remoteAddress) || '-'}；` +
-      '如果来自 Emby/飞牛影音，通常是媒体服务器进程代请求，建议把播放策略设为「自动回退代理」。',
+      '如果来自 Emby/Jellyfin，通常是媒体服务器进程代请求，建议把播放策略设为「自动回退代理」。',
     );
   }
 
@@ -2070,11 +2071,11 @@ function makeRouter(ctx) {
       res.end(`STRM 播放失败（${mode}）\n\n${message}\n\n如果文件确实还在网盘里，请到「STRM 媒体库」点「全量重建」再试；文件被删除或封禁时只能重新下一次。`);
     };
 
-    // HEAD 是播放器/媒体服务器探活，不是真正取流。Emby/飞牛影音会先用无 UA 的 HEAD
+    // HEAD 是播放器/媒体服务器探活，不是真正取流。Emby/Jellyfin 会先用无 UA 的 HEAD
     // 取文件大小，这里必须放行；真正 GET 流时再执行严格 302 检查。
     if (mode === 'redirect' && !playerUa && req.method !== 'HEAD') {
       sendFailure('严格 302 需要播放器自己的 User-Agent，但这次请求没有带；严格模式不会降级代理。' +
-        '如果这是 Emby/飞牛影音在代请求，请把播放策略改成「自动回退代理」，或启用「媒体服务器反代」。');
+        '如果这是 Emby/Jellyfin 在代请求，请把播放策略改成「自动回退代理」，或启用「媒体服务器反代」。');
       return;
     }
 
@@ -2091,7 +2092,7 @@ function makeRouter(ctx) {
       resolved = await resolve(resolveUa);
     }
     if (!resolved.ok) {
-      // HEAD 只是探活：换链失败也不要回 502，否则 Emby/飞牛影音会直接判定文件不可播。
+      // HEAD 只是探活：换链失败也不要回 502，否则 Emby/Jellyfin 会直接判定文件不可播。
       if (req.method === 'HEAD') {
         console.log(`[115drive] STRM：HEAD 探活换链失败，返回空 200 让播放器继续：${fileId}`);
         res.writeHead(200, { 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });

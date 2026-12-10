@@ -21,6 +21,7 @@ const {
   verify,
   strmContent,
   normalizeBase,
+  basePortOf,
   PLAY_PORT,
   sigExpiry,
 } = require('../lib/strm');
@@ -55,7 +56,7 @@ function video(id, name, parents, extra = {}) {
   };
 }
 
-test('normalizeBase：只填 IP 时自动补 http:// 与 8099，完整地址原样保留', () => {
+test('normalizeBase：只接受本机 IP，端口强制使用安装端口并显式写出', () => {
   assert.equal(PLAY_PORT, 8099);
   assert.equal(normalizeBase(''), '');
   assert.equal(normalizeBase('  '), '');
@@ -63,11 +64,28 @@ test('normalizeBase：只填 IP 时自动补 http:// 与 8099，完整地址原�
   assert.equal(normalizeBase('192.168.1.10/'), 'http://192.168.1.10:8099');
   assert.equal(normalizeBase('http://192.168.1.10'), 'http://192.168.1.10:8099');
   assert.equal(normalizeBase('nas.local'), 'http://nas.local:8099');
-  // 已经带了端口/路径（网关模式）就别再改动
-  assert.equal(normalizeBase('http://192.168.1.10:5666/app/115drive/'), 'http://192.168.1.10:5666/app/115drive');
-  assert.equal(normalizeBase('https://a.b:8443/x'), 'https://a.b:8443/x');
-  // 生成的播放地址串用的是补全后的前缀
+  // 2.3.0：旧 URL 里的端口和路径一律丢掉，重新使用安装端口
+  assert.equal(normalizeBase('http://192.168.1.10:5666/app/115drive/'), 'http://192.168.1.10:8099');
+  assert.equal(normalizeBase('https://a.b:8443/x'), 'http://a.b:8099');
+  // 生成的播放地址必须显式带端口
   assert.equal(normalizeBase('192.168.1.10') + '/p/1', 'http://192.168.1.10:8099/p/1');
+  assert.match(normalizeBase('192.168.1.10') + '/p/1', /^http:\/\/192\.168\.1\.10:\d+\/p\//);
+  assert.equal(basePortOf('http://192.168.1.10:5666/app/115drive'), 5666);
+  assert.equal(basePortOf('192.168.1.10'), null);
+});
+
+test('normalizeBase：安装端口是 8100 时，旧地址也被改写为显式 8100 端口', () => {
+  const previous = process.env.TRIM_SERVICE_PORT;
+  process.env.TRIM_SERVICE_PORT = '8100';
+  try {
+    assert.equal(normalizeBase('192.168.1.10'), 'http://192.168.1.10:8100');
+    assert.equal(normalizeBase('http://192.168.1.10:8099/p/1'), 'http://192.168.1.10:8100');
+    const line = strmContent(normalizeBase('192.168.1.10'), '42', 'secret');
+    assert.match(line, /^http:\/\/192\.168\.1\.10:8100\/p\/42\?sig=[a-f0-9]{32}&exp=\d+&v=2\n$/);
+  } finally {
+    if (previous === undefined) delete process.env.TRIM_SERVICE_PORT;
+    else process.env.TRIM_SERVICE_PORT = previous;
+  }
 });
 
 test('sign/verify：改一个字符就验不过，过期签名也验不过', () => {

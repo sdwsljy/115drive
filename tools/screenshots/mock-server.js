@@ -150,6 +150,7 @@ function strmPayload() {
       dir: '/vol1/1000/影视/STRM', baseUrl: '192.168.1.20', mode: 'auto', concurrency: 3,
       minSizeMB: 200, extensions: ['mkv', 'mp4', 'ts', 'm2ts'], excludes: ['sample', 'trailer', '预告'],
       enabled: true, intervalMinutes: 30, fullIntervalHours: 24, hasSecret: true,
+      port: 8099, migrationRequired: false,
       probeEnabled: true, probeTimeoutMs: 4000, linkCacheSeconds: 120, allowServerUaFallback: true,
     },
     state: 'idle',
@@ -165,10 +166,9 @@ function strmPayload() {
     playUrl: 'http://192.168.1.20:8099/p',
     playStats: { redirect: 864, proxy: 402, fallback: 20, retry: 7, error: 3, lastMode: 'redirect', lastAt: now - 45 * 1000, lastError: '' },
     mediaPlayStats: {
-      redirect: 184, fallback: 4, error: 1, lastMode: 'redirect', lastAt: now - 18 * 1000, lastItem: '60269', lastError: '',
+      redirect: 126, fallback: 3, error: 0, lastMode: 'redirect', lastAt: now - 18 * 1000, lastItem: '60269', lastError: '',
       targets: {
         emby: { redirect: 126, fallback: 3, error: 0 },
-        fntv: { redirect: 58, fallback: 1, error: 1 },
       },
     },
     playMode: 'auto',
@@ -186,12 +186,8 @@ function mediaProxyPayload(base = '192.168.1.20') {
       enabled: true, upstream: 'http://127.0.0.1:8096', port: 8099,
       playerUrl: `http://${base}:8099`,
     },
-    fntv: {
-      enabled: true, upstream: 'http://127.0.0.1:8005', port: 8098,
-      playerUrl: `http://${base}:8098`,
-    },
     mainPort: 8099, port: 8099, available: true, tcpMode: 'play',
-    status: { listening: [{ port: 8099, target: 'emby' }, { port: 8098, target: 'fntv' }], errors: {}, mainPort: 8099 },
+    status: { listening: [{ port: 8099, target: 'emby' }], errors: {}, mainPort: 8099 },
     enabled: true, type: 'emby', upstream: 'http://127.0.0.1:8096',
   };
 }
@@ -209,7 +205,7 @@ function sendJson(res, status, body) {
 
 function api(url) {
   const p = url.pathname;
-  if (p === '/api/status') return { loggedIn: true, version: '2.0.3', user, space };
+  if (p === '/api/status') return { loggedIn: true, version: '2.3.0', user, space };
   if (p === '/api/overview') {
     return {
       user,

@@ -1328,7 +1328,8 @@ test('STRM 设置：改访问地址会自动触发一次增量重写（regenerat
     assert.equal(body.regenerating, true);
     assert.equal(body.baseChanged, true);
     assert.equal(state.strmScans.length, 1);
-    assert.equal(state.strmScans[0].baseUrl, 'http://new.local:5666/app/115drive');
+    // 2.3.0：旧 URL 的端口/路径被丢弃，扫描使用安装端口。
+    assert.equal(state.strmScans[0].baseUrl, 'http://new.local:8099');
     assert.equal(state.strmScans[0].mode, 'incremental');
   });
 });
@@ -1373,24 +1374,24 @@ test('STRM 设置：地址没变就不重写', async () => {
   });
 });
 
-test('媒体反代设置：GET 默认关闭，POST 可同时保存两个目标', async () => {
+test('媒体反代设置：GET 默认关闭，POST 只保存 Emby 且忽略端口', async () => {
   await withServer(async (base, state) => {
     const got = await get(base, '/api/media-proxy/settings');
     assert.equal(got.status, 200);
     const defaults = JSON.parse(got.body);
     assert.equal(defaults.enabled, false);
     assert.equal(defaults.emby.enabled, false);
-    assert.equal(defaults.fntv.enabled, false);
+    assert.equal(defaults.fntv, undefined);
+    assert.equal(defaults.emby.port, 8099);
     assert.equal(defaults.available, true);
 
     const saved = await postJson(base, '/api/media-proxy/settings', {
-      emby: { enabled: true, upstream: 'http://127.0.0.1:8096', port: 8099 },
+      emby: { enabled: true, upstream: 'http://127.0.0.1:8096', port: 8098 },
       fntv: { enabled: true, upstream: 'http://127.0.0.1:8005', port: 8098 },
     });
     assert.equal(saved.status, 200);
     assert.deepEqual(state.mediaProxyCalls.at(-1).patch, {
-      emby: { enabled: true, upstream: 'http://127.0.0.1:8096', port: 8099 },
-      fntv: { enabled: true, upstream: 'http://127.0.0.1:8005', port: 8098 },
+      emby: { enabled: true, upstream: 'http://127.0.0.1:8096', port: 8098 },
     });
   });
 });

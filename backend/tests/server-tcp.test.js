@@ -35,7 +35,8 @@ function request(base, pathname, { method = 'GET', headers = {}, body = '' } = {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function startServer(env, storePatch) {
-  const port = 20100 + Math.floor(Math.random() * 800);
+  // 2.3.0：端口来自安装向导注入的 TRIM_SERVICE_PORT；测试也允许指定安装端口。
+  const port = Number((env && env.TRIM_SERVICE_PORT) || 0) || 20100 + Math.floor(Math.random() * 800);
   const base = `http://127.0.0.1:${port}`;
   const dataDir = tmpDir();
   if (storePatch) {
@@ -47,6 +48,7 @@ async function startServer(env, storePatch) {
       DATA_DIR: dataDir,
       WEB_DIR,
       PORT: String(port),
+      TRIM_SERVICE_PORT: String(port),
       SOCKET_PATH: '',
       GATEWAY_PREFIX: '/app/115drive',
       ...env,
@@ -77,6 +79,19 @@ async function stopServer(ctx) {
   if (ctx.child.exitCode === null) ctx.child.kill('SIGKILL');
   fs.rmSync(ctx.dataDir, { recursive: true, force: true });
 }
+
+test('2.3.0 安装端口来自 TRIM_SERVICE_PORT，不是写死 8099', async () => {
+  const installPort = 20900 + Math.floor(Math.random() * 400);
+  const ctx = await startServer({ TRIM_SERVICE_PORT: String(installPort) });
+  try {
+    assert.equal(Number(new URL(ctx.base).port), installPort);
+    const status = await request(ctx.base, '/api/status');
+    assert.equal(status.status, 200);
+    assert.ok(ctx.logs().includes(String(installPort)), `startup log should contain install port:\n${ctx.logs()}`);
+  } finally {
+    await stopServer(ctx);
+  }
+});
 
 test('端口模式默认只提供播放：管理 API 在 TCP 上返回 403', async () => {
   const ctx = await startServer({ DRIVE_TCP_MODE: 'play' });
@@ -153,42 +168,28 @@ test('端口模式 + 媒体反代：非公开路径转发给上游，/p/ 仍由�
   }
 });
 
-test('端口模式 + 媒体反代：Emby 目标可绑定独立端口', async () => {
+test('端口模式 + 媒体反代：强制复用安装端口，旧 extra port 被忽略', async () => {
   const upstream = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end(`upstream:${req.url}`);
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
-  const probe = http.createServer();
-  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
-  const extraPort = probe.address().port;
-  await new Promise((resolve) => probe.close(resolve));
-
   const ctx = await startServer(
     { DRIVE_TCP_MODE: 'play' },
     {
       mediaProxy: {
-        // 2.2.1 起页面只保留 Emby；旧 fntv 目标启动时会被强制关闭，这里验证 Emby 独立监听。
-        emby: { enabled: true, upstream: upstreamBase, port: extraPort },
-        fntv: { enabled: false, upstream: '', port: 8098 },
+        // 2.3.0：配置里的端口字段已废弃；不管旧配置写什么，都必须复用主安装端口。
+        emby: { enabled: true, upstream: upstreamBase, port: 6553 },
+        fntv: { enabled: true, upstream: 'http://127.0.0.1:8005', port: 8098 },
       },
     },
   );
   try {
-    let forwarded = null;
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      try {
-        forwarded = await request(`http://127.0.0.1:${extraPort}`, '/hello');
-        break;
-      } catch {
-        await sleep(100);
-      }
-    }
-    assert.ok(forwarded, `额外监听端口没有起来：${ctx.logs()}`);
+    const forwarded = await request(ctx.base, '/hello');
     assert.equal(forwarded.status, 200);
     assert.equal(forwarded.body, 'upstream:/hello');
+    assert.match(ctx.logs(), /listening on http:\/\/0\.0\.0\.0:\d+/);
   } finally {
     await stopServer(ctx);
     await new Promise((resolve) => upstream.close(resolve));
