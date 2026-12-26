@@ -45,10 +45,24 @@ function decodeBody(res, raw) {
  * @param {object|string} [opts.form] urlencoded body, or raw string body
  * @param {object} [opts.headers]
  * @param {number} [opts.timeout]
+ * @param {AbortSignal} [opts.signal] 取消信号：中止后立即销毁底层请求（overview 超时/并发取代用）
  * @param {boolean} [opts.parseJson] default true
  */
 function request(url, opts = {}) {
   return new Promise((resolve, reject) => {
+    const signal = opts.signal;
+    const abortError = () => {
+      const reason = signal && signal.reason;
+      if (reason instanceof Error) {
+        try { reason.aborted = true; } catch { /* 忽略不可扩展的 reason */ }
+        return reason;
+      }
+      const err = new Error('请求已取消');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      err.aborted = true;
+      return err;
+    };
     let target;
     try {
       target = new URL(url);
@@ -59,6 +73,10 @@ function request(url, opts = {}) {
       }
     } catch (err) {
       reject(err);
+      return;
+    }
+    if (signal && signal.aborted) {
+      reject(abortError());
       return;
     }
 
@@ -108,8 +126,9 @@ function request(url, opts = {}) {
           if (total <= limit) chunks.push(c);
           else if (total - c.length <= limit) chunks.push(c.subarray(0, limit - (total - c.length)));
         });
-        res.on('error', reject);
+        res.on('error', (err) => { cleanup(); reject(err); });
         res.on('end', () => {
+          cleanup();
           const raw = Buffer.concat(chunks);
           const truncated = total > limit;
           let decoded;
@@ -166,8 +185,25 @@ function request(url, opts = {}) {
       }
     );
 
-    req.on('timeout', () => req.destroy(new HttpError(`timeout after ${opts.timeout || DEFAULT_TIMEOUT}ms: ${target.pathname}`)));
-    req.on('error', reject);
+    let cleaned = false;
+    function cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+    function onAbort() {
+      cleanup();
+      try { req.destroy(abortError()); } catch { /* 请求可能已结束 */ }
+    }
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
+    req.on('timeout', () => {
+      cleanup();
+      req.destroy(new HttpError(`timeout after ${opts.timeout || DEFAULT_TIMEOUT}ms: ${target.pathname}`));
+    });
+    req.on('error', (err) => { cleanup(); reject(err); });
     if (body) req.end(body);
     else req.end();
   });

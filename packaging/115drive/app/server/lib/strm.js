@@ -168,6 +168,13 @@ function contentKeyOf(baseUrl, secret) {
     .slice(0, 16);
 }
 
+function scopeError(code, message) {
+  return Object.assign(new Error(message || 'STRM 生成范围不可用，请先更新索引并重新选择范围'), {
+    status: 409,
+    code: code || 'STRM_SCOPE_UNRESOLVED',
+  });
+}
+
 class StrmLibrary {
   constructor({ stateFile, index, getSettings, onError }) {
     this.stateFile = stateFile;
@@ -227,6 +234,25 @@ class StrmLibrary {
     return payload.files.length;
   }
 
+  /**
+   * 运行前校验当前范围是否可以安全解析。
+   * 返回错误时不删除任何文件，也不进入 plan/adoptExisting。
+   */
+  assertScope(settings = this.getSettings()) {
+    const cids = Array.isArray(settings && settings.cids) ? settings.cids : [];
+    const index = this.index;
+    if (!index) throw scopeError('INDEX_NOT_READY', '本地索引尚未建立，请先更新索引后再生成 STRM');
+    if (typeof index.resolveScope === 'function') {
+      const resolved = index.resolveScope(cids);
+      if (!resolved || resolved.ok === false) {
+        throw scopeError((resolved && resolved.code) || 'SCOPE_UNRESOLVED', resolved && resolved.message);
+      }
+      return resolved;
+    }
+    if (index.ready === false) throw scopeError('INDEX_NOT_READY', '本地索引正在更新或尚未就绪，请稍后再试');
+    return { ok: true };
+  }
+
   /** 计算这次要新增/更新/删除的清单（不写盘）。 */
   plan(baseUrl) {
     const settings = this.getSettings();
@@ -237,6 +263,8 @@ class StrmLibrary {
     const extensions = settings.extensions && settings.extensions.length ? settings.extensions : VIDEO_EXT;
     const excludes = Array.isArray(settings.excludes) ? settings.excludes : DEFAULT_EXCLUDES;
     const minBytes = Math.max(0, Number(settings.minSizeMB) || 0) * 1024 * 1024;
+    // 范围解析失败/未展开时直接抛错，绝不能把空文件列表当作“全部删除”。
+    this.assertScope(settings);
     const files = this.index && this.index.ready ? this.index.collectFiles({ cids: settings.cids }) : [];
 
     const want = new Map();
@@ -335,6 +363,8 @@ class StrmLibrary {
       err.code = 'NO_BASE_URL';
       throw err;
     }
+    // 必须在 adoptExisting / plan 之前校验范围：范围不可解析时不动磁盘、不改 entries。
+    this.assertScope(settings);
     // 输出目录本身可能是符号链接：统一换成真实路径，后面所有写/删都按这个根校验。
     root = realpathLoose(root);
     // 全量：先把磁盘上已有的 strm 认领回来，再算差异，否则网盘删掉的文件删不掉。
@@ -518,6 +548,18 @@ class StrmLibrary {
       this.schedTimer = setTimeout(() => {
         this.schedTimer = null;
         this.runScheduled().catch((err) => this.onError(err));
+      }, 10 * 60 * 1000);
+      if (this.schedTimer.unref) this.schedTimer.unref();
+      return;
+    }
+    // 范围目录失效/索引中还有没展开的子树时不要删任何东西，下一轮再试。
+    try {
+      this.assertScope(settings);
+    } catch (err) {
+      this.onError(err);
+      this.schedTimer = setTimeout(() => {
+        this.schedTimer = null;
+        this.runScheduled().catch((e) => this.onError(e));
       }, 10 * 60 * 1000);
       if (this.schedTimer.unref) this.schedTimer.unref();
       return;

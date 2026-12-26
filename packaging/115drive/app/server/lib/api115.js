@@ -10,7 +10,7 @@
 const crypto = require('node:crypto');
 const { request } = require('./http');
 const m115 = require('./crypto-m115');
-const { RateLimiter, TtlCache, backoffDelay, isThrottleError, sleep } = require('./ratelimit');
+const { RateLimiter, TtlCache, backoffDelay, isThrottleError, sleep, abortError } = require('./ratelimit');
 
 const BASE = {
   web: 'https://webapi.115.com',
@@ -154,6 +154,91 @@ function toNumber(value, fallback = 0) {
 
 function toBool(value) {
   return value === true || value === 1 || value === '1';
+}
+
+/**
+ * 把 115 常见布尔标志（true/false、1/0、"1"/"0"、"true"/"false"）归一化为 1/0。
+ * 无法识别（空、null、其它字符串）返回 null，让调用方能把「未知」和「否」区分开。
+ */
+function toFlagValue(value) {
+  if (value === true || value === 1) return 1;
+  if (value === false || value === 0) return 0;
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === '1' || text === 'true') return 1;
+    if (text === '0' || text === 'false') return 0;
+  }
+  return null;
+}
+
+/** 回收站保留天数（与 115 网页端一致）：用于从删除时间推算过期时间。 */
+const RECYCLE_RETENTION_SECONDS = 30 * 24 * 60 * 60;
+
+/**
+ * 归一化回收站单条记录。
+ * 115 的 /rb 列表把数字都放在字符串里，且空回收站时完全不返回 data。
+ */
+function normalizeRecycleItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawId = raw.id !== undefined ? raw.id : raw.file_id;
+  if (rawId === undefined || rawId === null || String(rawId).trim() === '') return null;
+  const rawCid = raw.cid !== undefined ? raw.cid : raw.parent_id;
+  const cid = rawCid !== undefined && rawCid !== null && String(rawCid).trim() !== '' ? String(rawCid).trim() : '';
+  // 115 的 type：1=文件，2=文件夹（与 /files 列表一致）。
+  const type = String(raw.type) === '2' ? 'folder' : 'file';
+  const size = type === 'folder' ? 0 : Math.max(0, toNumber(raw.file_size !== undefined ? raw.file_size : raw.size, 0));
+  const dtime = Math.max(0, toNumber(raw.dtime !== undefined ? raw.dtime : raw.delete_time, 0));
+  const status = String(raw.status) === '-1' ? 'restoring' : 'normal';
+  const parentName = raw.parent_name !== undefined && raw.parent_name !== null ? String(raw.parent_name) : '';
+  return {
+    id: String(rawId),
+    name: String(raw.file_name !== undefined ? raw.file_name : raw.name !== undefined ? raw.name : rawId),
+    type,
+    size,
+    deletedAt: dtime > 0 ? dtime : null,
+    expireAt: dtime > 0 ? dtime + RECYCLE_RETENTION_SECONDS : null,
+    cid,
+    parentName,
+    status,
+  };
+}
+
+/** 归一化 GET /rb 的响应；空回收站可能没有 data 字段。 */
+function normalizeRecycleList(json, offset = 0, limit = 50) {
+  const root = json && typeof json === 'object' ? json : {};
+  const rawItems = Array.isArray(root.data) ? root.data : (Array.isArray(root.items) ? root.items : []);
+  const items = rawItems.map(normalizeRecycleItem).filter(Boolean);
+  const total = Math.max(0, toNumber(root.count !== undefined ? root.count : root.total, items.length));
+  const rbPass = toFlagValue(root.rb_pass !== undefined ? root.rb_pass : root.rbPass);
+  return {
+    items,
+    total,
+    // data 缺失/为空（空回收站或 offset 越界）时不置 hasMore，避免前端空页死循环。
+    hasMore: items.length > 0 && offset + items.length < total,
+    rbPass,
+    offset: Math.max(0, toNumber(offset, 0)),
+    limit: Math.max(0, toNumber(limit, 50)),
+  };
+}
+
+/**
+ * 归一化「安全密钥状态」：passportapi 的响应把 is_new/is_set 放在 data 里，
+ * 历史版本也出现过 0/1、bool、字符串混用，这里统一成 1/0/null。
+ */
+function normalizeSecurityKeyStatus(json) {
+  const root = json && typeof json === 'object' ? json : {};
+  const data = root.data && typeof root.data === 'object' ? root.data : {};
+  const pick = (snake, camel) => {
+    if (data[snake] !== undefined) return data[snake];
+    if (data[camel] !== undefined) return data[camel];
+    if (root[snake] !== undefined) return root[snake];
+    if (root[camel] !== undefined) return root[camel];
+    return undefined;
+  };
+  return {
+    isNew: toFlagValue(pick('is_new', 'isNew')),
+    isSet: toFlagValue(pick('is_set', 'isSet')),
+  };
 }
 
 function parseCookie(input) {
@@ -441,24 +526,27 @@ class Api115 {
    * @param {boolean} [opts.serial] 写操作：独占执行，避免并发写引发风控
    * @param {number} [opts.ttl] 只读请求的缓存时长（毫秒），配合 `cacheKey`
    * @param {string} [opts.cacheKey]
+   * @param {boolean} [opts.retry] 是否在限流时自动重试；删除/还原等破坏性写操作必须传 false
    */
   async call(url, opts = {}) {
-    const { serial = false, ttl = 0, cacheKey, ...rest } = opts;
-    const runOnce = () => this.limiter.run(() => this.send(url, rest), { serial });
-    if (ttl > 0 && cacheKey) return this.cached(cacheKey, ttl, () => this.withRetry(runOnce));
-    return this.withRetry(runOnce);
+    const { serial = false, ttl = 0, cacheKey, signal, retry = true, ...rest } = opts;
+    const runOnce = () => this.limiter.run(() => this.send(url, rest), { serial, signal });
+    const invoke = () => (retry === false ? runOnce() : this.withRetry(runOnce, signal));
+    if (ttl > 0 && cacheKey) return this.cached(cacheKey, ttl, invoke);
+    return invoke();
   }
 
-  async withRetry(runOnce) {
+  async withRetry(runOnce, signal) {
     let attempt = 0;
     for (;;) {
+      if (signal && signal.aborted) throw abortError(signal);
       try {
         return await runOnce();
       } catch (err) {
         if (!isThrottleError(err) || attempt >= 3) throw err;
         attempt += 1;
         this.limiter.stats.retries += 1;
-        await sleep(this.limiter.penalize(backoffDelay(attempt), err.message));
+        await sleep(this.limiter.penalize(backoffDelay(attempt), err.message), signal);
       }
     }
   }
@@ -549,11 +637,13 @@ class Api115 {
     }
   }
 
-  async getUser() {
+  async getUser(opts = {}) {
     const json = await this.call(`${BASE.my}/?ct=ajax&ac=nav`, {
       query: { _: Date.now() },
       ttl: 60000,
-      cacheKey: 'user',
+    cacheKey: 'user',
+    timeout: opts.timeout,
+    signal: opts.signal,
     });
     const data = json.data || {};
     this.userId = toNumber(data.user_id);
@@ -565,11 +655,13 @@ class Api115 {
     };
   }
 
-  async getSpace() {
+  async getSpace(opts = {}) {
     const json = await this.call(`${BASE.web}/files/index_info`, {
       query: { _: Date.now() },
       ttl: 30000,
-      cacheKey: 'space',
+    cacheKey: 'space',
+    timeout: opts.timeout,
+    signal: opts.signal,
     });
     const space = (json.data && json.data.space_info) || {};
     const num = (v) => toNumber(v && v.size);
@@ -599,25 +691,47 @@ class Api115 {
    * 优先用 quota_info 里自洽的数据；拿不到自洽结果时用任务列表的 quota 作为剩余量，
    * 并标记 consistent=false，让前端只显示能确定的部分（避免出现 0/3000 这种误导）。
    */
-  async getOfflineQuota() {
+  async getOfflineQuota(opts = {}) {
+    // deadline 是整次 overview 的绝对截止时间：两个串行请求共享剩余预算，
+    // 避免 quota_info 耗尽超时后 task_lists 又拿一整份 timeout。
+    const deadline = Number(opts.deadline) || 0;
+    const maxTimeout = opts.timeout;
+    const remaining = () => (deadline ? Math.max(0, deadline - Date.now()) : null);
+    const callOptions = () => {
+      const rem = remaining();
+      let timeout = maxTimeout;
+      if (rem !== null) timeout = timeout == null ? rem : Math.min(Number(timeout), rem);
+      if (timeout != null) timeout = Math.max(1, Number(timeout) || 1);
+      return { timeout, signal: opts.signal };
+    };
     let info = null;
     let raw = null;
+    let quotaInfoFailed = false;
+    let taskListFailed = false;
     try {
       raw = await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=get_quota_info`, {
         query: { _: Date.now() },
         ttl: 60000,
         cacheKey: 'offline:quota',
+        ...callOptions(),
       });
       info = normalizeQuota(raw);
     } catch (err) {
       if (!(err instanceof ApiError) || isThrottleError(err)) throw err;
+      quotaInfoFailed = true;
     }
 
     let tasks = null;
-    try {
-      tasks = await this.listOffline(1);
-    } catch (err) {
-      if (!(err instanceof ApiError) || isThrottleError(err)) throw err;
+    if (deadline && remaining() <= 0) {
+      // 预算已用尽，不再发起第二个请求，直接以部分数据返回。
+      taskListFailed = true;
+    } else {
+      try {
+        tasks = await this.listOffline(1, callOptions());
+      } catch (err) {
+        if (!(err instanceof ApiError) || isThrottleError(err)) throw err;
+        taskListFailed = true;
+      }
     }
 
     const taskQuota = tasks ? toNumber(tasks.quota, 0) : 0;
@@ -638,6 +752,7 @@ class Api115 {
       taskCount: tasks ? toNumber(tasks.count, 0) : 0,
       packages: (info && info.packages) || [],
       unavailable: !info && !tasks ? '配额接口不可用' : '',
+      partial: Boolean(quotaInfoFailed || taskListFailed),
       raw: null,
     };
   }
@@ -921,6 +1036,92 @@ class Api115 {
     this.invalidate(['files:', 'file:', 'space:']);
   }
 
+  // ---------------------------------------------------------------- recycle
+  //
+  // 2.5.0 回收站。接口来自 115 网页端（webapi.115.com/rb、/rb/revert、/rb/clean）
+  // 与 passportapi 的安全密钥状态；细节见 docs/design/recycle-and-folder-strm.md §3.1。
+  // 这里只负责「单次请求 + 响应归一化」，分批、密钥规则、错误映射都在 recycle.js。
+
+  /**
+   * 回收站列表：GET https://webapi.115.com/rb?aid=7&cid=&offset=&limit=&source=。
+   * rb_pass：0=未开启安全密钥，1=已开启；无法识别时为 null。
+   */
+  async recycleList({ offset = 0, limit = 50, cid = '', source = '' } = {}) {
+    const safeOffset = Math.max(0, toNumber(offset, 0));
+    const safeLimit = Math.max(1, toNumber(limit, 50));
+    const query = {
+      aid: 7,
+      cid: cid === undefined || cid === null || cid === '' ? '0' : cid,
+      offset: safeOffset,
+      limit: safeLimit,
+      source: source === undefined || source === null ? '' : source,
+      format: 'json',
+      _: Date.now(),
+    };
+    const json = await this.call(`${BASE.web}/rb`, { query });
+    return normalizeRecycleList(json, safeOffset, safeLimit);
+  }
+
+  /**
+   * 还原回收站条目：POST /rb/revert，rid[i]=<id>。
+   * 115 对一批只返回一个 state，因此单条失败会让整批失败——调用方需要分批并逐条归因。
+   */
+  async recycleRevert(ids) {
+    const list = (Array.isArray(ids) ? ids : [ids]).map((id) => String(id)).filter((id) => id !== '');
+    if (!list.length) throw new Error('recycleRevert requires at least one id');
+    const form = {};
+    list.forEach((id, i) => {
+      form[`rid[${i}]`] = id;
+    });
+    // 还原已不可回滚：限流时不能自动重复提交同一批 rid。
+    await this.call(`${BASE.web}/rb/revert`, { form, serial: true, retry: false });
+    // 还原会把条目放回原目录：让目录/搜索/空间缓存失效。
+    this.invalidate();
+    return { reverted: list };
+  }
+
+  /**
+   * 彻底删除回收站条目：POST /rb/clean，rid[i]=<id> + password。
+   * 注意：rid 为空时 115 会清空整个回收站，所以这里拒绝空 ids；
+   * 清空请显式调用 recycleEmpty()。
+   */
+  async recycleClean(ids, password = '') {
+    const list = (Array.isArray(ids) ? ids : [ids]).map((id) => String(id)).filter((id) => id !== '');
+    if (!list.length) throw new Error('recycleClean requires at least one id; use recycleEmpty() to clear the recycle bin');
+    const form = {};
+    list.forEach((id, i) => {
+      form[`rid[${i}]`] = id;
+    });
+    if (password !== undefined && password !== null && password !== '') form.password = String(password);
+    // 彻底删除不可自动重试，避免限流/超时后重复提交同一批 rid。
+    await this.call(`${BASE.web}/rb/clean`, { form, serial: true, retry: false });
+    this.invalidate();
+    return { cleaned: list.slice() };
+  }
+
+  /**
+   * 清空回收站：POST /rb/clean，不带任何 rid 参数（只带 password）。
+   * 与文档、社区实现一致：无 rid 即清空全部；不要再逐页拉取后按 rid 删除。
+   */
+  async recycleEmpty(password = '') {
+    const form = {};
+    if (password !== undefined && password !== null && password !== '') form.password = String(password);
+    // 清空是不可逆操作：即使 115 报限流也绝不自动重试（否则可能重复清空或放大风控）。
+    await this.call(`${BASE.web}/rb/clean`, { form, serial: true, retry: false });
+    this.invalidate();
+  }
+
+  /**
+   * 安全密钥状态：GET passportapi .../web/8.2/user/security_key_status。
+   * 返回 { isNew, isSet }（1/0/null）；接口失败按 call() 的错误抛出，由上层区分。
+   */
+  async recycleSecurityStatus() {
+    const json = await this.call(`${BASE.passport}/app/1.0/web/8.2/user/security_key_status`, {
+      query: { _: Date.now() },
+    });
+    return normalizeSecurityKeyStatus(json);
+  }
+
   // --------------------------------------------------------------- download
 
   /**
@@ -1027,12 +1228,14 @@ class Api115 {
 
   // ---------------------------------------------------------------- offline
 
-  async listOffline(page = 1) {
+  async listOffline(page = 1, opts = {}) {
     return this.cached(`offline:${page}`, 4000, async () => {
       const json = await this.call(`${BASE.lixian}/lixian/?ct=lixian&ac=task_lists`, {
         query: { page },
-        form: {},
-      });
+      form: {},
+      timeout: opts.timeout,
+      signal: opts.signal,
+    });
       const tasks = (json.tasks || []).map((t) => ({
         infoHash: t.info_hash,
         name: t.name || '',
@@ -1309,6 +1512,9 @@ module.exports = {
   normalizeFile,
   normalizeDownload,
   normalizeQuota,
+  normalizeRecycleItem,
+  normalizeRecycleList,
+  normalizeSecurityKeyStatus,
   cookiesFromHeaders,
   mergeCookies,
   probeLink,
@@ -1316,6 +1522,8 @@ module.exports = {
   BASE,
   COOKIE_KEYS,
   toNumber,
+  toFlagValue,
+  RECYCLE_RETENTION_SECONDS,
   clientUa,
   getClientUA,
   sanitizeUserAgent,

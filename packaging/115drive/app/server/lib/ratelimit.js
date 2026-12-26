@@ -12,7 +12,38 @@
  *  3. Semaphore —— 限制同时进行的下载代理数量（NAS 出口带宽 + CDN 侧限流）。
  */
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function abortError(signal) {
+  const reason = signal && signal.reason;
+  if (reason instanceof Error) {
+    try { reason.aborted = true; } catch { /* 忽略不可扩展的 reason */ }
+    return reason;
+  }
+  const err = new Error('请求已取消');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  err.aborted = true;
+  return err;
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(abortError(signal));
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(abortError(signal));
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, Number(ms) || 0));
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 const DEFAULTS = {
   concurrency: 2,
@@ -78,11 +109,27 @@ class RateLimiter {
   /**
    * 排队执行一次请求。
    * @param {() => Promise<any>} fn
-   * @param {{serial?: boolean}} [opts] serial=true 时等待所有在途请求结束再执行（写操作）
+   * @param {{serial?: boolean, signal?: AbortSignal}} [opts] serial=true 时等待所有在途请求结束再执行（写操作）
    */
   run(fn, opts = {}) {
     return new Promise((resolve, reject) => {
-      this.queue.push({ fn, resolve, reject, serial: Boolean(opts.serial) });
+      const signal = opts.signal || null;
+      if (signal && signal.aborted) {
+        reject(abortError(signal));
+        return;
+      }
+      const job = { fn, resolve, reject, serial: Boolean(opts.serial), signal, onAbort: null };
+      if (signal) {
+        job.onAbort = () => {
+          const index = this.queue.indexOf(job);
+          if (index !== -1) this.queue.splice(index, 1);
+          signal.removeEventListener('abort', job.onAbort);
+          reject(abortError(signal));
+          this.pump();
+        };
+        signal.addEventListener('abort', job.onAbort, { once: true });
+      }
+      this.queue.push(job);
       this.pump();
     });
   }
@@ -98,7 +145,10 @@ class RateLimiter {
       this.timer = null;
     }
     const pending = this.queue.splice(0);
-    for (const job of pending) job.reject(reason);
+    for (const job of pending) {
+      if (job.signal && job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
+      job.reject(reason);
+    }
     return pending.length;
   }
 
@@ -137,6 +187,7 @@ class RateLimiter {
     }
 
     this.queue.shift();
+    if (job.signal && job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
     this.running += 1;
     this.windowCount += 1;
     this.stats.requests += 1;
@@ -280,5 +331,6 @@ module.exports = {
   backoffDelay,
   isThrottleError,
   sleep,
+  abortError,
   DEFAULTS,
 };

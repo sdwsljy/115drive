@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>STRM 媒体库 · 按文件夹生成范围预览</title>
+  <link rel="stylesheet" href="../../web/style.css" />
+  <link rel="stylesheet" href="preview.css" />
+  <style>
+    .content { padding: 0 18px 16px; }
+    .fs-head { padding: 11px 0 9px; }
+    .fs-sub { margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.55; max-width: 900px; }
+    .fs-banner {
+      display: flex; align-items: center; gap: 9px; padding: 8px 11px; margin-bottom: 11px;
+      border: 1px solid #cfe0ff; border-radius: 9px; background: #f2f7ff; color: #1f4fb8; font-size: 11.5px;
+    }
+    .fs-banner b { font-weight: 600; }
+    .fs-banner .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
+    .fs-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, .95fr); gap: 11px; margin-bottom: 11px; }
+    .fs-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; }
+    .fs-card h3 { margin: 0 0 3px; font-size: 13.5px; }
+    .fs-card .sub { color: var(--muted); font-size: 11px; line-height: 1.5; margin-bottom: 9px; }
+    .fs-card .mode-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+    .fs-card .mode { padding: 8px 10px 7px; }
+    .fs-card .mode b { font-size: 12px; }
+    .fs-card .mode span { font-size: 10px; }
+    .scope-box { margin-top: 9px; border: 1px solid #d9e2f2; border-radius: 9px; padding: 8px 10px 9px; background: #fbfdff; }
+    .scope-label { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #58637a; margin-bottom: 6px; }
+    .scope-label b { color: var(--text); font-weight: 600; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 7px 4px 8px;
+      border: 1px solid #cbd9ff; border-radius: 7px; background: #eef4ff; color: #1f4fb8; font-size: 11px;
+    }
+    .chip .x { color: #7f9ad8; font-size: 10px; }
+    .chip.add { border-style: dashed; background: #fff; color: var(--primary); }
+    .scope-note { margin-top: 6px; font-size: 10.5px; color: var(--muted); line-height: 1.5; }
+    .scope-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    .scope-foot .link { color: var(--primary); font-size: 11.5px; border: 0; background: transparent; padding: 0; cursor: default; }
+    .scope-foot .spacer { flex: 1; }
+    .scope-outside { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: #a15c00; background: #fff6e5; border: 1px solid #ffe1b8; border-radius: 999px; padding: 2px 7px; }
+    .dir-row { display: flex; gap: 7px; margin-top: 8px; }
+    .dir-row input { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: #f6f8fb; font-size: 11.5px; color: #4a5565; }
+    .dir-row .btn { padding: 6px 9px; font-size: 11px; flex-shrink: 0; }
+    .url-row { margin-top: 7px; padding: 7px 9px; border: 1px dashed #d6dde8; border-radius: 8px; font-size: 10.5px; color: #58637a; line-height: 1.7; }
+    .url-row b { color: #3b475a; font-weight: 600; }
+    .url-row .mono { font-family: ui-monospace, Consolas, monospace; color: #1f4fb8; }
+    .side-stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 2px; }
+    .side-stat { padding: 8px 9px; border: 1px solid var(--border); border-radius: 8px; background: #fafbfe; }
+    .side-stat .k { font-size: 10.5px; color: var(--muted); }
+    .side-stat .v { margin-top: 2px; font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .side-stat .s { margin-top: 1px; font-size: 10px; color: var(--muted); }
+    .side-stat.warn .v { color: #a15c00; }
+    .side-note { margin-top: 9px; padding-top: 8px; border-top: 1px dashed #e8ebef; font-size: 10.5px; color: var(--muted); line-height: 1.6; }
+    .side-note b { color: #3b475a; }
+    .opt-card { margin-bottom: 11px; }
+    .opt-row { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 2px; }
+    .opt-inline { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: #fbfcfe; margin-top: 8px; }
+    .opt-inline input { width: auto; margin-top: 2px; accent-color: var(--primary); }
+    .opt-inline b { display: block; font-size: 11.5px; }
+    .opt-inline span { display: block; margin-top: 2px; font-size: 10.5px; color: var(--muted); line-height: 1.5; }
+    .opt-inline.danger { border-color: #f1d1d1; background: #fffafa; }
+    .opt-inline.danger b { color: #9f2d2d; }
+    .opt-row .opt-inline { margin-top: 0; }
+    .preview-card { padding: 11px 13px 9px; }
+    .preview-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 7px; }
+    .preview-head h3 { margin: 0; font-size: 13.5px; }
+    .preview-head .badge { font-size: 10.5px; border-radius: 999px; padding: 2px 7px; background: #eef4ff; color: #1f4fb8; border: 1px solid #d5e1ff; }
+    .preview-head .spacer { flex: 1; }
+    .preview-head .btn { padding: 6px 10px; font-size: 11.5px; }
+    .preview-stats { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 7px; }
+    .pstat { display: inline-flex; align-items: baseline; gap: 4px; padding: 4px 8px; border-radius: 7px; background: #f6f8fb; border: 1px solid #e7ebf1; font-size: 10.5px; color: #58637a; }
+    .pstat b { font-size: 13px; color: #1f2933; font-variant-numeric: tabular-nums; }
+    .pstat.add { background: #f0fbf4; border-color: #c8ecd6; color: #1f7a45; }
+    .pstat.add b { color: #1f7a45; }
+    .pstat.upd { background: #f2f7ff; border-color: #d3e0ff; color: #1f4fb8; }
+    .pstat.upd b { color: #1f4fb8; }
+    .pstat.del { background: #fff7f7; border-color: #f3d0d0; color: #9f2d2d; }
+    .pstat.del b { color: #9f2d2d; }
+    .pstat.keep { background: #fff8ec; border-color: #ffe4bf; color: #8a5200; }
+    .pstat.keep b { color: #8a5200; }
+    .fs-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    .fs-table th { text-align: left; color: var(--muted); font-weight: 500; font-size: 10.5px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .fs-table td { padding: 7px 8px; border-bottom: 1px solid #eef0f4; vertical-align: middle; }
+    .fs-table tr:last-child td { border-bottom: 0; }
+    .fs-table .mono { font-family: ui-monospace, Consolas, monospace; font-size: 10.5px; color: #334155; }
+    .fs-table .src { color: #58637a; font-size: 10.5px; }
+    .fs-table tr.outside td { color: #8a94a6; background: #fcfcfd; }
+    .fs-table tr.outside .mono { color: #8a94a6; }
+    .tag.act-add { background: #e7f7ee; color: #1f7a45; }
+    .tag.act-upd { background: #eaf1ff; color: #1f4fb8; }
+    .tag.act-del { background: #fdecec; color: #b42318; }
+    .tag.act-keep { background: #eef1f6; color: #58637a; }
+    .fs-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 10.5px; color: var(--muted); flex-wrap: wrap; }
+    .fs-foot .spacer { flex: 1; }
+    .fs-foot .ok { color: #1f7a45; }
+    .fs-tip { margin-top: 8px; padding: 6px 9px; border: 1px dashed #d6dde8; border-radius: 8px; font-size: 10.5px; color: #58637a; display: flex; align-items: center; gap: 7px; }
+    .fs-tip .dot { width: 6px; height: 6px; border-radius: 50%; background: #2f6fed; flex: 0 0 6px; }
+    .note-foot { margin-top: 8px; color: #8a94a6; font-size: 10.5px; text-align: right; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">115</div>
+      <div>
+        <div class="brand-title">115 网盘助手</div>
+        <div class="brand-sub">林小满</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button><span class="ico">🏠</span>首页</button>
+      <button><span class="ico">📁</span>我的文件</button>
+      <button><span class="ico">⬇️</span>离线下载</button>
+      <button><span class="ico">💾</span>下载任务 <span class="badge">3</span></button>
+      <button class="active"><span class="ico">🎬</span>STRM 媒体库</button>
+      <button><span class="ico">▶️</span>302 播放</button>
+      <button><span class="ico">🎞️</span>影视整理</button>
+      <button><span class="ico">🔗</span>分享链接</button>
+      <button><span class="ico">🧹</span>垃圾清理</button>
+      <button><span class="ico">🗑️</span>回收站</button>
+      <button><span class="ico">🔄</span>目录同步</button>
+      <button><span class="ico">⚙️</span>设置</button>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div class="crumbs"><button>STRM 媒体库</button></div>
+      <div class="spacer"></div>
+      <div class="search"><input type="search" placeholder="搜索文件…" /><button class="btn">搜索</button></div>
+      <button class="btn ghost">⟳</button>
+    </div>
+
+    <div class="content">
+      <div class="fs-head">
+        <div class="page-title">STRM 媒体库 <span class="tag plain">按文件夹范围</span></div>
+        <div class="fs-sub">只给选中的文件夹生成 STRM；默认不动范围外的旧 STRM。播放器直接读取 NAS 上的 .strm，再由本应用 302 到 115 直链。</div>
+      </div>
+
+      <div class="fs-banner">
+        <span>ⓘ</span>
+        <span>STRM 地址固定为 <b>http://&lt;本机IP&gt;:&lt;安装端口&gt;/p/&lt;fileId&gt;?sig=…</b>，端口来自应用安装设置，应用内不可修改；示例：<span class="mono">http://192.168.31.205:8099/p/…</span></span>
+      </div>
+
+      <div class="fs-grid">
+        <div class="fs-card">
+          <h3>生成范围</h3>
+          <div class="sub">按文件夹限定生成范围；选中文件夹下的视频会生成 STRM，其他文件夹不处理。</div>
+          <div class="mode-grid">
+            <div class="mode">
+              <span class="dot"></span>
+              <b>全部已索引视频</b>
+              <span>按本地索引生成全部视频（默认，沿用原行为）</span>
+            </div>
+            <div class="mode active">
+              <span class="dot"></span>
+              <b>指定文件夹</b>
+              <span>只处理选中文件夹及其子文件夹</span>
+              <em>当前：2 个文件夹</em>
+            </div>
+          </div>
+          <div class="scope-box">
+            <div class="scope-label"><b>已选文件夹</b> <span>· 最多 30 个 · 父子重叠时只保留父级</span></div>
+            <div class="chips">
+              <span class="chip">📁 下载/电影 <span class="x">✕</span></span>
+              <span class="chip">📁 下载/剧集 <span class="x">✕</span></span>
+              <span class="chip add">＋ 选择文件夹…</span>
+            </div>
+            <div class="scope-note">修改范围后，旧范围生成的 STRM 不会自动删除；如需清理，请在下方勾选「清理范围外已跟踪的 STRM」并先预览。</div>
+          </div>
+          <div class="scope-foot">
+            <button class="link">切换到全部已索引视频</button>
+            <span class="spacer"></span>
+            <span class="scope-outside">范围外已跟踪 214 条 · 默认保留</span>
+          </div>
+        </div>
+
+        <div class="fs-card">
+          <h3>输出与地址</h3>
+          <div class="sub">STRM 镜像写入本机目录；目录相对路径与网盘一致。</div>
+          <div class="dir-row"><input value="/vol1/1000/媒体/STRM" readonly /><button class="btn">选择目录…</button></div>
+          <div class="url-row">
+            <b>播放地址</b>：<span class="mono">http://192.168.31.205:8099</span><br />
+            <b>STRM 内容</b>：<span class="mono">http://192.168.31.205:8099/p/&lt;fileId&gt;?sig=…&amp;exp=…&amp;v=2</span>
+          </div>
+          <div class="side-stats">
+            <div class="side-stat"><div class="k">范围内视频</div><div class="v">1,222</div><div class="s">2 个文件夹及子目录</div></div>
+            <div class="side-stat"><div class="k">范围内已有 STRM</div><div class="v">1,102</div><div class="s">输出目录已跟踪</div></div>
+            <div class="side-stat warn"><div class="k">范围外已跟踪</div><div class="v">214</div><div class="s">默认保留不动</div></div>
+            <div class="side-stat"><div class="k">上次生成</div><div class="v" style="font-size:13px;margin-top:5px">12-26 14:02</div><div class="s">成功 · 增量</div></div>
+          </div>
+          <div class="side-note"><b>范围外保留规则：</b>旧范围产生、但不在当前范围内的 STRM 默认不会删除；只有勾选清理后才进删除计划。</div>
+        </div>
+      </div>
+
+      <div class="fs-card opt-card">
+        <h3>生成方式</h3>
+        <div class="opt-row">
+          <div class="mode active">
+            <span class="dot"></span>
+            <b>增量更新（推荐）</b>
+            <span>只新增 / 更新 / 删除当前范围内的变化；范围外保留</span>
+          </div>
+          <div class="mode">
+            <span class="dot"></span>
+            <b>全量重建（仅范围内）</b>
+            <span>清空当前范围内已跟踪的 STRM 后重建；范围外仍保留</span>
+          </div>
+        </div>
+        <div class="opt-row">
+          <div class="opt-inline"><input type="checkbox" checked /><div><b>接管输出目录中已存在的同名 STRM</b><span>不覆盖内容不同的同名文件；不确定的条目会跳过并提示。</span></div></div>
+          <div class="opt-inline danger"><input type="checkbox" /><div><b>清理范围外已跟踪的 STRM（谨慎）</b><span>默认关闭；开启后预览会列出要删除的范围外条目，确认后才执行。</span></div></div>
+        </div>
+      </div>
+
+      <div class="fs-card preview-card">
+        <div class="preview-head">
+          <h3>本次预览</h3>
+          <span class="badge">范围：下载/电影、下载/剧集</span>
+          <span class="spacer"></span>
+          <button class="btn">刷新预览</button>
+          <button class="btn primary">开始生成</button>
+        </div>
+        <div class="preview-stats">
+          <span class="pstat add">新增 <b>134</b></span>
+          <span class="pstat upd">更新 <b>3</b></span>
+          <span class="pstat">不变 <b>1,085</b></span>
+          <span class="pstat del">移除 <b>14</b></span>
+          <span class="pstat keep">范围外保留 <b>214</b></span>
+          <span style="font-size:10.5px;color:var(--muted)">移除仅限当前范围内已不存在的视频；范围外 214 条未动。</span>
+        </div>
+        <table class="fs-table">
+          <thead><tr><th style="width:72px">动作</th><th>目标 STRM</th><th>来源视频</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><span class="tag act-add">新增</span></td>
+              <td class="mono">电影/流浪地球 (2019)/流浪地球 (2019).strm</td>
+              <td class="src">下载/电影/流浪地球.2019.2160p.mkv</td>
+              <td class="src">范围内 · 新增</td>
+            </tr>
+            <tr>
+              <td><span class="tag act-add">新增</span></td>
+              <td class="mono">电影/沙丘 2 (2024)/沙丘 2 (2024).strm</td>
+              <td class="src">下载/电影/沙丘2.2024.2160p.mkv</td>
+              <td class="src">范围内 · 新增</td>
+            </tr>
+            <tr>
+              <td><span class="tag act-upd">更新</span></td>
+              <td class="mono">电视剧/三体 (2023)/Season 01/三体 - S01E01.strm</td>
+              <td class="src">下载/剧集/三体.S01E01.2160p.mkv</td>
+              <td class="src">范围内 · 地址已更新</td>
+            </tr>
+            <tr>
+              <td><span class="tag act-del">移除</span></td>
+              <td class="mono">电影/旧版/旧片.strm</td>
+              <td class="src">—</td>
+              <td class="src">范围内 · 源视频已不存在</td>
+            </tr>
+            <tr class="outside">
+              <td><span class="tag act-keep">保留</span></td>
+              <td class="mono">电影/动画/进击的巨人.strm</td>
+              <td class="src">不在当前范围</td>
+              <td class="src">范围外 · 未处理（除非勾选清理）</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="fs-foot">
+          <span>上次生成：<b style="color:#1f7a45">12-26 14:02 · 成功</b> · 新增 11 · 更新 2 · 移除 0 · 失败 0</span>
+          <span class="spacer"></span>
+          <span>生成前请先预览；生成过程中仅修改当前范围及显式清理项。</span>
+        </div>
+      </div>
+
+      <div class="fs-tip">
+        <span class="dot"></span>
+        <span>快捷用法：在「我的文件」里对某个文件夹点 <b>STRM</b>，会打开一次性生成弹窗；只处理该文件夹，不修改这里保存的全局范围。</span>
+      </div>
+      <div class="note-foot">方案预览 · 按文件夹选择 STRM 生成范围 · 目标版本 2.5.0</div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

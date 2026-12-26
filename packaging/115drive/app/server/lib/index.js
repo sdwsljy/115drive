@@ -285,6 +285,144 @@ class DriveIndex {
     return this.expanded.has(String(cid));
   }
 
+  /**
+   * 规范化 STRM 生成范围：去重、父子同时选中时只保留父级、稳定排序。
+   * 前端选择器已尽量合并父子；后端仍要兜底，避免直接调 API 或旧数据里
+   * 同时带父/子 cid 时重复遍历，并让 scopeChanged 比较与顺序无关。
+   * 无效/不存在的 cid 原样保留，由 resolveScope 报错，不在这里静默丢弃。
+   */
+  normalizeScopeCids(cids) {
+    const list = Array.isArray(cids)
+      ? [...new Set(cids.map((id) => String(id || '').trim()).filter(Boolean))]
+      : [];
+    const all = new Set(list);
+    const keep = new Set(list);
+    for (const id of list) {
+      let node = this.nodes.get(id);
+      if (!node) continue;
+      let pid = String(node.pid || '');
+      const guard = new Set([id]);
+      while (pid && pid !== '0') {
+        if (all.has(pid)) {
+          keep.delete(id);
+          break;
+        }
+        if (guard.has(pid)) break;
+        guard.add(pid);
+        const parent = this.nodes.get(pid);
+        if (!parent) break;
+        pid = String(parent.pid || '');
+      }
+    }
+    return [...keep].sort((a, b) => {
+      const na = Number(a);
+      const nb = Number(b);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+      return a.localeCompare(b);
+    });
+  }
+
+  /**
+   * 校验一组文件夹 cids 能否作为 STRM/整理范围安全解析。
+   *
+   * 2.5.1 的 P0 修复：不能把「目录不存在 / 索引正在扫描 / 目录没展开」静默当成
+   * 空范围。空范围会让 STRM plan 把旧条目全部算成 removed，重建时甚至会清空输出目录。
+   * 这里把问题显式返回给调用方，由调用方中止生成/删除。
+   *
+   * @param {string[]} cids 为空表示全部已索引视频
+   * @returns {{ok:boolean, all?:boolean, roots?:string[], code?:string, message?:string, missing?:string[], unexpanded?:string[]}}
+   */
+  resolveScope(cids) {
+    const given = Array.isArray(cids)
+      ? [...new Set(cids.map((id) => String(id || '').trim()).filter(Boolean))]
+      : [];
+    if (!this.built || !this.ready || this.state === 'scanning') {
+      return {
+        ok: false,
+        code: 'INDEX_NOT_READY',
+        message: this.state === 'scanning'
+          ? '本地索引正在更新，请等索引更新完成后再生成 STRM'
+          : '本地索引尚未就绪，请先更新索引后再生成 STRM',
+      };
+    }
+    const missing = [];
+    const unexpanded = [];
+    const roots = [];
+    if (!given.length) {
+      // 全部范围：任何未展开的目录都可能导致漏文件，进而把旧 .strm 误算成待删除。
+      const bad = [];
+      for (const node of this.nodes.values()) {
+        if (!node.isDir) continue;
+        if (!this.expanded.has(String(node.id))) bad.push(node.name || String(node.id));
+      }
+      if (bad.length) {
+        const sample = bad.slice(0, 3).join('、');
+        return {
+          ok: false,
+          code: 'SCOPE_UNEXPANDED',
+          unexpanded: bad,
+          message: `索引中有 ${bad.length} 个文件夹尚未完整展开${sample ? `（如：${sample}）` : ''}，请先更新索引或提高扫描深度后再生成 STRM`,
+        };
+      }
+      return { ok: true, all: true, roots: [] };
+    }
+    for (const id of given) {
+      const node = this.nodes.get(id);
+      if (!node || node.isDir === false) {
+        missing.push(id);
+        continue;
+      }
+      if (!this.expanded.has(id)) {
+        unexpanded.push(node.name || id);
+        continue;
+      }
+      roots.push(id);
+    }
+    if (missing.length) {
+      return {
+        ok: false,
+        code: 'SCOPE_INVALID',
+        missing,
+        message: `所选文件夹中有 ${missing.length} 个已不在索引里（可能已删除/改名或切换了账号），请重新选择范围`,
+      };
+    }
+    if (unexpanded.length) {
+      return {
+        ok: false,
+        code: 'SCOPE_UNEXPANDED',
+        unexpanded,
+        message: `所选文件夹尚未完整展开：${unexpanded.slice(0, 3).join('、')}，请先更新索引或提高扫描深度`,
+      };
+    }
+    // 根目录已展开不代表子树全部展开（如 maxDepth 截断或分页不完整）。
+    const stack = roots.slice();
+    const seen = new Set(stack);
+    while (stack.length) {
+      const id = stack.pop();
+      if (!this.expanded.has(id)) {
+        const node = this.nodes.get(id);
+        unexpanded.push((node && node.name) || id);
+        continue;
+      }
+      for (const kid of this.children.get(id) || []) {
+        const node = this.nodes.get(kid);
+        if (!node || !node.isDir) continue;
+        if (seen.has(kid)) continue;
+        seen.add(kid);
+        stack.push(kid);
+      }
+    }
+    if (unexpanded.length) {
+      return {
+        ok: false,
+        code: 'SCOPE_UNEXPANDED',
+        unexpanded,
+        message: `所选范围中有 ${unexpanded.length} 个文件夹尚未完整展开（如：${unexpanded.slice(0, 3).join('、')}），请先更新索引或提高扫描深度`,
+      };
+    }
+    return { ok: true, all: false, roots };
+  }
+
   clearTimer() {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
@@ -403,8 +541,9 @@ class DriveIndex {
       const kids = this.children.get(id);
       if (!kids) continue;
       for (const kid of kids) {
-        const node = this.nodes.get(kid);
-        if (node && node.isDir) stack.push(kid);
+        // 收集完整子树：文件也要返回（collectFiles 自己会过滤目录），
+        // 只压目录会让按文件夹收集的结果变成空数组。
+        stack.push(kid);
       }
     }
     return out;
@@ -416,8 +555,23 @@ class DriveIndex {
    * 不传路径片段，只把可读路径拼在 path 里，方便界面展示。
    */
   collectFiles({ cids } = {}) {
-    const roots = Array.isArray(cids) ? cids.filter((id) => this.children.has(String(id))) : [];
-    const ids = roots.length ? this.descendantIds(roots) : [...this.nodes.keys()];
+    // 2.5.0：cids 非空但全部无效时必须返回空数组，不能再退化成“全部文件”。
+    // 否则文件夹范围失效（目录被删/索引未就绪）时 STRM 会把整库当成范围，
+    // 预览/全量就会把范围外条目当成要删除的旧文件。
+    const given = Array.isArray(cids) ? cids.map((id) => String(id)).filter(Boolean) : [];
+    let ids;
+    if (given.length) {
+      // 空文件夹也可能已展开（children 中没有 key，但 expanded 有记录），
+      // 不能再用 children.has 过滤，否则空目录会被当成无效范围。
+      const roots = given.filter((id) => {
+        const node = this.nodes.get(id);
+        return node && node.isDir && this.expanded.has(id);
+      });
+      if (!roots.length) return [];
+      ids = this.descendantIds(roots);
+    } else {
+      ids = [...this.nodes.keys()];
+    }
     const files = [];
     for (const id of ids) {
       const node = this.nodes.get(id);

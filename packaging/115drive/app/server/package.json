@@ -1,6 +1,6 @@
 {
   "name": "115drive-server",
-  "version": "2.4.1",
+  "version": "2.5.3",
   "private": true,
   "description": "115 Drive client for fnOS - backend server",
   "main": "server.js",

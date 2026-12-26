@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>回收站 · 彻底删除密钥确认</title>
+  <link rel="stylesheet" href="../../web/style.css" />
+  <link rel="stylesheet" href="preview.css" />
+  <style>
+    html, body { height: 100%; overflow: hidden; }
+    .stage { position: fixed; inset: 0; background: #0f172a; }
+    .stage iframe { width: 100%; height: 100%; border: 0; display: block; }
+    .mask {
+      position: fixed; inset: 0; z-index: 5;
+      background: rgba(15, 23, 42, .46);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .key-modal {
+      width: 540px; max-width: calc(100vw - 40px);
+      background: #fff; border-radius: 14px;
+      box-shadow: 0 24px 70px rgba(10, 20, 40, .28), 0 2px 8px rgba(10, 20, 40, .12);
+      overflow: hidden;
+    }
+    .key-head { display: flex; align-items: flex-start; gap: 11px; padding: 17px 18px 12px; }
+    .key-ico {
+      width: 34px; height: 34px; flex: 0 0 34px; border-radius: 9px;
+      display: grid; place-items: center; font-size: 17px;
+      background: #fdecec; color: #b42318;
+    }
+    .key-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+    .key-head p { margin: 4px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+    .key-close { margin-left: auto; border: 0; background: transparent; color: #8a94a6; font-size: 17px; cursor: default; padding: 0 2px; }
+    .key-body { padding: 0 18px 14px; display: flex; flex-direction: column; gap: 11px; }
+    .danger-box {
+      border: 1px solid #f3c7c7; background: #fff7f7; border-radius: 10px;
+      padding: 10px 12px; color: #8f1d1d; font-size: 12px; line-height: 1.6;
+    }
+    .danger-box b { font-weight: 650; }
+    .danger-box .scope {
+      display: block; margin-top: 5px; padding-top: 5px; border-top: 1px dashed #efc4c4;
+      font-size: 11px; color: #a24040;
+    }
+    .key-links { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; }
+    .key-links a { color: #1f4fb8; text-decoration: none; border-bottom: 1px dashed #a9c0ff; }
+    .key-field { display: flex; flex-direction: column; gap: 6px; }
+    .key-field label { font-size: 12px; color: #3b475a; font-weight: 550; }
+    .key-input-wrap { position: relative; }
+    .key-input-wrap input {
+      width: 100%; padding: 10px 12px; font-size: 17px; letter-spacing: 7px;
+      border: 1px solid #cfd6e0; border-radius: 9px; background: #fff;
+      font-variant-numeric: tabular-nums;
+    }
+    .key-input-wrap input::placeholder { letter-spacing: 2px; font-size: 13px; color: #aab2bf; }
+    .key-hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
+    .key-err {
+      display: flex; align-items: center; gap: 6px;
+      border: 1px solid #f3c7c7; border-radius: 8px; background: #fff7f7;
+      padding: 7px 9px; color: #9f2d2d; font-size: 11.5px;
+    }
+    .key-meta { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+    .key-meta .dot { width: 6px; height: 6px; border-radius: 50%; background: #2f6fed; flex: 0 0 6px; }
+    .key-foot { display: flex; align-items: center; gap: 8px; padding: 12px 18px 15px; border-top: 1px solid var(--border); background: #fbfcfe; }
+    .key-foot .spacer { flex: 1; }
+    .btn.danger-solid { background: #c62828; border-color: #c62828; color: #fff; }
+    .btn.danger-solid:hover { filter: brightness(1.06); background: #c62828; }
+    .key-foot .btn { padding: 8px 14px; font-size: 12px; }
+    .note-foot { position: fixed; right: 18px; bottom: 12px; z-index: 6; color: rgba(255,255,255,.72); font-size: 10.5px; }
+  </style>
+</head>
+<body>
+  <div class="stage"><iframe src="preview-recycle.html" title="回收站背景"></iframe></div>
+
+  <div class="mask">
+    <div class="key-modal" role="dialog" aria-modal="true" aria-label="输入 115 安全密钥">
+      <div class="key-head">
+        <div class="key-ico">⚠</div>
+        <div>
+          <h2>彻底删除需要 115 安全密钥</h2>
+          <p>这是 115 的 6 位数字安全密钥，不是登录密码，也不是 2FA 验证码。</p>
+        </div>
+        <button class="key-close" aria-label="关闭">✕</button>
+      </div>
+      <div class="key-body">
+        <div class="danger-box">
+          <b>彻底删除后不可恢复，也不会进入 115 回收站。</b>
+          本次将删除 2 项：1 个文件（18.6 GB）和 1 个文件夹（大小未知）。
+          <span class="scope">当前操作范围：回收站中已选中的 2 项；不会删除未选中的条目。</span>
+        </div>
+        <div class="key-links">
+          <a href="https://115.com/?nav=safe&amp;child=user&amp;mode=my_set&amp;type=superpwd" target="_blank" rel="noreferrer">去 115 安全设置查看 / 设置安全密钥 ↗</a>
+          <a href="https://115.com/?nav=safe&amp;mode=my_set&amp;open=forgot_superpwd" target="_blank" rel="noreferrer">忘记密钥？重置安全密钥 ↗</a>
+        </div>
+        <div class="key-field">
+          <label for="rbKey">115 安全密钥（6 位数字）</label>
+          <div class="key-input-wrap"><input id="rbKey" type="password" inputmode="numeric" maxlength="6" placeholder="请输入 6 位安全密钥" value="123456" /></div>
+          <div class="key-hint">密钥只随本次请求提交给 115，不会保存到本应用，也不会写入日志。连续错误 5 次将暂停 10 分钟，避免触发 115 风控。</div>
+        </div>
+        <div class="key-err">密钥错误，请重新输入（115 返回：安全密钥不正确）</div>
+      <div class="key-meta"><span class="dot"></span><span>还原不需要安全密钥；只有彻底删除 / 清空回收站需要。清空回收站不再要求确认文字，直接进入本窗口输入密钥。</span></div>
+      </div>
+      <div class="key-foot">
+        <span class="small muted">115 保留约 30 天，清空后原有条目立即消失</span>
+        <span class="spacer"></span>
+        <button class="btn">取消</button>
+        <button class="btn danger-solid">确认彻底删除（2）</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="note-foot">方案预览 · 彻底删除 / 清空共用的安全密钥确认弹窗 · 目标版本 2.5.0</div>
+</body>
+</html>

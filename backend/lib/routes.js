@@ -21,6 +21,7 @@ const { CHANGELOG } = require('./changelog');
 const { verify, normalizeBase, currentPlayPort } = require('./strm');
 const { fingerprintFiles } = require('./index');
 const { registerOrganizeRoutes } = require('./organize/routes');
+const { registerRecycleRoutes } = require('./recycle');
 
 const MAX_JSON_BODY = 2 * 1024 * 1024;
 // 代理播放的上游超时：磁盘慢/大文件首包慢时可调大，默认 60 秒。
@@ -51,6 +52,36 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
   '.map': 'application/json',
 };
+
+// 首页概览要查 115 的账号/空间/离线配额。这些接口在风控或网络抖动时可能长时间不返回；
+// 概览只是首屏的锦上添花，不能拖住启动页和文件页，所以每项都有独立预算。
+const OVERVIEW_TIMEOUT_MS = 5000;
+const OVERVIEW_CALL_SLACK_MS = 150;
+
+function settleWithin(promise, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      resolve({ status: 'timeout' });
+    }, Math.max(50, Number(timeoutMs) || 0));
+    Promise.resolve(promise).then(
+      (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve({ status: 'fulfilled', value });
+      },
+      (reason) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve({ status: 'rejected', reason });
+      },
+    );
+  });
+}
 
 function sendJson(res, status, payload) {
   // 长轮询（扫码状态）在客户端断开后仍可能走到这里，写头会抛 WRITE_AFTER_END。
@@ -431,26 +462,66 @@ function makeRouter(ctx) {
     });
   });
 
-  add('GET', /^\/api\/overview$/, async (req, res) => {    const api = getApi();
+  add('GET', /^\/api\/overview$/, async (req, res) => {
+    const api = getApi();
     if (!api.loggedIn) {
       sendJson(res, 200, { loggedIn: false, version: config.version });
       return;
     }
-    // 三个请求互相独立：离线配额失败不应该让账号/空间也一起空白。
-    const [userR, spaceR, quotaR] = await Promise.allSettled([
-      api.getUser(),
-      api.getSpace(),
-      api.getOfflineQuota(),
-    ]);
+    const startedAt = Date.now();
+    const timeoutMs = Math.max(
+      100,
+      Number(ctx.overviewTimeoutMs) ||
+        Number(process.env.DRIVE_OVERVIEW_TIMEOUT_MS) ||
+        OVERVIEW_TIMEOUT_MS,
+    );
+    const callTimeout = Math.max(50, timeoutMs - OVERVIEW_CALL_SLACK_MS);
+    const deadline = startedAt + timeoutMs;
+    // 总预算到点后中止底层 115 请求，避免超时后仍在限流队列/重试里空转（review P1-5）。
+    const overviewAbort = new AbortController();
+    const abortTimer = setTimeout(() => {
+      try { overviewAbort.abort(); } catch { /* 忽略 */ }
+    }, timeoutMs);
+    // 三个请求互相独立：任意一个慢/失败/超时，都不能让账号/空间/配额整块空白或接口挂住。
+    // 每项既传 HTTP 超时（让底层请求尽快释放），也套一层总预算（防止排队/测试替身不守时）。
+    let results;
+    try {
+      results = await Promise.all([
+        settleWithin(Promise.resolve().then(() => api.getUser({ timeout: callTimeout, signal: overviewAbort.signal })), timeoutMs),
+        settleWithin(Promise.resolve().then(() => api.getSpace({ timeout: callTimeout, signal: overviewAbort.signal })), timeoutMs),
+        settleWithin(Promise.resolve().then(() => api.getOfflineQuota({ timeout: callTimeout, deadline, signal: overviewAbort.signal })), timeoutMs),
+      ]);
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    const [userR, spaceR, quotaR] = results;
+    const degraded = [];
     const user = userR.status === 'fulfilled' ? userR.value : null;
+    if (userR.status !== 'fulfilled') degraded.push('user');
     const space = spaceR.status === 'fulfilled' ? spaceR.value : null;
+    if (spaceR.status !== 'fulfilled') degraded.push('space');
     const offline = quotaR.status === 'fulfilled' ? quotaR.value : null;
+    // 离线配额内部会吞掉部分接口错误并降级返回（partial/unavailable）；这同样是"部分获取"，
+    // 必须进 degraded，让首页提示而不是静默展示不完整配额。
+    if (quotaR.status !== 'fulfilled' || !offline || offline.unavailable || offline.partial) degraded.push('offline');
+    const overviewMs = Date.now() - startedAt;
+    if (degraded.length || overviewMs >= 2000) {
+      const timedOut = [userR, spaceR, quotaR]
+        .map((item, i) => (item.status === 'timeout' ? ['user', 'space', 'offline'][i] : ''))
+        .filter(Boolean);
+      console.warn(
+        `[115drive] overview ${degraded.length ? 'partial' : 'slow'} ${overviewMs}ms` +
+          ` degraded=${degraded.join(',') || '-'} timeout=${timedOut.join(',') || '-'} budget=${timeoutMs}ms`,
+      );
+    }
     sendJson(res, 200, {
       loggedIn: true,
       version: config.version,
       user,
       space,
       offline,
+      degraded,
+      overviewMs,
       downloads: downloads ? downloads.status() : null,
       index: index ? index.status() : null,
       transfer: stats ? stats.snapshot() : null,
@@ -645,13 +716,25 @@ function makeRouter(ctx) {
 
   // -------------------------------------------------------- 风控保护/限流
 
+  // /api/limits 免登录可访问；snapshot().stats.lastThrottle 是 115 原始限流错误文本，
+  // 可能带账号/接口细节，不能随未登录接口外泄（review P1-2）。内部诊断字段保留在 limiter 上。
+  function publicLimiterUsage(api) {
+    const snapshot = api.limiter.snapshot();
+    if (!snapshot || !snapshot.stats || !Object.prototype.hasOwnProperty.call(snapshot.stats, 'lastThrottle')) {
+      return snapshot;
+    }
+    const stats = { ...snapshot.stats };
+    delete stats.lastThrottle;
+    return { ...snapshot, stats };
+  }
+
   add('GET', /^\/api\/limits$/, async (req, res) => {
     const api = getApi();
     // 启动时 store 里的 limits 可能在 routes 之后才加载，这里顺手对齐一次。
     downloadSlots.setLimit(config.limits.downloadConcurrency);
     sendJson(res, 200, {
       limits: { ...config.limits },
-      usage: api.limiter.snapshot(),
+      usage: publicLimiterUsage(api),
       cacheSize: api.cache.size,
       downloadConcurrency: downloadSlots.limit,
       // 下载管理器实际生效的并发（下载与转存 → 同时下载数），排查「第三个任务 0 速」时看这个
@@ -671,7 +754,7 @@ function makeRouter(ctx) {
     }
     const limits = await applyLimits(body, { persist: true });
     downloadSlots.setLimit(limits.downloadConcurrency);
-    sendJson(res, 200, { ok: true, limits, usage: getApi().limiter.snapshot(), indexUsage: index.scanUsage() });
+    sendJson(res, 200, { ok: true, limits, usage: publicLimiterUsage(getApi()), indexUsage: index.scanUsage() });
   });
 
   // -------------------------------------------------------------- 本地索引
@@ -1616,6 +1699,18 @@ function makeRouter(ctx) {
 
   function publicStrmSettings() {
     const s = config.strm || {};
+    const cids = Array.isArray(s.cids) ? s.cids.map(String).filter(Boolean) : [];
+    const folders = cids.map((cid) => {
+      const node = index && typeof index.node === 'function' ? index.node(cid) : null;
+      const pathParts = index && typeof index.pathOf === 'function'
+        ? index.pathOf(cid).filter((p) => p && String(p.id) !== '0').map((p) => p.name)
+        : [];
+      return {
+        cid,
+        name: (node && node.name) || cid,
+        path: Array.isArray(pathParts) ? pathParts.join('/') : '',
+      };
+    });
     return {
       dir: s.dir || '',
       baseUrl: s.baseUrl || '',
@@ -1632,7 +1727,38 @@ function makeRouter(ctx) {
       linkCacheSeconds: Number(s.linkCacheSeconds) || 120,
       allowServerUaFallback: s.allowServerUaFallback !== false,
       hasSecret: Boolean(s.secret),
+      // 2.5.0：仅增加「选择文件夹」能力；cids 为空表示全部已索引视频（沿用原有生成逻辑）。
+      cids,
+      folders,
+      scope: cids.length ? 'folders' : 'all',
     };
+  }
+
+  /** 当前已保存范围是否能安全解析（空范围/未展开/索引扫描中都会返回错误）。 */
+  function currentStrmScopeCheck() {
+    const cids = Array.isArray(config.strm && config.strm.cids) ? config.strm.cids : [];
+    if (index && typeof index.resolveScope === 'function') return index.resolveScope(cids);
+    return { ok: true };
+  }
+
+  function strmScopeRouteError(resolved) {
+    const raw = (resolved && resolved.code) || 'SCOPE_UNRESOLVED';
+    const code = raw === 'SCOPE_INVALID'
+      ? 'STRM_SCOPE_INVALID'
+      : raw === 'SCOPE_UNEXPANDED'
+        ? 'STRM_SCOPE_UNEXPANDED'
+        : raw === 'INDEX_NOT_READY'
+          ? 'INDEX_NOT_READY'
+          : 'STRM_SCOPE_UNRESOLVED';
+    const status = raw === 'SCOPE_INVALID' ? 400 : 409;
+    return Object.assign(new Error((resolved && resolved.message) || 'STRM 生成范围不可用，请先更新索引后重试'), { status, code });
+  }
+
+  /** 生成/预览/重建前校验范围；失败时抛 4xx，不进入删除或重置流程。 */
+  function assertStrmScope() {
+    const check = currentStrmScopeCheck();
+    if (!check.ok) throw strmScopeRouteError(check);
+    return check;
   }
 
   function playerBaseForPort(req, port) {
@@ -1711,9 +1837,18 @@ function makeRouter(ctx) {
   add('GET', /^\/api\/strm$/, async (req, res) => {
     // 播放地址前缀：优先用户配的（端口固定安装端口），没配就用请求主机名兜底。
     const playBase = normalizeBase((config.strm && config.strm.baseUrl) || playBaseFromRequest(req));
+    const strmSettings = publicStrmSettings();
+    const scopeCheck = currentStrmScopeCheck();
     sendJson(res, 200, {
       ...strm.status(),
-      settings: publicStrmSettings(),
+      settings: strmSettings,
+      // 2.5.0：文件夹范围；顶层也给出，前端刷新范围时不必再读 settings。
+      scope: strmSettings.scope,
+      cids: strmSettings.cids,
+      folders: strmSettings.folders,
+      // 2.5.3：范围失效/未展开/索引扫描中时明确回传，前端据此禁用生成并提示，不再静默当空。
+      scopeError: scopeCheck.ok ? '' : String(scopeCheck.message || '生成范围无效，请先更新索引并重新选择范围'),
+      scopeCode: scopeCheck.ok ? '' : String(scopeCheck.code || 'SCOPE_UNRESOLVED'),
       playUrl: playBase ? `${playBase}/p` : `${config.prefix}/p`,
       // 播放走的是 302 还是代理，以及自动模式里有多少次“直链不能匿名访问”的降级。
       playMode: (config.strm && config.strm.mode) || 'auto',
@@ -1726,6 +1861,39 @@ function makeRouter(ctx) {
   add('POST', /^\/api\/strm\/settings$/, async (req, res) => {
     const body = await readJson(req);
     const before = publicStrmSettings();
+    let nextCids = body.scope === 'all'
+      ? []
+      : Array.isArray(body.cids)
+        ? [...new Set(body.cids.map((cid) => String(cid || '').trim()).filter(Boolean))]
+        : body.cids;
+    if (Array.isArray(nextCids) && index && typeof index.normalizeScopeCids === 'function') {
+      nextCids = index.normalizeScopeCids(nextCids);
+    }
+    if (body.scope === 'folders' && (!Array.isArray(nextCids) || nextCids.length === 0)) {
+      throw Object.assign(new Error('请至少选择一个文件夹作为生成范围'), { status: 400, code: 'STRM_SCOPE_EMPTY' });
+    }
+    if (Array.isArray(nextCids)) {
+      if (nextCids.length > 30) {
+        throw Object.assign(new Error('生成范围最多选择 30 个文件夹'), { status: 400, code: 'STRM_SCOPE_TOO_MANY' });
+      }
+      if (nextCids.length) {
+        // 只允许索引中真实存在且已完整展开的目录；否则旧的“空 cids 回退全部”语义
+        // 或未展开目录被当成空范围，都会在生成/重建时误删范围外旧 STRM。
+        if (index && typeof index.resolveScope === 'function') {
+          const resolved = index.resolveScope(nextCids);
+          if (!resolved || resolved.ok === false) throw strmScopeRouteError(resolved || { code: 'SCOPE_INVALID' });
+        } else {
+          const bad = nextCids.filter((cid) => {
+            if (!index || typeof index.node !== 'function') return true;
+            const node = index.node(String(cid));
+            return !node || node.isDir === false;
+          });
+          if (bad.length) {
+            throw Object.assign(new Error('所选文件夹不在本地索引中，请刷新索引后重试'), { status: 400, code: 'STRM_SCOPE_INVALID' });
+          }
+        }
+      }
+    }
     const settings = await applyStrmSettings(
       {
         dir: body.dir,
@@ -1739,25 +1907,40 @@ function makeRouter(ctx) {
         probeTimeoutMs: body.probeTimeoutMs,
         linkCacheSeconds: body.linkCacheSeconds,
         allowServerUaFallback: body.allowServerUaFallback,
+        cids: nextCids,
       },
       { persist: true },
     );
     // 访问地址变了：已生成的 strm 里写的是旧地址，必须按新地址重写一遍，
     // 否则播放器打开的还是老链接（用户看到的现象就是「改了地址，strm 没更新」）。
     const baseChanged = String(before.baseUrl || '') !== String(settings.baseUrl || '');
+    const beforeScope = new Set(Array.isArray(before.cids) ? before.cids.map(String) : []);
+    const afterScope = new Set(Array.isArray(settings.cids) ? settings.cids.map(String) : []);
+    const scopeChanged = beforeScope.size !== afterScope.size || [...beforeScope].some((cid) => !afterScope.has(cid));
     let regenerating = false;
-    if (baseChanged && settings.dir && strm.status().state !== 'running') {
+    const scopeCheck = currentStrmScopeCheck();
+    if (baseChanged && settings.dir && strm.status().state !== 'running' && scopeCheck.ok) {
       const baseUrl = normalizeBase(settings.baseUrl || playBaseFromRequest(req) || requestBaseUrl(req));
       strm.scan({ baseUrl, mode: 'incremental' }).catch((err) => {
         console.error('[115drive] 播放地址变更后重写 STRM 失败：', err.message);
       });
       regenerating = true;
     }
-    sendJson(res, 200, { ok: true, settings, status: strm.status(), baseChanged, regenerating });
+    sendJson(res, 200, {
+      ok: true,
+      settings,
+      status: strm.status(),
+      baseChanged,
+      scopeChanged,
+      regenerating,
+      scopeError: scopeCheck.ok ? '' : String(scopeCheck.message || '生成范围无效，请先更新索引并重新选择范围'),
+      scopeCode: scopeCheck.ok ? '' : String(scopeCheck.code || 'SCOPE_UNRESOLVED'),
+    });
   });
 
   // 预览：只算不写盘，前端用它展示"会创建多少/删除多少"，避免手滑。
   add('POST', /^\/api\/strm\/preview$/, async (req, res) => {
+    assertStrmScope();
     const body = await readJson(req);
     const baseUrl = normalizeBase(body.baseUrl || (config.strm && config.strm.baseUrl) || playBaseFromRequest(req) || requestBaseUrl(req));
     const plan = await strm.plan(baseUrl);
@@ -1769,6 +1952,7 @@ function makeRouter(ctx) {
   });
 
   add('POST', /^\/api\/strm\/scan$/, async (req, res) => {
+    assertStrmScope();
     const body = await readJson(req);
     const baseUrl = normalizeBase(body.baseUrl || (config.strm && config.strm.baseUrl) || playBaseFromRequest(req) || requestBaseUrl(req));
     if (strm.status().state === 'running') {
@@ -1789,6 +1973,8 @@ function makeRouter(ctx) {
     if (strm.status().state === 'running') {
       throw Object.assign(new Error('正在生成中，先取消再重建'), { status: 409, code: 'ALREADY_RUNNING' });
     }
+    // 必须在 reset 之前校验：范围失效/未展开时不能清空清单，否则重建会把输出目录清空。
+    assertStrmScope();
     await strm.reset();
     const baseUrl = normalizeBase(playBaseFromRequest(req) || requestBaseUrl(req) || (config.strm && config.strm.baseUrl));
     strm.scan({ mode: 'full', baseUrl }).catch((err) => {
@@ -2244,6 +2430,8 @@ function makeRouter(ctx) {
 
   // 影视整理（2.4.0）：独立模块注册，避免 routes.js 继续膨胀。
   registerOrganizeRoutes({ ctx, add, readJson, sendJson });
+  // 回收站（2.5.0）：同样独立注册；只新增接口，不改动现有 STRM/下载等逻辑。
+  registerRecycleRoutes({ ctx, add, readJson, sendJson, broadcastFiles });
 
   return { routes };
 }

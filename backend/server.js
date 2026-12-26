@@ -46,7 +46,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '2.4.1',
+  version: '2.5.3',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -529,7 +529,8 @@ async function applyStrmSettings(patch = {}, { persist = false } = {}) {
     probeTimeoutMs,
     linkCacheSeconds,
     allowServerUaFallback,
-    cids: Array.isArray(next.cids) ? next.cids.map(String) : [],
+    // 父子同时选中只保留父级并稳定排序；旧配置/直接调用 server 函数时也兜底。
+    cids: Array.isArray(next.cids) ? index.normalizeScopeCids(next.cids) : [],
     secret,
     enabled,
     intervalMinutes,

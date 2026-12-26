@@ -248,6 +248,16 @@ async function main() {
         await historyRun('10-organize-history.png');
       }
     }
+    // 2.5.0 回收站
+    if (process.env.SHOT_RECYCLE && (!SHOT_ONLY || '11-recycle.png'.includes(SHOT_ONLY))) {
+      const rbRun = await go('?view=recycle', 'document.querySelectorAll("#rbListWrap .rb-table tbody tr").length >= 4');
+      await rbRun('11-recycle.png');
+    }
+    // 2.5.0 STRM 生成范围（文件夹选择）
+    if (process.env.SHOT_FOLDER_STRM && (!SHOT_ONLY || '12-folder-strm.png'.includes(SHOT_ONLY))) {
+      const scopeRun = await go('?view=playback', 'document.querySelector(".strm-scope-head")');
+      await scopeRun('12-folder-strm.png');
+    }
     if (SHOT_ONLY) {
       cdp.ws.close();
       return;

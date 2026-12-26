@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { DriveIndex, fingerprintFiles } = require('../lib/index');
+const { StrmLibrary } = require('../lib/strm');
 
 /** 小目录树：0 → (电影/1, a.mkv/2, b.zip/3)，1 → (c.mp4/4)。 */
 function fakeTree() {
@@ -612,6 +613,57 @@ test('1.6.0 自动核对：目录快照指纹只随内容变化', async () => {
 
   index.nodes.get('3').name = '改名.zip';
   assert.notEqual(index.snapshotFingerprint('0'), renamed, '改名也要算变化');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('2.5.1 文件夹范围：多个根目录都能收集到文件，无效范围返回空', async () => {
+  const tree = {
+    0: [
+      { id: '11', name: '电视剧', isDir: true, updatedAt: 100 },
+      { id: '12', name: '电影', isDir: true, updatedAt: 100 },
+      { id: '99', name: 'root.mkv', isDir: false, size: 100, updatedAt: 100 },
+    ],
+    11: [{ id: '21', name: 'tv.mkv', isDir: false, size: 100, updatedAt: 100 }],
+    12: [
+      { id: '31', name: 'movie.mkv', isDir: false, size: 100, updatedAt: 100 },
+      { id: '13', name: '子目录', isDir: true, updatedAt: 100 },
+    ],
+    13: [{ id: '32', name: 'nested.mp4', isDir: false, size: 100, updatedAt: 100 }],
+  };
+  const { dir, index } = makeIndex({ tree });
+  index.bindAccount({ UID: '793' });
+  await scan(index);
+
+  const siblingFiles = index.collectFiles({ cids: ['11', '12'] });
+  assert.deepEqual(siblingFiles.map((f) => f.name).sort(), ['movie.mkv', 'nested.mp4', 'tv.mkv']);
+
+  // 父子目录同时选中时不能重复；只选父级也要包含其子目录文件。
+  assert.deepEqual(index.collectFiles({ cids: ['12', '13'] }).map((f) => f.name).sort(), ['movie.mkv', 'nested.mp4']);
+
+  // 明确给了 cids 但一个都无效时返回空，不能退化成全部文件，否则会误删范围外 STRM。
+  assert.deepEqual(index.collectFiles({ cids: ['999'] }), []);
+  assert.deepEqual(index.collectFiles({ cids: [] }).map((f) => f.name).sort(), ['movie.mkv', 'nested.mp4', 'root.mkv', 'tv.mkv']);
+
+  // STRM plan 必须同时包含两个已选文件夹的文件，不能只生成第一个文件夹。
+  const strm = new StrmLibrary({
+    stateFile: path.join(dir, 'strm-state.json'),
+    index,
+    getSettings: () => ({
+      cids: ['11', '12'],
+      baseUrl: 'http://192.168.1.10:8099',
+      secret: 'test-secret',
+      extensions: ['mkv', 'mp4'],
+      excludes: [],
+      minSizeMB: 0,
+      dir: '',
+    }),
+    onError: () => {},
+  });
+  const plan = strm.plan('http://192.168.1.10:8099');
+  assert.deepEqual(plan.created.map((f) => path.basename(f.relPath)).sort(), ['movie.strm', 'nested.strm', 'tv.strm']);
+  assert.equal(plan.stats.total, 3);
+  assert.equal(plan.stats.create, 3);
 
   fs.rmSync(dir, { recursive: true, force: true });
 });

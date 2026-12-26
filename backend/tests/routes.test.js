@@ -31,8 +31,10 @@ function fakeCtx(options = {}) {
   const memory = {};
   state.volumes = options.volumes || [];
   state.strmScans = [];
+  state.strmResets = 0;
   state.strmSettingsCalls = [];
   state.strmBaseUrl = options.strmBaseUrl || 'http://old.local/app/115drive';
+  state.strmCids = Array.isArray(options.strmCids) ? options.strmCids.map(String) : [];
   state.storageMoves = [];
   const api = {
     cookie: { UID: '1', CID: '2' },
@@ -159,12 +161,22 @@ function fakeCtx(options = {}) {
     scheduleSave: () => {},
     toFileView: (node) => ({ id: node.id, name: node.name, isDir: node.isDir, size: node.size, pickCode: '' }),
     pathOf: (cid) => FAKE_PATHS[String(cid)] || [],
+    ...(typeof options.resolveScope === 'function' ? { resolveScope: options.resolveScope } : {}),
+    normalizeScopeCids: (cids) => (Array.isArray(cids)
+      ? [...new Set(cids.map((cid) => String(cid || '').trim()).filter(Boolean))].sort((a, b) => Number(a) - Number(b))
+      : []),
   };
   const ctx = {
     // STRM 设置：保存接口会对比 baseUrl，变了就自动触发一次增量重写。
     applyStrmSettings: async (patch, opts) => {
       state.strmSettingsCalls.push({ patch, opts });
       if (patch.baseUrl !== undefined) state.strmBaseUrl = String(patch.baseUrl || '');
+      if (patch.cids !== undefined) {
+        // 保持数组引用不变：ctx.config.strm.cids 与 state.strmCids 是同一个数组，
+        // 真实 applyStrmSettings 更新的是 config.strm.cids，这里要模拟同样的原地更新。
+        const next = Array.isArray(patch.cids) ? patch.cids.map(String) : [];
+        state.strmCids.splice(0, state.strmCids.length, ...next);
+      }
       return {
         dir: '/vol1/115drive/strm',
         baseUrl: state.strmBaseUrl,
@@ -174,6 +186,7 @@ function fakeCtx(options = {}) {
         extensions: [],
         excludes: [],
         hasSecret: true,
+        cids: state.strmCids,
       };
     },
     applyMediaProxySettings: async (patch, opts) => {
@@ -188,7 +201,10 @@ function fakeCtx(options = {}) {
         return { ok: true };
       },
       plan: async () => ({ created: [], updated: [], removed: [], unchanged: [], stats: {} }),
-      reset: async () => true,
+      reset: async () => {
+        state.strmResets += 1;
+        return true;
+      },
     },
     onError: (err) => { if (process.env.TEST_DEBUG) console.error('[test] ctx error:', err); },
     // 首页传输统计：固定值，只验证 /api/overview 透出（真实累加见 stats.test.js）。
@@ -226,6 +242,7 @@ function fakeCtx(options = {}) {
         concurrency: 2,
         dir: '/vol1/115drive/strm',
         baseUrl: options.strmBaseUrl || 'http://old.local/app/115drive',
+        cids: state.strmCids,
       },
     },
     store: {
@@ -391,6 +408,8 @@ function fakeCtx(options = {}) {
       paths.some((root) => target === root || String(target).startsWith(`${root}/`)),
   };
   ctx.router = makeRouter(ctx);
+  ctx.overviewTimeoutMs = options.overviewTimeoutMs;
+  state.api = api;
   state.ctx = ctx;
   return state;
 }
@@ -514,6 +533,8 @@ test('首页状态栏：返回账号、空间、离线配额与下载/索引摘�
     assert.equal(data.offline.total, 15);
     assert.equal(data.offline.used, 4);
     assert.equal(data.offline.remain, 11);
+    assert.deepEqual(data.degraded, []);
+    assert.equal(typeof data.overviewMs, 'number');
     assert.equal(typeof data.downloads.running, 'number');
     assert.equal(data.index.ready, true);
     assert.equal(data.transfer.download.total, 20);
@@ -531,14 +552,128 @@ test('未登录时 overview 返回 loggedIn:false（前端据此不渲染状态�
   }, { loggedIn: false });
 });
 
+test('overview：离线配额卡住时按预算超时，账号/空间照常返回 200', async () => {
+  await withServer(async (base, state) => {
+    state.api.getOfflineQuota = () => new Promise(() => {});
+    const started = Date.now();
+    const res = await get(base, '/api/overview');
+    const elapsed = Date.now() - started;
+    assert.equal(res.status, 200);
+    const data = JSON.parse(res.body);
+    assert.equal(data.loggedIn, true);
+    assert.equal(data.user.userName, '胖啥胖');
+    assert.equal(data.space.total, 1024);
+    assert.equal(data.offline, null);
+    assert.deepEqual(data.degraded, ['offline']);
+    assert.ok(data.overviewMs >= 200, `overviewMs=${data.overviewMs}`);
+    assert.ok(elapsed < 1500, `overview 被慢接口拖住了：${elapsed}ms`);
+  }, { overviewTimeoutMs: 300 });
+});
+
+test('overview：单个接口失败只降级该块，不返回 500', async () => {
+  await withServer(async (base, state) => {
+    state.api.getUser = async () => { throw new Error('user unavailable'); };
+    state.api.getSpace = async () => { throw new Error('space unavailable'); };
+    const res = await get(base, '/api/overview');
+    assert.equal(res.status, 200);
+    const data = JSON.parse(res.body);
+    assert.equal(data.loggedIn, true);
+    assert.equal(data.user, null);
+    assert.equal(data.space, null);
+    assert.equal(data.offline.total, 15);
+    assert.deepEqual(data.degraded, ['user', 'space']);
+  });
+});
+
+test('overview：离线配额内部降级或不可用时也进 degraded，但仍返回已有数据', async () => {
+  await withServer(async (base, state) => {
+    state.api.getOfflineQuota = async () => ({
+      total: 15, used: 4, remain: 11, packages: [], unavailable: '', partial: true,
+    });
+    let res = await get(base, '/api/overview');
+    let data = JSON.parse(res.body);
+    assert.equal(res.status, 200);
+    assert.deepEqual(data.degraded, ['offline']);
+    assert.equal(data.offline.total, 15);
+
+    state.api.getOfflineQuota = async () => ({
+      total: 0, used: 0, remain: 0, packages: [], unavailable: '配额接口不可用', partial: true,
+    });
+    res = await get(base, '/api/overview');
+    data = JSON.parse(res.body);
+    assert.equal(res.status, 200);
+    assert.deepEqual(data.degraded, ['offline']);
+    assert.equal(data.offline.unavailable, '配额接口不可用');
+  });
+});
+
+test('overview：三个接口都卡住时整体仍按预算返回，不叠加等待', async () => {
+  await withServer(async (base, state) => {
+    state.api.getUser = () => new Promise(() => {});
+    state.api.getSpace = () => new Promise(() => {});
+    state.api.getOfflineQuota = () => new Promise(() => {});
+    const started = Date.now();
+    const res = await get(base, '/api/overview');
+    const elapsed = Date.now() - started;
+    assert.equal(res.status, 200);
+    const data = JSON.parse(res.body);
+    assert.equal(data.loggedIn, true);
+    assert.equal(data.user, null);
+    assert.equal(data.space, null);
+    assert.equal(data.offline, null);
+    assert.deepEqual(data.degraded, ['user', 'space', 'offline']);
+    assert.ok(elapsed < 1000, `overview 超时预算没有生效：${elapsed}ms`);
+  }, { overviewTimeoutMs: 200 });
+});
+
+test('overview：预算到点会中止底层请求的 AbortSignal（P1-5）', async () => {
+  await withServer(async (base, state) => {
+    const seen = [];
+    let aborted = 0;
+    const hanging = (name) => (opts = {}) => new Promise((resolve, reject) => {
+      seen.push({ name, hasSignal: Boolean(opts.signal) });
+      if (opts.signal) {
+        opts.signal.addEventListener('abort', () => {
+          aborted += 1;
+          reject(Object.assign(new Error(`${name} aborted`), { aborted: true }));
+        }, { once: true });
+      }
+    });
+    state.api.getUser = hanging('user');
+    state.api.getSpace = hanging('space');
+    state.api.getOfflineQuota = hanging('offline');
+    const started = Date.now();
+    const res = await get(base, '/api/overview');
+    const elapsed = Date.now() - started;
+    assert.equal(res.status, 200);
+    const data = JSON.parse(res.body);
+    assert.equal(data.user, null);
+    assert.equal(data.space, null);
+    assert.equal(data.offline, null);
+    assert.deepEqual(data.degraded, ['user', 'space', 'offline']);
+    assert.equal(seen.length, 3);
+    assert.ok(seen.every((item) => item.hasSignal), '三个调用都必须收到 signal');
+    assert.equal(aborted, 3, '超时后三个底层 signal 都应被 abort');
+    assert.ok(elapsed < 1000, `abort 预算没有生效：${elapsed}ms`);
+  }, { overviewTimeoutMs: 200 });
+});
+
 test('限流接口返回日常与索引扫描两套配置', async () => {
-  await withServer(async (base) => {
+  await withServer(async (base, state) => {
+    state.api.limiter.snapshot = () => ({ stats: { requests: 3, lastThrottle: 'raw 115 throttle detail' }, pending: 0 });
     const res = await get(base, '/api/limits');
     assert.equal(res.status, 200);
     const data = JSON.parse(res.body);
     assert.ok(data.limits.downloadConcurrency >= 1);
     assert.ok(data.indexUsage, '应带 indexUsage');
     assert.equal(data.usage.stats.requests, 3);
+    assert.equal(Object.prototype.hasOwnProperty.call(data.usage.stats, 'lastThrottle'), false, '未登录接口不能泄露原始限流错误文本');
+    assert.equal(state.api.limiter.snapshot().stats.lastThrottle, 'raw 115 throttle detail', '内部诊断字段仍保留');
+
+    const post = await postJson(base, '/api/limits', {});
+    assert.equal(post.status, 200);
+    const postData = JSON.parse(post.body);
+    assert.equal(Object.prototype.hasOwnProperty.call(postData.usage.stats, 'lastThrottle'), false);
   });
 });
 
@@ -1372,6 +1507,140 @@ test('STRM 设置：地址没变就不重写', async () => {
     assert.equal(body.regenerating, false);
     assert.equal(state.strmScans.length, 0);
   });
+});
+
+test('STRM 设置：GET 回显已保存的文件夹范围（含名称与路径）', async () => {
+  await withServer(async (base) => {
+    const res = await get(base, '/api/strm');
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.body);
+    assert.equal(body.scope, 'folders');
+    assert.deepEqual(body.cids, ['1']);
+    assert.deepEqual(body.folders, [{ cid: '1', name: '电影', path: '电影' }]);
+    assert.equal(body.settings.scope, 'folders');
+    assert.deepEqual(body.settings.cids, ['1']);
+  }, { strmCids: ['1'] });
+});
+
+test('STRM 设置：保存文件夹范围会写入 cids 并返回 scopeChanged，不触发重写', async () => {
+  await withServer(async (base, state) => {
+    const res = await postJson(base, '/api/strm/settings', { scope: 'folders', cids: ['1', '13'] });
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.body);
+    assert.equal(body.scopeChanged, true);
+    assert.equal(body.regenerating, false);
+    assert.deepEqual(state.strmSettingsCalls.at(-1).patch.cids, ['1', '13']);
+    assert.deepEqual(state.strmCids, ['1', '13']);
+    assert.equal(state.strmScans.length, 0);
+
+    const got = JSON.parse((await get(base, '/api/strm')).body);
+    assert.equal(got.scope, 'folders');
+    assert.deepEqual(got.folders.map((f) => f.cid), ['1', '13']);
+  });
+});
+
+test('STRM 设置：文件夹范围无效/为空/过多时拒绝，不落盘', async () => {
+  await withServer(async (base, state) => {
+    const invalid = await postJson(base, '/api/strm/settings', { scope: 'folders', cids: ['999'] });
+    assert.equal(invalid.status, 400);
+    assert.equal(JSON.parse(invalid.body).code, 'STRM_SCOPE_INVALID');
+    const empty = await postJson(base, '/api/strm/settings', { scope: 'folders', cids: [] });
+    assert.equal(empty.status, 400);
+    assert.equal(JSON.parse(empty.body).code, 'STRM_SCOPE_EMPTY');
+    const tooMany = await postJson(base, '/api/strm/settings', {
+      scope: 'folders',
+      cids: Array.from({ length: 31 }, (_, i) => String(i + 1)),
+    });
+    assert.equal(tooMany.status, 400);
+    assert.equal(JSON.parse(tooMany.body).code, 'STRM_SCOPE_TOO_MANY');
+    assert.equal(state.strmSettingsCalls.length, 0);
+  });
+});
+
+test('STRM 设置：cids 稳定排序，顺序变化不算 scopeChanged，增删才触发', async () => {
+  await withServer(async (base, state) => {
+    let res = await postJson(base, '/api/strm/settings', { scope: 'folders', cids: ['13', '1'] });
+    assert.equal(res.status, 200);
+    let body = JSON.parse(res.body);
+    assert.deepEqual(state.strmSettingsCalls.at(-1).patch.cids, ['1', '13']);
+    assert.equal(body.scopeChanged, false, '同一组文件夹只是顺序变化，不应触发按范围重写');
+
+    res = await postJson(base, '/api/strm/settings', { scope: 'folders', cids: ['1'] });
+    body = JSON.parse(res.body);
+    assert.deepEqual(state.strmSettingsCalls.at(-1).patch.cids, ['1']);
+    assert.equal(body.scopeChanged, true, '移除文件夹应触发 scopeChanged');
+  }, { strmCids: ['1', '13'] });
+});
+
+test('STRM 设置：切回全部已索引视频会清空 cids', async () => {
+  await withServer(async (base, state) => {
+    const res = await postJson(base, '/api/strm/settings', { scope: 'all', cids: ['1'] });
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.body);
+    assert.equal(body.scopeChanged, true);
+    assert.deepEqual(state.strmSettingsCalls.at(-1).patch.cids, []);
+    assert.deepEqual(state.strmCids, []);
+    const got = JSON.parse((await get(base, '/api/strm')).body);
+    assert.equal(got.scope, 'all');
+    assert.deepEqual(got.folders, []);
+  }, { strmCids: ['1'] });
+});
+
+test('STRM P0：范围未展开/失效时 GET 回报 scopeError，生成/预览/重建全部拒绝且不 reset', async () => {
+  let scopeCheck = {
+    ok: false,
+    code: 'SCOPE_UNEXPANDED',
+    message: '所选文件夹或其子目录尚未完整展开，请等索引更新完成后再生成 STRM',
+  };
+  await withServer(async (base, state) => {
+    let got = JSON.parse((await get(base, '/api/strm')).body);
+    assert.equal(got.scopeCode, 'SCOPE_UNEXPANDED');
+    assert.match(got.scopeError, /未完整展开/);
+
+    for (const [p, payload] of [
+      ['/api/strm/preview', { mode: 'incremental' }],
+      ['/api/strm/scan', { mode: 'full' }],
+      ['/api/strm/rebuild', {}],
+    ]) {
+      const res = await postJson(base, p, payload);
+      assert.equal(res.status, 409, `${p} 应拒绝未展开范围`);
+      const body = JSON.parse(res.body);
+      assert.equal(body.code, 'STRM_SCOPE_UNEXPANDED');
+    }
+    assert.equal(state.strmScans.length, 0);
+    assert.equal(state.strmResets, 0);
+
+    // cid 已失效：400 STRM_SCOPE_INVALID，同样不进入扫描/重置。
+    scopeCheck = { ok: false, code: 'SCOPE_INVALID', message: '所选文件夹中有 1 个已不在索引里' };
+    got = JSON.parse((await get(base, '/api/strm')).body);
+    assert.equal(got.scopeCode, 'SCOPE_INVALID');
+    const invalid = await postJson(base, '/api/strm/scan', { mode: 'incremental' });
+    assert.equal(invalid.status, 400);
+    assert.equal(JSON.parse(invalid.body).code, 'STRM_SCOPE_INVALID');
+    assert.equal(state.strmScans.length, 0);
+
+    // 范围恢复后又能正常进入生成。
+    scopeCheck = { ok: true };
+    const ok = await postJson(base, '/api/strm/scan', { mode: 'incremental' });
+    assert.equal(ok.status, 200);
+    assert.equal(state.strmScans.length, 1);
+  }, { strmCids: ['9'], resolveScope: () => scopeCheck });
+});
+
+test('STRM P0：保存范围时未展开/失效返回 409/400 且不落盘', async () => {
+  let scopeCheck = { ok: false, code: 'SCOPE_UNEXPANDED', message: '所选文件夹或其子目录尚未完整展开' };
+  await withServer(async (base, state) => {
+    let res = await postJson(base, '/api/strm/settings', { scope: 'folders', cids: ['9'] });
+    assert.equal(res.status, 409);
+    assert.equal(JSON.parse(res.body).code, 'STRM_SCOPE_UNEXPANDED');
+    assert.equal(state.strmSettingsCalls.length, 0);
+
+    scopeCheck = { ok: false, code: 'SCOPE_INVALID', message: '所选文件夹中有 1 个已不在索引里' };
+    res = await postJson(base, '/api/strm/settings', { scope: 'folders', cids: ['999'] });
+    assert.equal(res.status, 400);
+    assert.equal(JSON.parse(res.body).code, 'STRM_SCOPE_INVALID');
+    assert.equal(state.strmSettingsCalls.length, 0);
+  }, { resolveScope: () => scopeCheck });
 });
 
 test('媒体反代设置：GET 默认关闭，POST 只保存 Emby 且忽略端口', async () => {

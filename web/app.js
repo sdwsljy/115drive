@@ -66,6 +66,10 @@
     eventsTimer: null,
     pendingReload: false,
     overview: null,
+    overviewLoading: false,
+    overviewError: '',
+    overviewSeq: 0,
+    overviewAbort: null,
     strm: null,
     mediaProxy: null,
     sync: null,
@@ -73,6 +77,34 @@
     syncPlan: null,
     syncPoll: null,
     strmTimer: null,
+    // 2.5.0 回收站页面状态。安全密钥只存在于弹窗的密码输入框里，绝不写入 state / localStorage。
+    recycle: {
+      loaded: false,
+      loading: false,
+      loadingMore: false,
+      error: '',
+      moreError: '',
+      items: [],
+      total: 0,
+      hasMore: false,
+      limit: 50,
+      token: 0,
+      selected: new Set(),
+      query: '',
+      type: 'all',
+      security: null,
+      securityLoading: false,
+      securityError: '',
+      busy: false,
+    },
+    // 2.5.0 STRM 生成范围草稿：轮询刷新状态时不覆盖用户尚未保存的修改。
+    strmScope: {
+      dirty: false,
+      scope: 'all',
+      cids: [],
+      folders: [],
+    },
+    recycleBound: false,
     // 2.4.0 影视整理：页面状态（表单草稿不随轮询重绘；服务端数据在 org.settings/strategy/plan）
     organize: {
       loaded: false,
@@ -122,29 +154,60 @@
   // ---------------------------------------------------------------- helpers
 
   async function api(path, opts = {}) {
-    const res = await fetch(ROOT + path.replace(/^\//, ''), {
-      method: opts.method || 'GET',
-      headers: {
-        'X-Requested-With': '115drive',
-        ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
-      },
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
-      cache: 'no-store',
-    });
-    const ct = res.headers.get('content-type') || '';
-    const data = ct.includes('json') ? await res.json().catch(() => ({})) : await res.text();
-    if (!res.ok || (data && data.error)) {
-      const raw = data && typeof data === 'object' ? data : {};
-      // 优先 message（/api/organize 等新接口：{ error: code, message, details }）；旧接口可能只有 error 文本
-      const err = new Error(raw.message || raw.error || `HTTP ${res.status}`);
-      err.status = res.status;
-      err.code = raw.code || raw.error;
-      err.details = raw.details;
-      err.data = raw;
-      err.needLogin = Boolean(raw.needLogin);
-      throw err;
+    const timeoutMs = Number(opts.timeoutMs) || 0;
+    const externalSignal = opts.signal || null;
+    const controller = timeoutMs > 0 || externalSignal ? new AbortController() : null;
+    const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    const onExternalAbort = () => { if (controller && !controller.signal.aborted) controller.abort(); };
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    return data;
+    try {
+      const res = await fetch(ROOT + path.replace(/^\//, ''), {
+        method: opts.method || 'GET',
+        headers: {
+          'X-Requested-With': '115drive',
+          ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        cache: 'no-store',
+        signal: controller ? controller.signal : undefined,
+      });
+      const ct = res.headers.get('content-type') || '';
+      const data = ct.includes('json') ? await res.json().catch(() => ({})) : await res.text();
+      if (!res.ok || (data && data.error)) {
+        const raw = data && typeof data === 'object' ? data : {};
+        // 优先 message（/api/organize 等新接口：{ error: code, message, details }）；旧接口可能只有 error 文本
+        const err = new Error(raw.message || raw.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        err.code = raw.code || raw.error;
+        err.details = raw.details;
+        err.data = raw;
+        err.needLogin = Boolean(raw.needLogin);
+        err.needKey = Boolean(raw.needKey);
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (externalSignal && externalSignal.aborted) {
+          const abortedErr = new Error('请求已取消');
+          abortedErr.code = 'ABORTED';
+          abortedErr.aborted = true;
+          abortedErr.timeout = false;
+          throw abortedErr;
+        }
+        const timeoutErr = new Error('请求超时');
+        timeoutErr.code = 'TIMEOUT';
+        timeoutErr.timeout = true;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   function fmtDuration(sec) {
@@ -237,6 +300,9 @@ function fmtSize(bytes) {
   }
 
   function closeModal(result) {
+    // 回收站密钥弹窗提交中禁止关闭：请求返回后依赖 rbKeyCtx 复位 rb.busy，
+    // 中途关闭会把 ctx 清空，返回时直接 return 导致页面按钮永久锁死（review P1-1）。
+    if (rbKeyCtx && rbKeyCtx.busy) return;
     const mask = $('#modalMask');
     if (!mask) return;
     mask.classList.remove('open');
@@ -304,6 +370,11 @@ function fmtSize(bytes) {
   }
 
   function showLogin() {
+    stopOverviewTimer();
+    if (state.overviewAbort) {
+      try { state.overviewAbort.abort(); } catch (err) { /* 忽略 */ }
+      state.overviewAbort = null;
+    }
     $('#app').hidden = true;
     $('#loginMask').classList.add('open');
     if (activeLoginTab() === 'qr') startQr();
@@ -412,9 +483,9 @@ function fmtSize(bytes) {
       $('#loginMask').classList.remove('open');
       $('#userLabel').textContent = status.user && status.user.userName ? status.user.userName : '已登录';
       bindShell();
-      await loadOverview();
+      // 概览数据依赖 115 接口，可能较慢或被限流；不能阻塞首页/文件页的首屏渲染。
+      // 默认进入首页；?view=... 仍作为显式深链保留。
       loadAbout();
-      startOverviewTimer();
       // 实时文件列表 + 当前目录自动核对：登录后就开始，切到别的页面会自动暂停。
       startFileEvents();
       startIndexWatch();
@@ -423,14 +494,18 @@ function fmtSize(bytes) {
       const wantedDl = new URLSearchParams(location.search).get('dl');
       if (wantedDl && DL_GROUPS[wantedDl]) state.dlFilter = wantedDl;
       const wanted = new URLSearchParams(location.search).get('view');
-      const views = ['home', 'files', 'offline', 'downloads', 'junk', 'playback', 'play302', 'sync', 'share', 'settings', 'organize'];
+      const views = ['home', 'files', 'offline', 'downloads', 'junk', 'recycle', 'playback', 'play302', 'sync', 'share', 'settings', 'organize'];
       if (wanted && views.includes(wanted)) {
         gotoView(wanted);
         // ?view=sync&new=1 直接打开新建任务弹窗（也方便截图/给用户发链接）
         if (new URLSearchParams(location.search).get('new') === '1') setTimeout(() => openSyncEditor(null), 300);
+        // gotoView('home') 内部已触发 loadOverview，其它深链页面在后台加载概览即可。
+        if (wanted !== 'home') loadOverview();
       } else {
         state.view = 'home';
         render();
+        loadOverview();
+        startOverviewTimer();
       }
     } catch (err) {
       handleError(err);
@@ -473,6 +548,15 @@ function fmtSize(bytes) {
     const transfer = data.transfer || null;
     const td = (transfer && transfer.download) || { today: 0, total: 0 };
     const tu = (transfer && transfer.upload) || { today: 0, total: 0 };
+    let overviewNotice = '';
+    if (state.overviewLoading) {
+      overviewNotice = '<div class="banner info">正在加载概览数据… 文件浏览与其他页面不受影响。</div>';
+    } else if (state.overviewError) {
+      overviewNotice = `<div class="banner warn">概览${esc(state.overviewError)}，其他功能不受影响，稍后会自动重试。<button class="btn small" id="overviewRetry" type="button" style="margin-left:8px">重试</button></div>`;
+    } else if (data && Array.isArray(data.degraded) && data.degraded.length) {
+      const names = { user: '账号信息', space: '空间信息', offline: '离线配额' };
+      overviewNotice = `<div class="banner warn">部分概览数据暂未获取（${esc(data.degraded.map((key) => names[key] || key).join('、'))}），不影响文件浏览，稍后会自动重试。<button class="btn small" id="overviewRetry" type="button" style="margin-left:8px">重试</button></div>`;
+    }
 
     const spacePct = space && space.total ? Math.min(100, Math.round((space.used / space.total) * 100)) : 0;
     const spaceTone = spacePct >= 95 ? 'danger' : spacePct >= 80 ? 'warn' : '';
@@ -486,6 +570,7 @@ function fmtSize(bytes) {
 
     $('#content').innerHTML = `
       <div class="home">
+        ${overviewNotice}
         <section class="home-hero">
           <img class="home-avatar" id="homeAvatar" alt="" src="${avatarFallback(user.userName)}" />
           <div class="home-hero-text">
@@ -594,6 +679,13 @@ function fmtSize(bytes) {
 
   function gotoView(view) {
     if (view !== 'organize') stopOrganizePolling();
+    if (view !== 'home') stopOverviewTimer();
+    // 离开回收站：清掉临时选择与筛选（下次进入重新加载）；弹窗里的密码只存在于 DOM，不在此处。
+    if (view !== 'recycle' && state.recycle) {
+      state.recycle.selected.clear();
+      state.recycle.query = '';
+      state.recycle.type = 'all';
+    }
     state.selection.clear();
     state.search = '';
     state.searchResults = null;
@@ -602,6 +694,7 @@ function fmtSize(bytes) {
       state.view = 'home';
       render();
       loadOverview();
+      startOverviewTimer();
       return;
     }
     if (view === 'files') {
@@ -619,6 +712,12 @@ function fmtSize(bytes) {
     stopDownloadPolling();
     stopSyncPolling();
     render();
+    if (view === 'recycle') {
+      // 先渲染加载态，再并行拉列表与安全密钥状态（每次进入都绕过 60s 缓存重新获取）。
+      loadRecycle({ reset: true });
+      loadRecycleSecurity({ force: true });
+      return;
+    }
     if (view === 'playback' || view === 'play302') {
       loadStrm();
       return;
@@ -662,16 +761,37 @@ function fmtSize(bytes) {
   }
 
   async function loadOverview() {
+    if (!state.loggedIn) return;
+    // 只接受最新一次请求的结果：重试/定时器/切页可能并发触发，旧响应不能覆盖新数据。
+    const seq = (state.overviewSeq = (Number(state.overviewSeq) || 0) + 1);
+    if (state.overviewAbort) {
+      try { state.overviewAbort.abort(); } catch (err) { /* 忽略 */ }
+    }
+    const controller = new AbortController();
+    state.overviewAbort = controller;
+    state.overviewLoading = true;
+    state.overviewError = '';
+    if (state.view === 'home') renderHome();
     try {
-      const data = await api('/api/overview');
+      // 给概览单独设置前端超时；即使 115 接口卡住，也只影响概览卡片，不阻塞页面。
+      const data = await api('/api/overview', { timeoutMs: 8000, signal: controller.signal });
+      if (seq !== state.overviewSeq || !state.loggedIn) return;
       state.overview = data;
+      state.overviewError = '';
       if (data && data.user) state.user = Object.assign({}, state.user || {}, data.user);
       if (data && data.space) state.space = data.space;
-      if (state.view === 'home') renderHome();
     } catch (err) {
+      if (seq !== state.overviewSeq || (err && err.aborted)) return;
       if (err && err.needLogin) return;
+      state.overviewError = err && err.timeout ? '加载超时' : '加载失败';
       // 状态栏是辅助信息，网络抖动不打扰用户。
       console.warn('overview failed', err && err.message);
+    } finally {
+      if (seq === state.overviewSeq) {
+        state.overviewLoading = false;
+        state.overviewAbort = null;
+        if (state.view === 'home') renderHome();
+      }
     }
   }
 
@@ -679,7 +799,7 @@ function fmtSize(bytes) {
   function startOverviewTimer() {
     stopOverviewTimer();
     overviewTimer = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || !state.loggedIn || state.view !== 'home') return;
       loadOverview();
     }, 60000);
   }
@@ -790,12 +910,7 @@ function fmtSize(bytes) {
     if (!state.loggedIn) return;
     if (state.view === 'files') return refreshCurrent();
     if (state.view === 'home') return loadOverview();
-    if (state.view === 'organize') {
-      loadOrganize({ forceStrategy: true });
-      startOrganizePolling();
-      return;
-    }
-    // 其它页面重新进入当前 view：各页自己的 loader 会重新拉数据。
+    if (state.view === 'organize') { loadOrganize({ forceStrategy: true }); startOrganizePolling(); return; }
     return gotoView(state.view);
   }
 
@@ -4163,6 +4278,7 @@ function fmtSize(bytes) {
       downloads: '下载任务',
       share: '分享链接',
       junk: '垃圾清理',
+      recycle: '回收站',
       playback: 'STRM 媒体库',
       play302: '302 播放',
       organize: '影视整理',
@@ -4451,6 +4567,7 @@ function fmtSize(bytes) {
             <div class="small muted" style="margin-top:4px">按文件名规则筛选本机索引中的候选文件，确认后移入 115 回收站。</div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button class="btn" data-go="recycle" title="查看 115 回收站，可还原或彻底删除">🗑️ 前往回收站</button>
             <button class="btn" id="junkPick">📁 选择文件夹</button>
             ${state.junkScopeCids.length ? '<button class="btn ghost" id="junkPickClear">清除范围</button>' : ''}
             <button class="btn primary" id="junkScan">扫描文件</button>
@@ -6433,6 +6550,7 @@ function fmtSize(bytes) {
       const [strm, mediaProxy] = await Promise.all(tasks);
       state.strm = strm;
       if (state.view === 'play302' && mediaProxy) state.mediaProxy = mediaProxy;
+      syncStrmDraftFromServer(strm);
     } catch (err) {
       if (state.view === 'playback' || state.view === 'play302') {
         $('#content').innerHTML = `<div class="card"><div class="empty">${esc(err.message)}</div></div>`;
@@ -6487,6 +6605,10 @@ function fmtSize(bytes) {
           <p class="muted small">把索引里的视频写成 <code>.strm</code> 文件，Emby / Jellyfin / Infuse 直接扫描这个目录就能播放。
             文件里只是一行播放地址，115 的直链每次播放时现场换，不会过期，也不会写进文件。</p>
           ${s.migrationRequired ? '<div class="banner warn">安装端口/播放地址和旧版本不一致，旧 STRM 里的端口已失效；应用正在自动重建一次。如果一直失败，请点下面「全量重建」。</div>' : ''}
+
+          <div class="strm-scope-card">
+            <div id="strmScopeBox"></div>
+          </div>
 
           <div class="field">
             <label>输出目录</label>
@@ -6558,7 +6680,8 @@ function fmtSize(bytes) {
             <button class="btn" id="strmCancel" ${running ? '' : 'disabled'}>取消</button>
             <button class="btn" id="strmRotate">更换密钥</button>
           </div>
-          <div class="hint" style="margin-top:8px">「增量生成」只比本地索引、不请求 115，日常加片点一下就好；「全量重建」清空清单后重来，能清掉网盘上已删除文件对应的 strm。生成中两个按钮都会禁用。</div>
+          <div id="strmActionHint"></div>
+          <div class="hint" style="margin-top:8px">「预览变更」只读，按已保存范围计算；「增量生成」按已保存范围执行，只比本地索引、不请求 115；「全量重建」清空清单后按已保存范围全量重来。范围修改后需先保存设置；生成中按钮会禁用。</div>
           <div class="hint" style="margin-top:8px">${esc(secretTip)}</div>
         </div>
 
@@ -6566,6 +6689,7 @@ function fmtSize(bytes) {
           <h3>状态</h3>
           <div class="stat-list">
             <div class="stat"><div class="stat-k">已生成</div><div class="stat-v">${fmtCount(st.total || 0)}<span class="stat-s">个</span></div></div>
+            <div class="stat"><div class="stat-k">已保存范围</div><div class="stat-v small">${st.scope === 'folders' ? `指定文件夹 ${(st.cids || []).length} 个` : '全部已索引视频'}</div></div>
             <div class="stat"><div class="stat-k">上次运行</div><div class="stat-v small">${st.lastRunAt ? esc(fmtDateTime(st.lastRunAt)) : '还没生成过'}${st.lastMode === 'full' ? '（全量）' : st.lastMode === 'incremental' ? '（增量）' : ''}</div></div>
             <div class="stat"><div class="stat-k">下次增量</div><div class="stat-v small">${st.schedule && st.schedule.enabled ? esc(fmtDateTime(st.schedule.nextIncrementalAt)) : '已关闭自动同步'}</div></div>
             <div class="stat"><div class="stat-k">下次全量</div><div class="stat-v small">${st.schedule && st.schedule.enabled ? esc(fmtDateTime(st.schedule.nextFullAt)) : '—'}</div></div>
@@ -6585,7 +6709,6 @@ function fmtSize(bytes) {
                   )
                   .join('')}</div></div>`
             : ''}
-          <div id="strmLast"></div>
         </div>
       </div>`;
 
@@ -6617,7 +6740,7 @@ function fmtSize(bytes) {
     const fullInput = $('#strmFullEvery');
     if (fullInput) fullInput.addEventListener('input', syncLabels);
 
-    renderStrmLast();
+    paintStrmScope();
   }
 
   // ------------------------------------------------------------ 302 播放
@@ -6992,16 +7115,54 @@ function fmtSize(bytes) {
     };
   }
 
+  function strmScopePayload() {
+    const d = state.strmScope || { scope: 'all', folders: [] };
+    const scope = d.scope === 'folders' ? 'folders' : 'all';
+    return {
+      scope,
+      cids: scope === 'folders' ? strmDraftCids() : [],
+    };
+  }
+
   async function saveStrmSettings() {
     const values = strmFormValues();
+    const blocked = strmScopeSaveBlockReason();
+    if (blocked) return toast(blocked, 'error');
     if (values.concurrency < 1 || values.concurrency > 8) return toast('同时换链要在 1–8 之间', 'error');
     if (values.minSizeMB < 0) return toast('最小体积不能是负数', 'error');
     if (values.intervalMinutes < 5 || values.intervalMinutes > 1440) return toast('增量间隔要在 5–1440 分钟之间', 'error');
     if (values.fullIntervalHours < 1 || values.fullIntervalHours > 168) return toast('全量间隔要在 1–168 小时之间', 'error');
     if (values.dir && !values.dir.startsWith('/')) return toast('输出目录要填绝对路径（以 / 开头）', 'error');
+    const scope = strmScopePayload();
+    values.scope = scope.scope;
+    values.cids = scope.cids;
     try {
       const saved = await api('/api/strm/settings', { method: 'POST', body: values });
-      toast(saved && saved.regenerating ? '已保存，正在按新地址重写 STRM' : '已保存');
+      const d = state.strmScope;
+      // 保存成功后立即用服务端返回的 settings 更新当前范围，避免等待 loadStrm
+      // 期间仍用旧 state.strm.cids，导致“刚保存就预览/生成”按旧范围执行。
+      if (saved && saved.settings) {
+        const savedCids = Array.isArray(saved.settings.cids) ? saved.settings.cids.map(String) : [];
+        state.strm = {
+          ...(state.strm || {}),
+          settings: saved.settings,
+          scope: savedCids.length ? 'folders' : 'all',
+          cids: savedCids,
+          scopeError: String(saved.scopeError || ''),
+          scopeCode: String(saved.scopeCode || ''),
+        };
+      }
+      if (d) {
+        d.dirty = false;
+        d.error = '';
+      }
+      state.strmScopePreview = null;
+      const msg = saved && saved.regenerating
+        ? '已保存，正在按新地址重写 STRM'
+        : saved && saved.scopeChanged
+          ? '已保存；生成范围已更新（不会自动生成；下次生成时不再属于新范围的旧 STRM 会被移除）'
+          : '已保存';
+      toast(msg, 'ok');
       await loadStrm();
       if (saved && saved.regenerating) {
         // 重写是后台任务：把状态卡刷成“正在生成”，并开始轮询进度。
@@ -7026,51 +7187,65 @@ function fmtSize(bytes) {
   }
 
   async function previewStrm() {
-    const button = $('#strmPreview');
-    if (button) {
-      button.disabled = true;
-      button.textContent = '计算中…';
-    }
+    const d = state.strmScope;
+    const blocked = strmActionsBlockReason();
+    if (blocked) return toast(blocked, 'error');
+    if (!d) return;
+    if (d.previewBusy) return;
+    const st = state.strm || {};
+    const scope = {
+      scope: st.scope === 'folders' ? 'folders' : 'all',
+      cids: Array.isArray(st.cids) ? st.cids.map(String) : [],
+    };
+    d.previewBusy = true;
+    d.error = '';
+    paintStrmScope();
     try {
-      const baseUrl = (state.strm && state.strm.settings && state.strm.settings.baseUrl) || '';
+      const baseUrl = (st.settings && st.settings.baseUrl) || '';
       const plan = await api('/api/strm/preview', { method: 'POST', body: { baseUrl } });
-      const stats = plan.stats || {};
-      const items = plan.items || [];
-      openModal(`
-        <h3>预览：会写 ${stats.create || 0} 个、更新 ${stats.update || 0} 个、删除 ${stats.remove || 0} 个</h3>
-        <p class="muted small">未变化 ${stats.unchanged || 0} 个，被过滤 ${stats.filtered || 0} 个。播放前缀：<code>${esc(plan.baseUrl || '（未设置）')}</code></p>
-        ${plan.baseUrl ? '' : '<div class="banner warn">还没填「访问地址」，生成出来的 strm 会没有前缀，播放器打不开。</div>'}
-        <div class="strm-preview-list">
-          ${items.length ? items.map((item) => `<div class="mono small">${esc(item.relPath)}</div>`).join('') : '<div class="empty">没有需要新建或更新的文件</div>'}
-        </div>
-        <div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px">
-          <button class="btn" data-close>关闭</button>
-          <button class="btn primary" id="strmConfirmScan">确认生成</button>
-        </div>`);
-      const confirm = $('#strmConfirmScan');
-      if (confirm) {
-        confirm.addEventListener('click', () => {
-          closeModal(null);
-          startStrm(false, 'incremental');
-        });
-      }
+      if (state.strmScope !== d) return;
+      state.strmScopePreview = {
+        plan,
+        at: Date.now(),
+        scope: scope.scope,
+        cids: scope.cids,
+      };
+      openStrmPreviewModal(plan, {
+        scope: scope.scope,
+        cids: scope.cids,
+      });
     } catch (err) {
+      if (state.strmScope === d) d.error = `预览失败：${err.message}`;
       toast(`预览失败：${err.message}`, 'error');
     } finally {
-      if (button) {
-        button.disabled = false;
-        button.textContent = '预览变更';
+      if (state.strmScope === d) {
+        d.previewBusy = false;
+        paintStrmScope();
       }
     }
   }
 
   async function startStrm(dryRun, mode = 'incremental') {
+    const d = state.strmScope;
+    const blocked = strmActionsBlockReason();
+    if (blocked) return toast(blocked, 'error');
+    if (!d || d.scanBusy) return;
     const baseUrl = (state.strm && state.strm.settings && state.strm.settings.baseUrl) || '';
+    d.scanBusy = true;
+    d.error = '';
+    paintStrmScope();
     try {
-      await api('/api/strm/scan', { method: 'POST', body: { dryRun: Boolean(dryRun), baseUrl, mode } });
+      await api('/api/strm/scan', { method: 'POST', body: { baseUrl, mode, dryRun: Boolean(dryRun) } });
+      state.strmScopePreview = null;
       toast(dryRun ? '试运行完成（没有写文件）' : '已开始增量生成，可以离开这个页面');
+      if (state.strmScope === d) d.scanBusy = false;
       await loadStrm();
     } catch (err) {
+      if (state.strmScope === d) {
+        d.scanBusy = false;
+        d.error = `生成失败：${err.message}`;
+        paintStrmScope();
+      }
       toast(`生成失败：${err.message}`, 'error');
     }
   }
@@ -7086,13 +7261,34 @@ function fmtSize(bytes) {
   }
 
   async function rebuildStrm() {
-    const ok = await confirmDialog('全量重建 STRM', '全量重建会先清空已生成的清单，再按本地索引重新生成；已经存在的 strm 文件会被覆盖或删除。继续吗？');
+    const reason = strmRebuildBlockReason();
+    if (reason) return toast(reason, 'error');
+    const d = state.strmScope;
+    const st = state.strm || {};
+    const scopeText = st.scope === 'folders'
+      ? `已保存的 ${(st.cids || []).length} 个文件夹范围`
+      : '全部已索引视频';
+    const ok = await confirmDialog(
+      '全量重建 STRM',
+      `全量重建只使用${scopeText}：会先清空现有 STRM 清单，再按本地索引重新生成；不再属于该范围的旧 STRM 文件也会被移除。继续吗？`,
+    );
     if (!ok) return;
+    if (!d || d.scanBusy) return;
+    d.scanBusy = true;
+    d.error = '';
+    paintStrmScope();
     try {
       await api('/api/strm/rebuild', { method: 'POST' });
+      state.strmScopePreview = null;
       toast('已开始全量重建');
+      if (state.strmScope === d) d.scanBusy = false;
       await loadStrm();
     } catch (err) {
+      if (state.strmScope === d) {
+        d.scanBusy = false;
+        d.error = `全量重建失败：${err.message}`;
+        paintStrmScope();
+      }
       toast(`全量重建失败：${err.message}`, 'error');
     }
   }
@@ -7101,8 +7297,9 @@ function fmtSize(bytes) {
     const ok = await confirmDialog('更换密钥', '更换密钥后，所有已生成的 strm 播放地址都会失效，需要重建一次。继续吗？');
     if (!ok) return;
     try {
-      await api('/api/strm/rotate', { method: 'POST' });
-      toast('已更换密钥，记得重建 STRM');
+      const res = await api('/api/strm/rotate', { method: 'POST' });
+      state.strmScopePreview = null;
+      toast('已更换密钥，请重新生成 STRM');
       await loadStrm();
     } catch (err) {
       toast(`更换失败：${err.message}`, 'error');
@@ -7706,6 +7903,1756 @@ function fmtSize(bytes) {
     }
   });
 
+  // ==================================================================
+  // 2.5.0 回收站（115 回收站列表 / 还原 / 彻底删除 / 清空）
+  // 安全约定：安全密钥只存在于弹窗的密码输入框里，随输入读取、随请求发送；
+  // 不写入 state、localStorage/sessionStorage、URL 或日志。关闭弹窗即丢弃。
+  // ==================================================================
+
+  const RECYCLE_MAX_ITEMS = 2000;
+  const RECYCLE_BATCH_MAX = 200;
+  const RECYCLE_SECURITY_LINKS = {
+    setup: 'https://115.com/?nav=safe&child=user&mode=my_set&type=superpwd',
+    reset: 'https://115.com/?nav=safe&mode=my_set&open=forgot_superpwd',
+  };
+  // 当前密钥弹窗的上下文；password 不在这里，只在 #rbKeyPass 输入框中。
+  let rbKeyCtx = null;
+
+  /** 把接口/网络错误转成用户能看懂的中文提示（回收站、STRM 共用）。 */
+  function uiErrorText(err, fallback = '请求失败，请稍后重试') {
+    if (!err) return fallback;
+    const raw = (typeof err === 'object' && err.data) || {};
+    const msg = String((err && err.message) || raw.error || raw.message || err || '').trim();
+    const code = String((err && err.code) || raw.code || '');
+    if ((err && err.needLogin) || (err && err.status === 401) || code === 'AUTH_REQUIRED' || code === '401'
+      || /未登录|登录.{0,6}(失效|过期|失效)|not logged/i.test(msg)) {
+      return '登录已失效，请重新登录 115 后再试';
+    }
+    if ((err && err.status === 429) || code === 'RATE_LIMITED' || /操作过于频繁|too many requests|rate limit/i.test(msg)) {
+      return msg && !/^HTTP 429$/.test(msg) ? msg : '操作过于频繁，请稍后重试';
+    }
+    if ((err && err.status === 0) || /failed to fetch|networkerror|load failed|network request failed|fetch failed|net::err/i.test(msg)) {
+      return '网络错误：无法连接服务，请检查网络或确认应用正在运行后重试';
+    }
+    if (!msg || /^HTTP \d+$/.test(msg)) return msg ? `请求失败（${msg}）` : fallback;
+    return msg;
+  }
+
+  function safeExternalUrl(url, fallback) {
+    const raw = String(url || '').trim();
+    if (/^https?:\/\//i.test(raw)) return raw;
+    return fallback;
+  }
+
+  function normalizeRecycleSecurity(data) {
+    const raw = data && typeof data === 'object' ? data : {};
+    const allowed = ['not_required', 'ready', 'needs_setup', 'needs_reset', 'unknown'];
+    const links = raw.links && typeof raw.links === 'object' ? raw.links : {};
+    return {
+      state: allowed.includes(raw.state) ? raw.state : 'unknown',
+      rbPass: raw.rbPass === undefined ? null : raw.rbPass,
+      isNew: raw.isNew === undefined ? null : raw.isNew,
+      isSet: raw.isSet === undefined ? null : raw.isSet,
+      links: {
+        setup: safeExternalUrl(links.setup, RECYCLE_SECURITY_LINKS.setup),
+        reset: safeExternalUrl(links.reset, RECYCLE_SECURITY_LINKS.reset),
+      },
+    };
+  }
+
+  function recycleSecurityInfo(sec) {
+    const st = (sec && sec.state) || 'unknown';
+    const links = (sec && sec.links) || RECYCLE_SECURITY_LINKS;
+    if (st === 'not_required') {
+      return {
+        cls: 'ok', icon: '🔓', state: st,
+        title: '未开启安全密钥',
+        text: '当前 115 账号未开启安全密钥：彻底删除 / 清空回收站无需输入密钥，点击确认按钮即可。',
+        linksHtml: `<a class="link" href="${esc(links.setup)}" target="_blank" rel="noopener">去 115 设置安全密钥</a>`,
+      };
+    }
+    if (st === 'ready') {
+      return {
+        cls: 'ok', icon: '🔐', state: st,
+        title: '已设置安全密钥',
+        text: '彻底删除 / 清空回收站时需要输入 6 位安全密钥确认；密钥只在本次请求中使用，不会被保存或写入日志。',
+        linksHtml: `<a class="link" href="${esc(links.setup)}" target="_blank" rel="noopener">去 115 设置</a><a class="link" href="${esc(links.reset)}" target="_blank" rel="noopener">忘记密钥？去重置</a>`,
+      };
+    }
+    if (st === 'needs_setup') {
+      return {
+        cls: 'warn', icon: '⚠️', state: st,
+        title: '需要先设置 115 安全密钥',
+        text: '你的 115 账号已开启安全密钥保护但尚未设置密钥。请先到 115 设置 6 位安全密钥，再回来彻底删除；设置后返回本页会自动重新检测。',
+        linksHtml: `<a class="btn small primary" href="${esc(links.setup)}" target="_blank" rel="noopener">去 115 设置安全密钥</a>`,
+      };
+    }
+    if (st === 'needs_reset') {
+      return {
+        cls: 'warn', icon: '⚠️', state: st,
+        title: '需要先重置 115 安全密钥',
+        text: '你的 115 账号需要重置安全密钥（忘记原密钥）后才能彻底删除。请先到 115 重置/找回安全密钥；重置后返回本页会自动重新检测。',
+        linksHtml: `<a class="btn small primary" href="${esc(links.reset)}" target="_blank" rel="noopener">去 115 重置安全密钥</a>`,
+      };
+    }
+    return {
+      cls: 'warn', icon: '❔', state: 'unknown',
+      title: '安全密钥状态未知',
+      text: '暂时无法确认 115 安全密钥状态（状态接口可能异常）。仍可尝试彻底删除：如需要密钥，会在弹窗中提示输入。',
+      linksHtml: '',
+    };
+  }
+
+  function recycleSecurityBannerHtml() {
+    const rb = state.recycle;
+    const retry = `<button class="btn small" id="rbSecurityRetry" ${rb.securityLoading ? 'disabled' : ''}>${rb.securityLoading ? '检测中…' : '重新检测'}</button>`;
+    if (!rb.security) {
+      if (rb.securityLoading) {
+        return `<div class="banner rb-sec-banner"><span>🛡️ 正在检查 115 安全密钥状态…</span><span class="rb-sec-links">${retry}</span></div>`;
+      }
+      return `<div class="banner warn rb-sec-banner"><span>⚠️ 无法获取 115 安全密钥状态：${esc(rb.securityError || '未知错误')}。不影响查看与还原；彻底删除前会再次检测。</span><span class="rb-sec-links">${retry}</span></div>`;
+    }
+    const info = recycleSecurityInfo(rb.security);
+    const stale = rb.securityError
+      ? `<span class="small rb-sec-stale">（刷新状态失败，显示的是上次结果：${esc(rb.securityError)}）</span>`
+      : '';
+    return `<div class="banner ${info.cls} rb-sec-banner" data-sec-state="${esc(info.state)}"><span>${info.icon} <b>${esc(info.title)}</b>：${esc(info.text)}</span><span class="rb-sec-links">${info.linksHtml}${retry}</span>${stale}</div>`;
+  }
+
+  function paintRecycleSecurityBanner() {
+    const el = $('#rbSecurityBanner');
+    if (!el || state.view !== 'recycle') return;
+    el.innerHTML = recycleSecurityBannerHtml();
+  }
+
+  /**
+   * 读取 115 安全密钥状态。进入回收站 / 打开密钥弹窗 / 从 115 设置页切回时强制刷新。
+   * 失败不阻塞列表；保留上次结果并展示可读错误。
+   */
+  function loadRecycleSecurity(opts = {}) {
+    const rb = state.recycle;
+    if (rb.securityPromise) return rb.securityPromise;
+    rb.securityLoading = true;
+    rb.securityError = '';
+    if (state.view === 'recycle') paintRecycleSecurityBanner();
+    const run = (async () => {
+      try {
+        const data = await api('/api/recycle/security' + (opts.force ? '?refresh=1' : ''));
+        rb.security = normalizeRecycleSecurity(data);
+        rb.securityError = '';
+        return rb.security;
+      } catch (err) {
+        rb.securityError = uiErrorText(err, '无法获取安全密钥状态');
+        return null;
+      } finally {
+        rb.securityLoading = false;
+        rb.securityPromise = null;
+        if (state.view === 'recycle') paintRecycleSecurityBanner();
+      }
+    })();
+    rb.securityPromise = run;
+    return run;
+  }
+
+  function recycleItemId(it) { return it && it.id != null ? String(it.id) : ''; }
+
+  function normalizeRecycleItem(raw) {
+    return {
+      id: recycleItemId(raw),
+      name: String(raw && raw.name != null ? raw.name : ''),
+      type: raw && raw.type === 'folder' ? 'folder' : 'file',
+      size: Number(raw && raw.size) || 0,
+      deletedAt: raw && Number.isFinite(Number(raw.deletedAt)) && Number(raw.deletedAt) > 0 ? Number(raw.deletedAt) : null,
+      expireAt: raw && Number.isFinite(Number(raw.expireAt)) && Number(raw.expireAt) > 0 ? Number(raw.expireAt) : null,
+      cid: raw && raw.cid != null ? String(raw.cid) : '',
+      parentName: raw && raw.parentName != null ? String(raw.parentName) : '',
+      status: raw && raw.status === 'restoring' ? 'restoring' : 'normal',
+    };
+  }
+
+  function appendRecycleItems(rawList) {
+    const rb = state.recycle;
+    const seen = new Set(rb.items.map(recycleItemId));
+    for (const raw of (Array.isArray(rawList) ? rawList : [])) {
+      if (!raw || raw.id == null) continue;
+      const it = normalizeRecycleItem(raw);
+      if (!it.id || seen.has(it.id)) continue;
+      seen.add(it.id);
+      rb.items.push(it);
+    }
+  }
+
+  function filteredRecycleItems() {
+    const rb = state.recycle;
+    const q = String(rb.query || '').trim().toLowerCase();
+    return rb.items.filter((it) => {
+      if (rb.type === 'file' && it.type !== 'file') return false;
+      if (rb.type === 'folder' && it.type !== 'folder') return false;
+      if (!q) return true;
+      const hay = [it.name, it.parentName, it.id, it.cid].map((v) => String(v == null ? '' : v).toLowerCase()).join(' ');
+      return q.split(/\s+/).every((part) => hay.includes(part));
+    });
+  }
+
+  /** 选中跨搜索/筛选保留；只剔除已不在已加载列表中的条目。 */
+  function pruneRecycleSelection() {
+    const rb = state.recycle;
+    if (!rb.selected.size) return;
+    const allowed = new Set(rb.items.map(recycleItemId));
+    for (const id of Array.from(rb.selected)) {
+      if (!allowed.has(String(id))) rb.selected.delete(id);
+    }
+  }
+
+  function selectedRecycleItems() {
+    const rb = state.recycle;
+    return rb.items.filter((it) => rb.selected.has(recycleItemId(it)));
+  }
+
+  function recycleStats() {
+    const rb = state.recycle;
+    let files = 0; let folders = 0; let bytes = 0; let earliest = 0;
+    for (const it of rb.items) {
+      if (it.type === 'folder') folders += 1;
+      else { files += 1; bytes += Number(it.size) || 0; }
+      if (it.expireAt && (!earliest || it.expireAt < earliest)) earliest = it.expireAt;
+    }
+    return { files, folders, bytes, earliest, loaded: rb.items.length };
+  }
+
+  /** 按当前状态拉取回收站列表。mode: reset（重新从第 1 页）/ refresh（重新拉当前已加载范围）/ more（+1 页）/ all（最多 2000）。 */
+  async function loadRecycle(opts = {}) {
+    const rb = state.recycle;
+    const mode = ['reset', 'refresh', 'more', 'all'].includes(opts.mode) ? opts.mode : 'reset';
+    if (mode === 'reset' || mode === 'refresh') {
+      if (rb.loading || rb.busy) return;
+    } else if (rb.loading || rb.loadingMore) {
+      return;
+    }
+    const token = ++rb.token;
+    if (mode === 'reset') {
+      rb.loading = true;
+      rb.error = ''; rb.errorNeedLogin = false; rb.inlineError = ''; rb.moreError = '';
+      rb.items = [];
+      rb.total = 0; rb.hasMore = false;
+      if (state.view === 'recycle') renderRecycle();
+    } else if (mode === 'refresh') {
+      rb.loading = true;
+      rb.inlineError = ''; rb.moreError = '';
+      if (state.view === 'recycle') renderRecycle();
+    } else {
+      rb.loadingMore = true;
+      rb.inlineError = '';
+      rb.moreError = '';
+      rb.lastMoreMode = mode;
+      if (state.view === 'recycle') paintRecycleList();
+    }
+    try {
+      if (mode === 'reset' || mode === 'more') {
+        const offset = mode === 'reset' ? 0 : rb.items.length;
+        const page = await api(`/api/recycle/list?offset=${offset}&limit=${rb.limit}`);
+        if (token !== rb.token) return;
+        appendRecycleItems(page.items);
+        const total = Number(page.total);
+        rb.total = Number.isFinite(total) && total >= 0 ? Math.max(total, rb.items.length) : rb.items.length;
+        rb.hasMore = Boolean(page.hasMore) && rb.items.length < RECYCLE_MAX_ITEMS;
+        rb.offset = rb.items.length;
+        rb.loaded = true;
+        rb.error = '';
+        rb.errorNeedLogin = false;
+        rb.inlineError = '';
+        pruneRecycleSelection();
+      } else {
+        // refresh：按当前已加载条数重新拉取（保持选中与分页）；all：一直加载到 2000 或没有更多。
+        const target = mode === 'refresh' ? Math.min(RECYCLE_MAX_ITEMS, Math.max(rb.limit, rb.items.length)) : RECYCLE_MAX_ITEMS;
+        const chunk = mode === 'refresh' ? rb.limit : 115;
+        const fresh = [];
+        const seen = new Set();
+        let offset = 0; let total = 0; let hasMore = false;
+        for (let guard = 0; guard < 60 && offset < RECYCLE_MAX_ITEMS; guard += 1) {
+          const limit = Math.min(chunk, Math.max(1, RECYCLE_MAX_ITEMS - offset));
+          const page = await api(`/api/recycle/list?offset=${offset}&limit=${limit}`);
+          if (token !== rb.token) return;
+          const list = Array.isArray(page.items) ? page.items : [];
+          for (const raw of list) {
+            if (!raw || raw.id == null) continue;
+            const it = normalizeRecycleItem(raw);
+            if (!it.id || seen.has(it.id)) continue;
+            seen.add(it.id);
+            fresh.push(it);
+          }
+          const t = Number(page.total);
+          total = Number.isFinite(t) && t >= 0 ? Math.max(t, fresh.length) : Math.max(total, fresh.length);
+          hasMore = Boolean(page.hasMore) && fresh.length < RECYCLE_MAX_ITEMS;
+          const nextOffset = Number(page.offset);
+          offset = (Number.isFinite(nextOffset) && nextOffset >= 0 ? nextOffset : offset) + list.length;
+          if (!hasMore || !list.length) break;
+          if (mode === 'refresh' && fresh.length >= target) break;
+        }
+        rb.items = fresh;
+        rb.total = Math.max(total, fresh.length);
+        rb.hasMore = hasMore && rb.items.length < RECYCLE_MAX_ITEMS;
+        rb.offset = rb.items.length;
+        rb.loaded = true;
+        rb.error = '';
+        rb.errorNeedLogin = false;
+        rb.inlineError = '';
+        pruneRecycleSelection();
+      }
+    } catch (err) {
+      if (token !== rb.token) return;
+      const msg = uiErrorText(err, '读取回收站失败');
+      const needLogin = Boolean(err && (err.needLogin || err.status === 401 || err.code === 'AUTH_REQUIRED'));
+      if (mode === 'more' || mode === 'all') {
+        rb.moreError = (mode === 'all' ? '加载全部中断：' : '') + msg;
+      } else if (rb.items.length) {
+        // 刷新失败但已有列表：保留当前列表与已选项，在列表上方提示。
+        rb.inlineError = `刷新失败：${msg}`;
+        rb.error = '';
+      } else {
+        rb.error = msg;
+        rb.errorNeedLogin = needLogin;
+      }
+    } finally {
+      if (token === rb.token) {
+        rb.loading = false;
+        rb.loadingMore = false;
+        if (state.view === 'recycle') renderRecycle();
+      }
+    }
+  }
+
+  function refreshRecycle() {
+    const rb = state.recycle;
+    if (rb.loading) return Promise.resolve();
+    return loadRecycle({ mode: rb.items.length ? 'refresh' : 'reset' });
+  }
+
+  function recycleExpireText(sec) {
+    const s = Number(sec) || 0;
+    if (!s) return '—';
+    const full = fmtTime(s);
+    return full === '-' ? '—' : full.slice(0, 10);
+  }
+
+  function recycleRowHtml(it) {
+    const rb = state.recycle;
+    const id = recycleItemId(it);
+    const selected = rb.selected.has(id);
+    const restoring = it.status === 'restoring';
+    const isDir = it.type === 'folder';
+    const icon = isDir ? { cls: 'folder', glyph: '📁' } : iconFor({ isDir: false, name: it.name || '' });
+    const sizeText = it.size > 0 ? fmtSize(it.size) : (isDir ? '—' : '0 B');
+    const deleted = it.deletedAt ? fmtTime(it.deletedAt) : '—';
+    const origin = it.parentName || '—';
+    const expire = recycleExpireText(it.expireAt);
+    return `
+      <tr data-rb-id="${esc(id)}" class="${selected ? 'selected' : ''} ${restoring ? 'rb-restoring' : ''}">
+        <td class="rb-col-check"><input type="checkbox" data-rb-select ${selected ? 'checked' : ''} aria-label="选择 ${esc(it.name || id)}" /></td>
+        <td class="rb-name"><div class="icon-type ${icon.cls}">${icon.glyph}</div><div class="rb-name-text"><div class="rb-name-title" title="${esc(it.name)}">${esc(it.name || '(未命名)')}</div><div class="small muted mono rb-id">ID ${esc(id)}</div></div></td>
+        <td class="small muted rb-type">${isDir ? '文件夹' : '文件'}</td>
+        <td class="small rb-size">${esc(sizeText)}</td>
+        <td class="small muted rb-when">${esc(deleted)}</td>
+        <td class="small rb-origin" title="${esc(origin)}">${esc(origin)}</td>
+        <td class="small muted rb-expire" title="按删除时间 + 30 天估算，以 115 实际为准">${esc(expire)}</td>
+        <td class="rb-status">${restoring ? '<span class="tag warn rb-tag">还原中</span>' : '<span class="tag ok rb-tag">正常</span>'}</td>
+        <td class="rb-actions"><div class="rb-row-actions">
+          <button class="btn small" data-rb-restore="${esc(id)}" ${restoring || rb.busy || rb.loading || rb.loadingMore ? 'disabled' : ''} title="${restoring ? '正在还原中，暂不可重复还原' : '还原到 115 原目录'}">↩ 还原</button>
+          <button class="btn small danger-outline" data-rb-clean="${esc(id)}" ${rb.busy || rb.loading || rb.loadingMore ? 'disabled' : ''} title="彻底删除（不可恢复）">彻底删除</button>
+        </div></td>
+      </tr>`;
+  }
+
+  function recyclePagerHtml() {
+    const rb = state.recycle;
+    const loaded = rb.items.length;
+    const total = Math.max(Number(rb.total) || 0, loaded);
+    const busy = rb.loading || rb.loadingMore;
+    const bits = [];
+    if (rb.hasMore) {
+      bits.push(`<span class="small muted">已加载 ${fmtCount(loaded)} 条${total ? ` / 共 ${fmtCount(total)} 条` : ''}</span>`);
+      bits.push(`<button class="btn" id="rbMore" ${busy ? 'disabled' : ''}>${rb.loadingMore ? '加载中…' : '加载更多（每页 50）'}</button>`);
+      bits.push(`<button class="btn" id="rbMoreAll" ${busy ? 'disabled' : ''} title="最多加载 2000 条">${rb.loadingMore ? '加载中…' : '加载全部（最多 2000）'}</button>`);
+    } else {
+      bits.push(`<span class="small muted">已加载全部 ${fmtCount(loaded)} 条${total > loaded ? `（共 ${fmtCount(total)} 条，已达单次上限 2000）` : ''}</span>`);
+    }
+    if (total > RECYCLE_MAX_ITEMS) {
+      bits.push(`<span class="small rb-pager-warn">回收站条目较多（共 ${fmtCount(total)} 条），这里最多加载 ${RECYCLE_MAX_ITEMS} 条；更多条目请先在 115 网页端清理。</span>`);
+    }
+    return `<div class="rb-pager">${bits.join('')}</div>`;
+  }
+
+  function recycleListHtml() {
+    const rb = state.recycle;
+    if (rb.loading && !rb.items.length) return '<div class="loading rb-loading">正在加载回收站…</div>';
+    if (rb.error) {
+      return `<div class="rb-state rb-state-error"><div class="rb-state-icon">⚠️</div><div class="rb-state-title">回收站加载失败</div><div class="rb-state-msg">${esc(rb.error)}</div><div class="row rb-state-actions"><button class="btn primary" id="rbRetry">重试</button>${rb.errorNeedLogin ? '<button class="btn" id="rbRelogin">重新登录</button>' : ''}</div></div>`;
+    }
+    if (!rb.items.length) {
+      return `<div class="rb-state rb-empty-state"><div class="rb-state-icon">🗑️</div><div class="rb-state-title">回收站是空的</div><div class="rb-state-msg muted small">115 回收站里目前没有可还原或删除的条目。删除的文件会先进入回收站，可在这里还原。</div></div>`;
+    }
+    const list = filteredRecycleItems();
+    const inlineErr = rb.inlineError
+      ? `<div class="banner danger rb-inline-error"><span>${esc(rb.inlineError)}</span><button class="btn small" id="rbRefreshAgain">重试刷新</button></div>`
+      : '';
+    const refreshing = rb.loading && rb.items.length ? '<div class="small muted rb-inline-loading">正在刷新回收站列表…</div>' : '';
+    if (!list.length) {
+      return `${inlineErr}${refreshing}<div class="rb-state rb-empty-state"><div class="rb-state-icon">🔍</div><div class="rb-state-title">没有匹配的条目</div><div class="rb-state-msg muted small">当前已加载 ${fmtCount(rb.items.length)} 条，没有符合搜索 / 类型筛选的条目。${rb.hasMore ? '可以先加载更多再搜索，或清除筛选。' : '可以清除筛选查看全部已加载条目。'}</div><div class="row rb-state-actions"><button class="btn" id="rbClearFilter">清除搜索与筛选</button></div></div>`;
+    }
+    const rows = list.map(recycleRowHtml).join('');
+    const moreErr = rb.moreError
+      ? `<div class="banner danger rb-inline-error"><span>${esc(rb.moreError)}</span><button class="btn small" id="rbMoreRetry">重试</button></div>`
+      : '';
+    return `${inlineErr}${refreshing}<div class="rb-table-wrap"><table class="rb-table">
+        <thead><tr>
+          <th class="rb-col-check"><input type="checkbox" id="rbHeadCheck" aria-label="全选已加载筛选结果" /></th>
+          <th>名称</th><th>类型</th><th>大小</th><th>删除时间</th><th>原目录</th><th>预计保留至</th><th>状态</th><th class="rb-col-actions">操作</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>${moreErr}${recyclePagerHtml()}`;
+  }
+
+  function paintRecycleList() {
+    if (state.view !== 'recycle') return;
+    const wrap = $('#rbListWrap');
+    if (!wrap) return;
+    wrap.innerHTML = recycleListHtml();
+    paintRecycleSelection();
+  }
+
+  /** 只更新选中统计与工具栏按钮状态，不重绘表格（避免勾选时滚动位置跳动）。 */
+  function paintRecycleSelection() {
+    const rb = state.recycle;
+    const sel = selectedRecycleItems();
+    const bytes = sel.reduce((sum, it) => sum + (it.type === 'folder' ? 0 : (Number(it.size) || 0)), 0);
+    const info = $('#rbSelInfo');
+    if (info) info.innerHTML = `已选 <b>${fmtCount(sel.length)}</b> 项${sel.length ? ` · 合计 ${esc(fmtSize(bytes))}` : ''}`;
+    const all = filteredRecycleItems();
+    const allSelected = all.length > 0 && all.every((it) => rb.selected.has(recycleItemId(it)));
+    const locked = rb.busy || rb.loading || rb.loadingMore;
+    const selAllBtn = $('#rbSelectAll');
+    if (selAllBtn) {
+      selAllBtn.textContent = allSelected ? '取消全选已加载' : '全选已加载';
+      selAllBtn.disabled = locked || !all.length;
+    }
+    const head = $('#rbHeadCheck');
+    if (head) {
+      head.checked = allSelected;
+      head.indeterminate = !allSelected && all.some((it) => rb.selected.has(recycleItemId(it)));
+      head.disabled = locked || !all.length;
+    }
+    const clearBtn = $('#rbClearSel');
+    if (clearBtn) clearBtn.hidden = rb.selected.size === 0;
+    const available = sel.filter((it) => it.status !== 'restoring');
+    const restoreBtn = $('#rbRestoreSel');
+    if (restoreBtn) {
+      restoreBtn.disabled = locked || !available.length;
+      restoreBtn.textContent = available.length && available.length !== sel.length ? `↩ 还原选中（${available.length}）` : '↩ 还原选中';
+      restoreBtn.title = available.length ? '还原选中的正常状态条目到原目录' : '请选择状态正常的条目（还原中的条目暂不可选）';
+    }
+    const cleanBtn = $('#rbCleanSel');
+    if (cleanBtn) {
+      cleanBtn.disabled = locked || !sel.length;
+      cleanBtn.textContent = sel.length ? `彻底删除选中（${sel.length}）` : '彻底删除选中';
+    }
+    const emptyBtn = $('#rbEmptyBtn');
+    if (emptyBtn) emptyBtn.disabled = locked || (rb.items.length === 0 && !(Number(rb.total) > 0));
+    const refreshBtn = $('#rbRefresh');
+    if (refreshBtn) {
+      refreshBtn.disabled = rb.loading || rb.busy;
+      refreshBtn.textContent = rb.loading ? '刷新中…' : '⟳ 刷新';
+    }
+  }
+
+  function renderRecycle() {
+    const rb = state.recycle;
+    const st = recycleStats();
+    const loadedReady = rb.loaded || rb.items.length > 0;
+    const totalText = loadedReady ? fmtCount(rb.total || rb.items.length) : '—';
+    const splitText = loadedReady ? `${fmtCount(st.files)} <span class="rb-vs">/</span> ${fmtCount(st.folders)}` : '—';
+    const bytesText = loadedReady ? (st.bytes ? fmtSize(st.bytes) : '0 B') : '—';
+    const expireText = loadedReady && st.earliest ? fmtTime(st.earliest).slice(0, 10) : '—';
+    const totalSub = Number(rb.total) > RECYCLE_MAX_ITEMS
+      ? `共 ${fmtCount(rb.total)} 条，最多加载 ${RECYCLE_MAX_ITEMS} 条`
+      : '115 回收站中的条目总数';
+    $('#content').innerHTML = `
+      <div class="recycle-page">
+        <div class="rb-head">
+          <div>
+            <h2 class="rb-title">🗑️ 回收站</h2>
+            <p class="muted small rb-sub">查看 115 网盘回收站中的已删除文件与文件夹，可还原到原目录或彻底删除。彻底删除后不可恢复，请谨慎操作；115 通常保留约 30 天（以 115 实际为准）。</p>
+          </div>
+          <div class="rb-head-actions">
+            <button class="btn" id="rbRefresh" ${rb.loading || rb.busy ? 'disabled' : ''}>${rb.loading ? '刷新中…' : '⟳ 刷新'}</button>
+          </div>
+        </div>
+        <div id="rbSecurityBanner">${recycleSecurityBannerHtml()}</div>
+        <div class="rb-stats">
+          <div class="stat"><div class="stat-k">回收站条目</div><div class="stat-v">${totalText}</div><div class="stat-s">${esc(totalSub)}</div></div>
+          <div class="stat"><div class="stat-k">文件与文件夹</div><div class="stat-v">${splitText}</div><div class="stat-s">文件 / 文件夹（基于已加载 ${fmtCount(st.loaded)} 条）</div></div>
+          <div class="stat"><div class="stat-k">已加载占用</div><div class="stat-v">${esc(bytesText)}</div><div class="stat-s">仅统计已加载文件；115 不返回文件夹大小</div></div>
+          <div class="stat"><div class="stat-k">最早保留至</div><div class="stat-v">${esc(expireText)}</div><div class="stat-s">按已加载条目中最早的到期时间估算</div></div>
+        </div>
+        <div class="card rb-panel">
+          <div class="rb-toolbar">
+            <div class="rb-search"><span class="rb-search-ico">🔍</span><input id="rbSearch" type="search" value="${esc(rb.query)}" placeholder="搜索已加载条目：名称 / 原目录 / ID" autocomplete="off" /></div>
+            <select id="rbType" class="rb-type" aria-label="类型筛选">
+              <option value="all" ${rb.type === 'all' ? 'selected' : ''}>全部类型</option>
+              <option value="file" ${rb.type === 'file' ? 'selected' : ''}>仅文件</option>
+              <option value="folder" ${rb.type === 'folder' ? 'selected' : ''}>仅文件夹</option>
+            </select>
+            <button class="btn" id="rbSelectAll">全选已加载</button>
+            <button class="btn ghost" id="rbClearSel" hidden>清空选择</button>
+            <span class="rb-selinfo" id="rbSelInfo"></span>
+            <span class="rb-flex"></span>
+            <button class="btn" id="rbRestoreSel">↩ 还原选中</button>
+            <button class="btn danger-outline" id="rbCleanSel">彻底删除选中</button>
+            <button class="btn danger" id="rbEmptyBtn">清空回收站</button>
+          </div>
+          <div class="small muted rb-filter-hint">搜索与类型筛选只作用于已加载条目；选中可跨搜索/筛选与分页保留（按 ID 去重），批量操作作用于已加载的已选条目；「全选已加载」只勾选当前筛选结果。</div>
+          <div id="rbListWrap">${recycleListHtml()}</div>
+          <div class="rb-foot small muted">
+            <span>还原会把条目放回 115 原目录（原目录不存在时以 115 实际结果为准），本地索引会随后刷新，可稍后刷新文件页查看。</span>
+            <span>彻底删除 / 清空回收站不可恢复，也不会影响本地索引。</span>
+            <span>列表不会自动轮询，操作后或需要最新状态时点「刷新」；安全密钥不会保存到浏览器，也不会写入日志。</span>
+          </div>
+        </div>
+      </div>`;
+    paintRecycleSelection();
+  }
+
+  function recycleKeyIsNeed(err) {
+    if (!err) return false;
+    const raw = (typeof err.data === 'object' && err.data) || {};
+    const code = String(err.code || raw.code || '').toUpperCase();
+    const msg = String(err.message || raw.error || raw.message || '');
+    return code === 'NEED_KEY' || /需要.{0,4}密钥|请输入.{0,4}密钥|未(提供|填写).{0,4}密钥/.test(msg);
+  }
+
+  function recycleKeyIsWrong(err) {
+    if (!err) return false;
+    const raw = (typeof err.data === 'object' && err.data) || {};
+    const code = String(err.code || raw.code || '').toUpperCase();
+    const msg = String(err.message || raw.error || raw.message || '');
+    if (recycleKeyIsNeed(err)) return false;
+    if (err.needKey === true || raw.needKey === true || code === 'INVALID_PASSWORD') return true;
+    return /安全密钥|安全密码|密钥不正确|密钥错误|安全码/.test(msg);
+  }
+
+  function recycleFailedEntryKind(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    const msg = String(entry.message || entry.error || '');
+    if (/需要.{0,4}密钥|请输入.{0,4}密钥/.test(msg)) return 'need';
+    if (entry.needKey === true || /不正确|错误|wrong|incorrect|invalid|安全密钥|安全密码|安全码|密钥/.test(msg)) return 'wrong';
+    return '';
+  }
+
+  function keySecurityHtml(ctx) {
+    if (!ctx) return '';
+    if (ctx.loading) return '<div class="loading rb-key-loading">正在检查 115 安全密钥状态…</div>';
+    const links = (ctx.security && ctx.security.links) || RECYCLE_SECURITY_LINKS;
+    const passInput = '<input id="rbKeyPass" class="rb-key-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" spellcheck="false" placeholder="请输入 6 位安全密钥" />';
+    if (!ctx.security) {
+      return `<div class="banner warn">⚠️ 无法获取 115 安全密钥状态：${esc(ctx.secError || '未知错误')}。请检查网络后重试。</div><div class="row"><button class="btn" id="rbKeyReload">重新检测</button></div>`;
+    }
+    const st = ctx.security.state;
+    const stale = ctx.secError ? `<div class="small rb-sec-stale">刷新状态失败：${esc(ctx.secError)}（显示的是上次结果）</div>` : '';
+    if (st === 'not_required') {
+      return `<div class="banner ok">🔓 当前 115 账号未开启安全密钥：本次无需输入密钥，点击下方按钮确认即可。</div>${stale}`;
+    }
+    if (st === 'ready') {
+      return `<div class="banner ok">🔐 已设置安全密钥：请输入 6 位安全密钥后确认本次操作。</div>
+        <div class="field rb-key-field"><label for="rbKeyPass">安全密钥（6 位数字）</label>${passInput}
+          <div class="hint">密钥只用于本次校验，不会被保存或写入日志。如已遗忘，请 <a class="link" href="${esc(links.reset)}" target="_blank" rel="noopener">去 115 重置安全密钥</a>；需要修改可 <a class="link" href="${esc(links.setup)}" target="_blank" rel="noopener">去 115 设置</a>。</div></div>${stale}`;
+    }
+    if (st === 'needs_setup') {
+      return `<div class="banner warn">⚠️ 需要先设置 115 安全密钥：你的 115 账号已开启安全密钥保护但尚未设置 6 位密钥，暂时不能彻底删除。请先到 115 设置安全密钥，再回到这里重新检测。</div>
+        <div class="row rb-key-links"><a class="btn primary" href="${esc(links.setup)}" target="_blank" rel="noopener">去 115 设置安全密钥</a><button class="btn" id="rbKeyReload">我已设置，重新检测</button></div>${stale}`;
+    }
+    if (st === 'needs_reset') {
+      return `<div class="banner warn">⚠️ 需要先重置 115 安全密钥：你的 115 账号需要重置/找回安全密钥后才能彻底删除。请先到 115 重置安全密钥，再回到这里重新检测。</div>
+        <div class="row rb-key-links"><a class="btn primary" href="${esc(links.reset)}" target="_blank" rel="noopener">去 115 重置安全密钥</a><button class="btn" id="rbKeyReload">我已重置，重新检测</button></div>${stale}`;
+    }
+    return `<div class="banner warn">❔ 暂时无法确认 115 安全密钥状态（状态接口可能异常）。如果账号已设置安全密钥，请在下面输入；如未设置可直接确认尝试，若后端要求密钥会再提示。</div>
+      <div class="field rb-key-field"><label for="rbKeyPass">安全密钥（如需要，6 位数字）</label>${passInput}
+        <div class="hint">如已遗忘，请 <a class="link" href="${esc(links.reset)}" target="_blank" rel="noopener">去 115 重置安全密钥</a>。</div></div>
+      <div class="row"><button class="btn small" id="rbKeyReload">重新检测</button></div>${stale}`;
+  }
+
+  function keySubmitBlockReason(ctx) {
+    if (!ctx) return '弹窗已关闭';
+    if (ctx.busy) return '处理中…';
+    if (ctx.loading) return '正在检查安全密钥状态…';
+    if (!ctx.security) return '需要先获取安全密钥状态';
+    const st = ctx.security.state;
+    if (st === 'needs_setup') return '请先到 115 设置安全密钥';
+    if (st === 'needs_reset') return '请先到 115 重置安全密钥';
+    if (st === 'ready' || st === 'unknown') {
+      const pass = $('#rbKeyPass');
+      const value = pass ? String(pass.value || '').replace(/\s+/g, '') : '';
+      if (st === 'ready' && !/^\d{6}$/.test(value)) return '请输入 6 位数字安全密钥';
+      if (st === 'unknown' && value && !/^\d{6}$/.test(value)) return '安全密钥应为 6 位数字';
+    }
+    return '';
+  }
+
+  function paintKeySubmit() {
+    const ctx = rbKeyCtx;
+    if (!ctx) return;
+    const btn = $('#rbKeySubmit');
+    if (!btn) return;
+    const reason = keySubmitBlockReason(ctx);
+    btn.disabled = Boolean(reason);
+    btn.title = reason || '';
+    btn.textContent = ctx.busy ? (ctx.kind === 'empty' ? '正在清空…' : '正在删除…') : (ctx.kind === 'empty' ? '确认清空' : '确认彻底删除');
+    const cancel = $('#rbKeyCancel');
+    if (cancel) cancel.disabled = Boolean(ctx.busy);
+  }
+
+  function paintKeySecurity() {
+    const ctx = rbKeyCtx;
+    if (!ctx) return;
+    const box = $('#rbKeySecurity');
+    // 刷新安全密钥状态时保留用户已输入的内容，避免窗口 focus/visibility 切回后清空输入。
+    const oldPass = $('#rbKeyPass');
+    const keepPass = oldPass ? String(oldPass.value || '') : '';
+    if (box) box.innerHTML = keySecurityHtml(ctx);
+    if (keepPass) {
+      const pass = $('#rbKeyPass');
+      if (pass) pass.value = keepPass;
+    }
+    paintKeySubmit();
+    if (!ctx.loading && !ctx.busy) {
+      const pass = $('#rbKeyPass');
+      if (pass) { try { pass.focus(); } catch (err) { /* 忽略聚焦失败 */ } }
+      else {
+        const submit = $('#rbKeySubmit');
+        if (submit && !submit.disabled && document.activeElement !== submit) { try { submit.focus(); } catch (err) { /* 忽略聚焦失败 */ } }
+      }
+    }
+  }
+
+  function setKeyError(text, opts = {}) {
+    const box = $('#rbKeyError');
+    if (!box) return;
+    const msg = $('#rbKeyErrorText');
+    if (msg) msg.textContent = text || '';
+    const relogin = $('#rbKeyRelogin');
+    if (relogin) relogin.hidden = !opts.needLogin;
+    box.hidden = !text;
+  }
+
+  async function reloadKeySecurityInModal() {
+    const ctx = rbKeyCtx;
+    if (!ctx || ctx.busy) return;
+    ctx.loading = true;
+    ctx.secError = '';
+    paintKeySecurity();
+    const sec = await loadRecycleSecurity({ force: true });
+    if (rbKeyCtx !== ctx) return;
+    ctx.loading = false;
+    if (sec) {
+      ctx.security = sec;
+      ctx.secError = '';
+    } else {
+      ctx.security = state.recycle.security || ctx.security || null;
+      ctx.secError = state.recycle.securityError || '无法获取安全密钥状态';
+    }
+    paintKeySecurity();
+  }
+
+  function openRecycleKeyModal(opts = {}) {
+    const rb = state.recycle;
+    const kind = opts.kind === 'empty' ? 'empty' : 'clean';
+    const list = [];
+    const seen = new Set();
+    for (const t of (Array.isArray(opts.targets) ? opts.targets : [])) {
+      if (!t || t.id == null) continue;
+      const id = String(t.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      list.push(t);
+    }
+    if (kind === 'clean' && !list.length) {
+      toast('请先选择要彻底删除的条目', 'error');
+      return;
+    }
+    const isEmpty = kind === 'empty';
+    const totalSize = list.reduce((sum, t) => sum + (t.type === 'folder' ? 0 : (Number(t.size) || 0)), 0);
+    let scopeHtml;
+    if (isEmpty) {
+      const total = Number(rb.total) || rb.items.length;
+      scopeHtml = `<div class="rb-key-scope"><div class="rb-key-scope-k">当前操作范围</div><div class="rb-key-scope-v">整个 115 回收站</div><div class="rb-key-scope-n">共 <b>${fmtCount(total)}</b> 项${total > rb.items.length ? `（已加载 ${fmtCount(rb.items.length)} 项，其余未加载条目也会一并清空）` : ''}</div></div>`;
+    } else {
+      const names = list.slice(0, 6).map((it) => `<li>${it.type === 'folder' ? '📁' : '📄'} ${esc(it.name || it.id)}</li>`).join('');
+      scopeHtml = `<div class="rb-key-scope"><div class="rb-key-scope-k">当前操作范围</div><div class="rb-key-scope-v">已选 <b>${fmtCount(list.length)}</b> 项${totalSize ? `，其中文件合计约 <b>${esc(fmtSize(totalSize))}</b>` : ''}</div><ul class="rb-key-names">${names}${list.length > 6 ? `<li class="muted">…等共 ${fmtCount(list.length)} 项</li>` : ''}</ul></div>`;
+    }
+    if (rb.busy || rb.loading || rb.loadingMore) {
+      toast('回收站正在处理其他操作，请稍候', 'info');
+      return;
+    }
+    const ctx = { kind, targets: list, loading: true, security: null, secError: '', busy: false };
+    rbKeyCtx = ctx;
+    rb.busy = true;
+    openModal(`
+      <header><h2>${isEmpty ? '🗑️ 清空回收站' : '⚠️ 彻底删除'}</h2><button class="btn ghost" data-close>✕</button></header>
+      <div class="body rb-key-modal">
+        <div class="banner danger rb-danger-note"><b>不可恢复：</b>${isEmpty ? '清空回收站会彻底删除其中的全部条目，删除后无法找回，也无法还原。' : '彻底删除后这些条目将无法找回、无法还原，115 回收站也不会再保留它们。'}</div>
+        ${scopeHtml}
+        <div id="rbKeySecurity">${keySecurityHtml(ctx)}</div>
+        <div class="banner danger rb-key-error" id="rbKeyError" hidden><span id="rbKeyErrorText"></span> <button class="btn small" id="rbKeyRelogin" hidden>重新登录</button></div>
+      </div>
+      <footer>
+        <button class="btn" id="rbKeyCancel" data-close>取消</button>
+        <button class="btn danger" id="rbKeySubmit" disabled>${isEmpty ? '确认清空' : '确认彻底删除'}</button>
+      </footer>`);
+    modalOnClose = () => {
+      rbKeyCtx = null;
+      if (rb.busy && !ctx.busy) {
+        rb.busy = false;
+        if (state.view === 'recycle') paintRecycleSelection();
+      }
+    };
+    paintKeySubmit();
+    // 打开弹窗时强制重新获取安全密钥状态（绕过 60 秒缓存）。
+    loadRecycleSecurity({ force: true }).then((sec) => {
+      if (rbKeyCtx !== ctx) return;
+      ctx.loading = false;
+      if (sec) {
+        ctx.security = sec;
+        ctx.secError = '';
+      } else {
+        ctx.security = rb.security || null;
+        ctx.secError = rb.securityError || '无法获取安全密钥状态';
+      }
+      paintKeySecurity();
+    });
+  }
+
+  async function submitRecycleKey() {
+    const ctx = rbKeyCtx;
+    if (!ctx || ctx.busy) return;
+    const block = keySubmitBlockReason(ctx);
+    if (block) {
+      if (block !== '处理中…') toast(block, 'error');
+      return;
+    }
+    const st = ctx.security ? ctx.security.state : 'unknown';
+    const passInput = $('#rbKeyPass');
+    let password = passInput ? String(passInput.value || '').replace(/\s+/g, '') : '';
+    if (st === 'ready' || st === 'unknown') {
+      if (st === 'ready' && !/^\d{6}$/.test(password)) {
+        setKeyError('请输入 6 位数字安全密钥');
+        if (passInput) { try { passInput.focus(); } catch (err) { /* 忽略 */ } }
+        return;
+      }
+      if (password && !/^\d{6}$/.test(password)) {
+        setKeyError('安全密钥应为 6 位数字');
+        if (passInput) { try { passInput.focus(); } catch (err) { /* 忽略 */ } }
+        return;
+      }
+    } else {
+      password = '';
+    }
+    const rb = state.recycle;
+    ctx.busy = true;
+    rb.busy = true;
+    setKeyError('');
+    paintKeySubmit();
+    try {
+      if (ctx.kind === 'empty') {
+        // 服务端要求 confirm:true（review P1-3：清空不可逆，禁止裸 POST 触发）。
+        const body = { confirm: true };
+        if (password) body.password = password;
+        await api('/api/recycle/empty', { method: 'POST', body });
+        if (rbKeyCtx !== ctx) { rb.busy = false; return; }
+        ctx.busy = false; rb.busy = false; rbKeyCtx = null;
+        closeModal(null);
+        rb.selected.clear();
+        toast('回收站已清空', 'ok');
+        await refreshRecycle();
+        return;
+      }
+      const names = new Map(ctx.targets.map((t) => [String(t.id), t.name || String(t.id)]));
+      const cleaned = [];
+      const failed = [];
+      // 后端单次最多 200 项；选中更多时分批提交，统一汇总已删除与失败条目。
+      for (let i = 0; i < ctx.targets.length; i += RECYCLE_BATCH_MAX) {
+        const part = ctx.targets.slice(i, i + RECYCLE_BATCH_MAX);
+        const body = { items: part.map((t) => ({ id: String(t.id) })), confirm: true };
+        if (password) body.password = password;
+        const res = await api('/api/recycle/clean', { method: 'POST', body });
+        if (rbKeyCtx !== ctx) return;
+        for (const id of (Array.isArray(res && res.cleaned) ? res.cleaned.map(String) : [])) {
+          if (!cleaned.includes(id)) cleaned.push(id);
+          rb.selected.delete(id);
+        }
+        const partFailed = Array.isArray(res && res.failed) ? res.failed : [];
+        failed.push(...partFailed);
+        const partKinds = partFailed.map(recycleFailedEntryKind);
+        if (partKinds.includes('wrong') || partKinds.includes('need')) break;
+      }
+      const kinds = failed.map(recycleFailedEntryKind);
+      const hasWrong = kinds.includes('wrong');
+      const hasNeed = kinds.includes('need');
+      if (hasWrong || hasNeed) {
+        if (cleaned.length) {
+          // 已成功删除的批次不能丢：先移除已删条目、刷新列表，再展示剩余失败项。
+          ctx.busy = false; rb.busy = false; rbKeyCtx = null;
+          closeModal(null);
+          await refreshRecycle();
+          openCleanFailedResultModal({ failed, names, cleanedCount: cleaned.length });
+          return;
+        }
+        ctx.busy = false; rb.busy = false;
+        if (hasWrong) {
+          setKeyError('安全密钥不正确，请重试');
+          if (passInput) { passInput.value = ''; try { passInput.focus(); } catch (err) { /* 忽略 */ } }
+          paintKeySubmit();
+          toast('安全密钥不正确，请重试', 'error');
+        } else {
+          setKeyError('需要输入 6 位安全密钥后重试');
+          if (passInput) passInput.value = '';
+          paintKeySubmit();
+          await reloadKeySecurityInModal();
+        }
+        return;
+      }
+      if (failed.length) {
+        ctx.busy = false; rb.busy = false;
+        for (const id of cleaned) rb.selected.delete(id);
+        rbKeyCtx = null;
+        closeModal(null);
+        await refreshRecycle();
+        openCleanFailedResultModal({ failed, names, cleanedCount: cleaned.length });
+        return;
+      }
+      const doneIds = cleaned.length ? cleaned : ctx.targets.map((t) => String(t.id));
+      ctx.busy = false; rb.busy = false;
+      for (const id of doneIds) rb.selected.delete(id);
+      rbKeyCtx = null;
+      closeModal(null);
+      toast(cleaned.length ? `已彻底删除 ${fmtCount(cleaned.length)} 项` : '已彻底删除选中条目', 'ok');
+      await refreshRecycle();
+    } catch (err) {
+      if (rbKeyCtx !== ctx) { rb.busy = false; return; }
+      ctx.busy = false; rb.busy = false;
+      const msg = uiErrorText(err, '操作失败，请稍后重试');
+      const needLogin = Boolean(err && (err.needLogin || err.status === 401 || err.code === 'AUTH_REQUIRED'));
+      const raw = (err && typeof err.data === 'object' && err.data) || {};
+      const code = String((err && err.code) || raw.code || '').toUpperCase();
+      if (recycleKeyIsWrong(err) || (raw.needKey === true && !recycleKeyIsNeed(err) && !/登录/.test(msg))) {
+        setKeyError('安全密钥不正确，请重试');
+        if (passInput) { passInput.value = ''; try { passInput.focus(); } catch (e) { /* 忽略 */ } }
+        toast('安全密钥不正确，请重试', 'error');
+      } else if (recycleKeyIsNeed(err) || code === 'NEED_KEY') {
+        setKeyError('需要输入 6 位安全密钥后重试');
+        if (passInput) passInput.value = '';
+        await reloadKeySecurityInModal();
+      } else {
+        setKeyError(msg, { needLogin });
+      }
+      paintKeySubmit();
+    }
+  }
+
+  function openRecycleResultModal(title, bodyHtml) {
+    openModal(`
+      <header><h2>${esc(title)}</h2><button class="btn ghost" data-close>✕</button></header>
+      <div class="body">${bodyHtml}<div class="row" style="justify-content:flex-end"><button class="btn primary" data-close>知道了</button></div></div>`);
+  }
+
+  function openRestoreResultModal(opts = {}) {
+    const restored = Array.isArray(opts.restored) ? opts.restored.map(String) : [];
+    const failed = Array.isArray(opts.failed) ? opts.failed : [];
+    const pending = Array.isArray(opts.refreshPending) ? opts.refreshPending : [];
+    const names = opts.names instanceof Map ? opts.names : new Map();
+    const failedHtml = failed.map((entry) => {
+      const raw = entry && typeof entry === 'object' ? entry : { id: entry };
+      const id = raw.id != null ? String(raw.id) : (raw.rid != null ? String(raw.rid) : '');
+      const name = names.get(id) || id || '条目';
+      const msg = raw.message || raw.error || raw.msg || '还原失败';
+      const code = raw.code != null && raw.code !== '' ? `（${raw.code}）` : '';
+      return `<li><b>${esc(name)}</b>：${esc(msg)}${esc(code)}</li>`;
+    }).join('');
+    const pendingText = pending.length
+      ? `其中 ${pending.length} 个原目录的本地索引尚未刷新（目录 ID：${pending.map((c) => esc(String(c))).join('、')}），可稍后在文件页手动刷新。`
+      : '本地索引会随后刷新；如原目录未自动更新，可稍后到文件页手动刷新。';
+    const body = `
+      <div class="banner ${failed.length ? 'warn' : 'ok'}">${failed.length
+        ? `已还原 <b>${fmtCount(restored.length)}</b> 项，另有 <b>${fmtCount(failed.length)}</b> 项失败（失败条目仍保留在回收站且保持选中，可稍后重试）。`
+        : `已还原 <b>${fmtCount(restored.length)}</b> 项到 115 原目录。`}</div>
+      ${failed.length ? `<div class="rb-result-list"><div class="rb-result-title">失败明细</div><ul>${failedHtml}</ul></div>` : ''}
+      <div class="small muted">索引提示：${pendingText}</div>`;
+    openRecycleResultModal(failed.length ? '还原结果：部分失败' : '还原完成', body);
+  }
+
+  function openCleanFailedResultModal(opts = {}) {
+    const failed = Array.isArray(opts.failed) ? opts.failed : [];
+    const names = opts.names instanceof Map ? opts.names : new Map();
+    const cleanedCount = Number(opts.cleanedCount) || 0;
+    const items = failed.map((entry) => {
+      const raw = entry && typeof entry === 'object' ? entry : { message: String(entry) };
+      const ids = Array.isArray(raw.ids) ? raw.ids.map(String) : (raw.id != null ? [String(raw.id)] : []);
+      const label = ids.length ? ids.map((id) => names.get(id) || `#${id}`).join('、') : '条目';
+      const msg = raw.message || raw.error || '删除失败';
+      return `<li><b>${esc(label)}</b>：${esc(msg)}</li>`;
+    }).join('');
+    const body = `
+      <div class="banner warn">已彻底删除 <b>${fmtCount(cleanedCount)}</b> 项，<b>${fmtCount(failed.length)}</b> 组条目删除失败（失败条目仍保留在回收站并保持选中，可稍后重试）。</div>
+      <div class="rb-result-list"><div class="rb-result-title">失败明细</div><ul>${items || '<li>未知条目</li>'}</ul></div>`;
+    openRecycleResultModal('彻底删除结果：部分失败', body);
+  }
+
+  /** 还原：可用项才提交；还原中（restoring）的条目禁用/跳过；部分失败展示 failed 明细。 */
+  async function restoreRecycleItems(list, opts = {}) {
+    const rb = state.recycle;
+    if (rb.busy || rb.loading || rb.loadingMore) return;
+    const requested = Array.isArray(list) ? list.filter(Boolean) : [];
+    const available = requested.filter((it) => it.status !== 'restoring');
+    if (!available.length) {
+      toast('选中的条目都在还原中，暂无可还原项', 'info');
+      return;
+    }
+    const skipped = requested.length - available.length;
+    rb.busy = true;
+    paintRecycleSelection();
+    let ok = false;
+    if (available.length === 1 && opts.inline) {
+      const it = available[0];
+      ok = await confirmDialog('还原条目', `确定把「${it.name || it.id}」还原到 115 原目录${it.parentName ? `「${it.parentName}」` : ''}吗？${it.type === 'folder' ? '文件夹会连同其中的内容一起还原。' : ''}`);
+    } else {
+      ok = await confirmDialog('还原选中条目', `确定还原 ${available.length} 项到 115 原目录吗？${skipped ? `另有 ${skipped} 项正在还原中，会自动跳过。` : ''}还原后条目会回到原目录并从回收站移除。`);
+    }
+    if (!ok) {
+      rb.busy = false;
+      if (state.view === 'recycle') paintRecycleSelection();
+      return;
+    }
+    const names = new Map(available.map((it) => [String(it.id), it.name || String(it.id)]));
+    const restored = [];
+    const failed = [];
+    const pending = [];
+    try {
+      // 后端单次最多 200 项；选中更多时分批提交，逐批累积结果。
+      for (let i = 0; i < available.length; i += RECYCLE_BATCH_MAX) {
+        const part = available.slice(i, i + RECYCLE_BATCH_MAX);
+        const res = await api('/api/recycle/restore', {
+          method: 'POST',
+          body: { items: part.map((it) => ({ id: String(it.id), cid: String(it.cid == null ? '' : it.cid) })) },
+        });
+        for (const id of (Array.isArray(res && res.restored) ? res.restored.map(String) : [])) {
+          if (!restored.includes(id)) restored.push(id);
+          rb.selected.delete(id);
+        }
+        if (Array.isArray(res && res.failed)) failed.push(...res.failed);
+        for (const cid of (Array.isArray(res && res.refreshPending) ? res.refreshPending.map(String) : [])) {
+          if (!pending.includes(cid)) pending.push(cid);
+        }
+      }
+      rb.busy = false;
+      await refreshRecycle();
+      if (failed.length) {
+        openRestoreResultModal({ restored, failed, refreshPending: pending, names });
+        return;
+      }
+      const count = restored.length || available.length;
+      const tail = pending.length
+        ? `其中 ${pending.length} 个原目录的本地索引稍后刷新，可稍后刷新文件页查看`
+        : '本地索引会随后刷新，可稍后刷新文件页查看';
+      toast(`已还原 ${count} 项${skipped ? `（跳过 ${skipped} 项还原中）` : ''}；${tail}`, 'ok');
+    } catch (err) {
+      rb.busy = false;
+      const msg = uiErrorText(err, '还原失败，请稍后重试');
+      const needLogin = Boolean(err && (err.needLogin || err.status === 401 || err.code === 'AUTH_REQUIRED'));
+      if (state.view === 'recycle') paintRecycleSelection();
+      if (restored.length) {
+        // 分批执行中途失败：已成功的条目必须先刷新并告知用户，不能当作整体失败。
+        await refreshRecycle();
+        openRestoreResultModal({ restored, failed: failed.concat([{ message: msg }]), refreshPending: pending, names });
+        return;
+      }
+      if (needLogin) {
+        toast(`还原失败：${msg}`, 'error');
+        showLogin();
+        return;
+      }
+      if (opts.inline) {
+        toast(`还原失败：${msg}`, 'error');
+      } else {
+        openRecycleResultModal('还原失败', `<div class="banner danger">${esc(msg)}</div><div class="small muted">已选条目仍保留在回收站，可稍后重试。</div>`);
+      }
+    } finally {
+      if (rb.busy) {
+        rb.busy = false;
+        if (state.view === 'recycle') paintRecycleSelection();
+      }
+    }
+  }
+
+  // ==================================================================
+  // 2.5.0 STRM 按文件夹生成范围（只选文件夹；生成/重建仍走 2.4.1 原有逻辑）
+  // ==================================================================
+
+  /** 展示用的播放地址 origin（http://IP:端口），来自 GET /api/strm，只读。 */
+  function strmPlayOrigin(strm) {
+    const st = strm || {};
+    const s = st.settings || {};
+    const port = Number(s.port) || 8099;
+    let raw = String(st.playUrl || '').trim();
+    if (raw) {
+      raw = raw.replace(/\/p\/?$/, '');
+      try {
+        const u = new URL(raw);
+        return `${u.protocol}//${u.host}`;
+      } catch (err) { /* 回退到 settings.baseUrl */ }
+    }
+    let base = String(s.baseUrl || '').trim();
+    if (!base) return '';
+    if (!/^https?:\/\//i.test(base)) base = `http://${base}`;
+    try {
+      const u = new URL(base);
+      return `${u.protocol}//${u.hostname}:${port}`;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function strmFolderView(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const id = raw.id != null ? raw.id : (raw.cid != null ? raw.cid : raw.value);
+    if (id == null) return null;
+    return {
+      id: String(id),
+      name: String(raw.name || raw.title || id),
+      path: String(raw.path || raw.name || id),
+    };
+  }
+
+  /**
+   * 把 GET /api/strm 的范围同步到草稿：
+   * - 未保存过修改（!dirty）时完全采用服务端范围；
+   * - 有未保存修改时只补全已选文件夹的名称/路径，绝不覆盖用户选择。
+   */
+  function syncStrmDraftFromServer(strm) {
+    if (!state.strmScope) state.strmScope = { dirty: false, scope: 'all', cids: [], folders: [] };
+    const d = state.strmScope;
+    const st = strm || {};
+    const serverScope = st.scope === 'folders' ? 'folders' : 'all';
+    const serverFolders = (Array.isArray(st.folders) ? st.folders : Array.isArray(st.scopeFolders) ? st.scopeFolders : []).map(strmFolderView).filter(Boolean);
+    if (!d.dirty) {
+      d.scope = serverScope;
+      d.folders = serverScope === 'folders' ? serverFolders.map((f) => ({ ...f })) : [];
+      d.cids = d.folders.map((f) => f.id);
+      return;
+    }
+    const byId = new Map(serverFolders.map((f) => [f.id, f]));
+    for (const f of d.folders) {
+      const hit = byId.get(String(f.id));
+      if (hit) {
+        f.name = hit.name || f.name;
+        f.path = hit.path || hit.name || f.path;
+      }
+    }
+  }
+
+  function strmDraftFolders() {
+    const d = state.strmScope;
+    return d && Array.isArray(d.folders) ? d.folders : [];
+  }
+
+  function strmDraftCids() {
+    const d = state.strmScope;
+    if (!d || d.scope !== 'folders') return [];
+    return strmDraftFolders().map((f) => String(f.id));
+  }
+
+  /** 保存范围（来自最近一次 GET/POST）与当前草稿范围是否一致；顺序无关。 */
+  function recomputeStrmDirty() {
+    const d = state.strmScope;
+    if (!d) return;
+    const st = state.strm || {};
+    const savedScope = st.scope === 'folders' ? 'folders' : 'all';
+    const savedCids = Array.isArray(st.cids)
+      ? st.cids.map(String)
+      : savedScope === 'folders' && Array.isArray(st.folders)
+        ? st.folders.map((f) => String(f.id))
+        : [];
+    const draftScope = d.scope === 'folders' ? 'folders' : 'all';
+    const draftCids = draftScope === 'folders' ? strmDraftFolders().map((f) => String(f.id)) : [];
+    const savedSet = new Set(savedCids);
+    const draftSet = new Set(draftCids);
+    d.dirty = savedScope !== draftScope
+      || savedSet.size !== draftSet.size
+      || [...draftSet].some((cid) => !savedSet.has(cid));
+  }
+
+  /** 草稿范围能否保存；返回可读原因或空串。 */
+  function strmScopeSaveBlockReason() {
+    const d = state.strmScope;
+    if (!d) return '生成范围尚未加载';
+    if (d.scope === 'folders') {
+      const n = strmDraftFolders().length;
+      if (!n) return '请先选择 1–30 个文件夹作为生成范围（点「选择文件夹…」）';
+      if (n > 30) return '生成范围最多选择 30 个文件夹，请移除部分后再试';
+    }
+    return '';
+  }
+
+  /** 当前页面草稿范围是否可用于预览/增量生成；返回可读原因或空串。 */
+  function strmActionsBlockReason() {
+    const d = state.strmScope;
+    if (!d) return '生成范围尚未加载';
+    const saveBlocked = strmScopeSaveBlockReason();
+    if (saveBlocked) return saveBlocked;
+    if (d.dirty) return '范围已修改但尚未保存：请先点「保存设置」，再预览、生成或全量重建（2.4.1 的预览/生成只读取已保存范围）';
+    const st = state.strm || {};
+    if (st.scopeError) return String(st.scopeError);
+    if (d.scope === 'folders' && Array.isArray(st.cids) && st.cids.length === 0 && st.scope === 'folders') {
+      return '已保存的生成范围为空，请重新选择文件夹并保存';
+    }
+    return '';
+  }
+
+  /** 全量重建使用已保存范围：草稿未保存时禁用并说明。 */
+  function strmRebuildBlockReason() {
+    const d = state.strmScope;
+    const st = state.strm || {};
+    if (!d) return '生成范围尚未加载';
+    const blocked = strmActionsBlockReason();
+    if (blocked) return blocked;
+    if (st.scopeError) return String(st.scopeError);
+    return '';
+  }
+
+  function strmScopeHtml() {
+    const d = state.strmScope || { dirty: false, scope: 'all', cids: [], folders: [] };
+    const st = state.strm || {};
+    const isFolders = d.scope === 'folders';
+    const dirty = Boolean(d.dirty);
+    const serverErr = String(st.scopeError || '');
+    const folders = strmDraftFolders();
+    const outDir = String((st.settings && st.settings.dir) || st.dir || '') || '/输出目录';
+    const chips = folders.map((f) => {
+      const label = f.path || f.name || String(f.id);
+      return `<span class="strm-chip" title="${esc(label)}"><span class="strm-chip-ico">📁</span><span class="strm-chip-name">${esc(label)}</span><button type="button" class="strm-chip-x" data-strm-remove="${esc(String(f.id))}" aria-label="移除 ${esc(label)}" title="移除">✕</button></span>`;
+    }).join('');
+    const savedInvalid = Boolean(serverErr) && !dirty;
+    return `
+      <div class="strm-scope-head">
+        <div>
+          <h4 class="strm-scope-title">生成范围</h4>
+          <div class="small muted">决定哪些已索引视频会生成 STRM；修改范围并保存后，下次预览/生成会按新范围计算，不再属于新范围的旧 STRM 会被移除。</div>
+        </div>
+        <span class="strm-scope-state ${dirty ? 'dirty' : 'saved'}">${dirty ? '● 范围未保存' : '✓ 已保存'}</span>
+      </div>
+      <div class="strm-scope-options">
+        <label class="strm-scope-opt ${!isFolders ? 'active' : ''}"><input type="radio" name="strmScopeMode" value="all" ${!isFolders ? 'checked' : ''} /><span class="strm-scope-opt-body"><b>全部已索引视频</b><span class="small muted">按本地索引生成全部视频（默认，与旧版一致）</span></span></label>
+        <label class="strm-scope-opt ${isFolders ? 'active' : ''}"><input type="radio" name="strmScopeMode" value="folders" ${isFolders ? 'checked' : ''} /><span class="strm-scope-opt-body"><b>指定文件夹</b><span class="small muted">只生成所选文件夹及其子文件夹，可多选（最多 30 个）</span></span></label>
+      </div>
+      ${isFolders ? `<div class="strm-scope-folders">
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="small muted">已选文件夹（${folders.length}/30）：</span>
+          <button type="button" class="btn small" id="strmScopePick" data-strm-pick>📁 选择文件夹…</button>
+          ${folders.length ? '<button type="button" class="btn small ghost" data-strm-clear>清空</button>' : ''}
+        </div>
+        <div class="strm-chips" id="strmScopeChips">${chips || '<span class="small muted strm-chips-empty">还没有选择文件夹。请点「选择文件夹…」；根目录（全部文件）不能作为生成范围。</span>'}</div>
+        <div class="hint">输出保留网盘相对路径，例如 <code>${esc(outDir)}/电影/动作/…</code>；最多选择 30 个文件夹，父子文件夹同时选择时不会重复生成。</div>
+      </div>` : ''}
+      ${serverErr ? `<div class="banner ${savedInvalid ? 'danger' : 'warn'} strm-scope-error">${dirty ? '已保存的范围无效：' : '生成范围无效：'}${esc(serverErr)}${dirty ? '（保存当前选择后才会生效；新范围校验通过前不会执行生成）' : '。请重新选择文件夹并保存后再预览/生成/重建。'}</div>` : ''}
+      ${dirty ? '<div class="banner warn strm-scope-dirty">范围已修改但尚未保存：<b>不会自动生成</b>，也暂时不能预览/生成/重建；请先点「保存设置」。保存后，下次生成会按新范围处理，不再属于新范围的旧 STRM 会被移除。</div>' : ''}
+    `;
+  }
+
+  function syncStrmActionButtons() {
+    if (state.view !== 'playback') return;
+    const st = state.strm || {};
+    const running = st.state === 'running';
+    const d = state.strmScope || {};
+    const blocked = strmActionsBlockReason();
+    const rebuildReason = strmRebuildBlockReason();
+    const previewBtn = $('#strmPreview');
+    if (previewBtn) {
+      previewBtn.disabled = Boolean(blocked) || Boolean(d.previewBusy);
+      previewBtn.textContent = d.previewBusy ? '预览中…' : '预览变更';
+      previewBtn.title = blocked || '按已保存的生成范围预览（不写文件）';
+    }
+    const scanBtn = $('#strmScan');
+    if (scanBtn) {
+      scanBtn.disabled = running || Boolean(blocked) || Boolean(d.scanBusy);
+      scanBtn.title = blocked || (running ? '已有 STRM 任务在运行，请等待完成' : '按已保存的生成范围执行增量生成');
+    }
+    const rebuildBtn = $('#strmRebuild');
+    if (rebuildBtn) {
+      rebuildBtn.disabled = running || Boolean(rebuildReason);
+      rebuildBtn.title = rebuildReason || (running ? '已有 STRM 任务在运行，请等待完成' : '按已保存的生成范围全量重建');
+    }
+    const hint = $('#strmActionHint');
+    if (hint) {
+      const err = String(d.error || '');
+      const warn = rebuildReason && d.dirty && !blocked ? rebuildReason : '';
+      hint.innerHTML = `${err ? `<div class="banner danger strm-action-error">${esc(err)}</div>` : ''}${blocked ? `<div class="banner warn strm-action-warn">${esc(blocked)}</div>` : ''}${!blocked && warn ? `<div class="small muted strm-action-note">${esc(warn)}</div>` : ''}`;
+    }
+  }
+
+  function paintStrmScope() {
+    const scopeBox = $('#strmScopeBox');
+    if (scopeBox) scopeBox.innerHTML = strmScopeHtml();
+    syncStrmActionButtons();
+  }
+
+  function setStrmActionError(msg) {
+    if (!state.strmScope) return;
+    state.strmScope.error = String(msg || '');
+    paintStrmScope();
+  }
+
+  function onStrmScopeModeChange(value) {
+    const d = state.strmScope;
+    if (!d) return;
+    const next = value === 'folders' ? 'folders' : 'all';
+    if (d.scope === next) {
+      paintStrmScope();
+      return;
+    }
+    d.scope = next;
+    d.error = '';
+    d.cids = next === 'folders' ? strmDraftFolders().map((f) => String(f.id)) : [];
+    state.strmScopePreview = null;
+    recomputeStrmDirty();
+    paintStrmScope();
+  }
+
+  function onStrmScopeRemoveCid(id) {
+    const d = state.strmScope;
+    if (!d) return;
+    const key = String(id);
+    d.folders = strmDraftFolders().filter((f) => String(f.id) !== key);
+    d.cids = d.folders.map((f) => String(f.id));
+    d.error = '';
+    state.strmScopePreview = null;
+    recomputeStrmDirty();
+    paintStrmScope();
+  }
+
+  function onStrmScopeClear() {
+    const d = state.strmScope;
+    if (!d) return;
+    d.folders = [];
+    d.cids = [];
+    d.error = '';
+    state.strmScopePreview = null;
+    recomputeStrmDirty();
+    paintStrmScope();
+  }
+
+  // ---------- STRM 预览统计与样例（容错读取 stats / top-level 字段） ----------
+
+  function strmCountValue(v) {
+    if (Array.isArray(v)) return v.length;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  }
+
+  function strmPreviewCounts(plan) {
+    const p = plan && typeof plan === 'object' ? plan : {};
+    const s = p.stats && typeof p.stats === 'object' ? p.stats : {};
+    const pick = (key, alt) => {
+      if (s[key] !== undefined && s[key] !== null) return strmCountValue(s[key]);
+      if (alt && p[alt] !== undefined && p[alt] !== null) return strmCountValue(p[alt]);
+      return 0;
+    };
+    return {
+      create: pick('create', 'created'),
+      update: pick('update', 'updated'),
+      remove: pick('remove', 'removed'),
+      unchanged: pick('unchanged', 'unchanged'),
+      filtered: pick('filtered', 'filtered'),
+    };
+  }
+
+  function strmRelPathOf(item) {
+    if (!item) return '';
+    if (typeof item === 'string') return item;
+    return String(item.relPath || item.oldRelPath || item.path || item.file || '');
+  }
+
+  function strmPreviewItems(plan) {
+    const p = plan || {};
+    if (Array.isArray(p.items) && p.items.length) return p.items;
+    const created = Array.isArray(p.created) ? p.created : [];
+    const updated = Array.isArray(p.updated) ? p.updated : [];
+    const merged = [...created, ...updated];
+    if (merged.length) return merged;
+    if (Array.isArray(p.sample) && p.sample.length) return p.sample;
+    return [];
+  }
+
+  function strmSampleList(list, n = 20) {
+    if (!Array.isArray(list)) return [];
+    return list.slice(0, n).map((it) => strmRelPathOf(it)).filter(Boolean);
+  }
+
+  function strmPreviewSampleHtml(plan, limit = 20) {
+    const p = plan || {};
+    const created = Array.isArray(p.created) ? p.created : [];
+    const createdIds = new Set(created.map((it) => (it && it.id != null ? String(it.id) : '')));
+    return strmPreviewItems(p).slice(0, limit).map((it) => {
+      const rel = strmRelPathOf(it);
+      const isNew = Boolean(it && it.id != null && createdIds.has(String(it.id)));
+      return `<div class="mono small strm-pv-item"><span class="strm-pv-op ${isNew ? 'new' : 'upd'}">${isNew ? '＋' : '~'}</span> ${esc(rel || '(未知路径)')}</div>`;
+    }).join('');
+  }
+
+  /** STRM 页预览结果弹窗。opts: { scope, cids, dirty } */
+  function openStrmPreviewModal(plan, opts = {}) {
+    const c = strmPreviewCounts(plan);
+    const items = strmPreviewItems(plan);
+    const samples = strmPreviewSampleHtml(plan, 20);
+    const removed = strmSampleList(plan.removedSample || plan.removed, 20);
+    const scope = opts.scope || 'all';
+    const cids = Array.isArray(plan.cids) ? plan.cids : (Array.isArray(opts.cids) ? opts.cids : []);
+    const baseWarn = plan.baseUrl === ''
+      ? '<div class="banner warn">还没填「访问地址」，生成的 strm 会缺少播放前缀，播放器可能打不开。</div>'
+      : '';
+    openModal(`
+      <header><h2>预览变更：新建 ${fmtCount(c.create)} · 更新 ${fmtCount(c.update)} · 移除 ${fmtCount(c.remove)}</h2><button class="btn ghost" data-close>✕</button></header>
+      <div class="body strm-pv">
+        <div class="small muted strm-pv-sub">生成范围：${scope === 'folders' ? `指定文件夹（${cids.length} 个）` : '全部已索引视频'} · 预览为只读，不会写入或删除任何文件</div>
+        ${baseWarn}
+        <div class="strm-pv-stats">
+          <div class="strm-pv-stat"><div class="strm-pv-k">预计新增</div><div class="strm-pv-v new">${fmtCount(c.create)}</div></div>
+          <div class="strm-pv-stat"><div class="strm-pv-k">预计更新</div><div class="strm-pv-v upd">${fmtCount(c.update)}</div></div>
+          <div class="strm-pv-stat"><div class="strm-pv-k">预计移除</div><div class="strm-pv-v del">${fmtCount(c.remove)}</div></div>
+          <div class="strm-pv-stat"><div class="strm-pv-k">未变化</div><div class="strm-pv-v">${fmtCount(c.unchanged)}</div></div>
+          <div class="strm-pv-stat"><div class="strm-pv-k">被过滤</div><div class="strm-pv-v">${fmtCount(c.filtered)}</div></div>
+        </div>
+        <div class="strm-pv-notes">
+          <div>· 移除仅包含<strong>已保存生成范围</strong>内已不存在的 STRM；不再属于当前范围的旧 STRM 也会被移除。</div>
+          ${c.filtered > 0 ? `<div class="small muted">· 被过滤规则排除 ${fmtCount(c.filtered)} 个文件。</div>` : ''}
+        </div>
+        ${samples ? `<div class="strm-pv-list"><div class="strm-pv-list-title">新建 / 更新样例（共 ${fmtCount(items.length)} 项${items.length > 20 ? '，最多显示 20 条' : ''}）</div>${samples}</div>` : '<div class="empty strm-pv-empty">没有需要新建或更新的文件</div>'}
+        ${removed.length ? `<details class="strm-pv-details" open><summary>移除样例（${fmtCount(c.remove)} 项）</summary>${removed.map((rel) => `<div class="mono small strm-pv-item del">－ ${esc(rel)}</div>`).join('')}</details>` : ''}
+        <div class="row strm-pv-actions">
+          <button class="btn" data-close>关闭</button>
+          <button class="btn primary" id="strmConfirmScan">确认生成</button>
+        </div>
+      </div>`);
+    const confirmBtn = $('#strmConfirmScan');
+    if (confirmBtn) {
+      confirmBtn.addEventListener('click', () => {
+        if (typeof opts.onConfirm === 'function') { opts.onConfirm(); return; }
+        closeModal(null);
+        startStrm(false, 'incremental');
+      });
+    }
+  }
+
+  // ---------- STRM 文件夹多选弹窗（复用 /api/index/tree 浏览逻辑） ----------
+
+  function openStrmScopePicker() {
+    return new Promise((resolve) => {
+      const d = state.strmScope || { folders: [] };
+      let selected = (Array.isArray(d.folders) ? d.folders : []).map((f) => ({
+        id: String(f.id), name: String(f.name || f.id), path: String(f.path || f.name || f.id),
+      }));
+      let trail = [];
+      let current = '0';
+      let currentName = '全部文件';
+      let currentDirs = [];
+      let loading = false;
+      let loadingMore = false;
+      let dirTotal = 0;
+      let listSeq = 0;
+      let listError = '';
+      let pickError = '';
+      const ROOT_HINT = '根目录（全部文件）不能作为生成范围，请进入子文件夹后再选择。';
+      const box = openModal(`
+        <header><h2>选择生成范围文件夹</h2><button class="btn ghost" data-close>✕</button></header>
+        <div class="body fs-picker">
+          <div class="small muted">选择「指定文件夹」时需要生成 STRM 的目录（含其子文件夹）。可多选，最多 30 个；根目录不能作为范围。选完点「确定」只回填到页面，不会自动保存。</div>
+          <div class="fs-picked" id="fsPicked"></div>
+          <div class="fs-browse">
+            <div class="dirbar fs-dirbar">
+              <button class="btn small" id="fsUp" type="button">← 上一级</button>
+              <span class="dirpath fs-path" id="fsPath">全部文件</span>
+              <button class="btn small primary" id="fsPickCurrent" type="button">选择当前文件夹</button>
+            </div>
+            <div class="small fs-current-hint" id="fsCurrentHint"></div>
+            <div class="dirlist fs-dirlist" id="fsList"><div class="empty">加载中…</div></div>
+          </div>
+          <div class="small fs-hint" id="fsHint"></div>
+        </div>
+        <footer>
+          <span class="small muted fs-count" id="fsCount"></span>
+          <button class="btn" data-close>取消</button>
+          <button class="btn primary" id="fsOk">确定（只回填，不保存）</button>
+        </footer>`);
+      box.classList.add('wide');
+      modalResolve = resolve;
+
+      const modalAlive = () => Boolean(box.querySelector('#fsList'));
+      const trailNames = () => trail.filter((t) => t.id !== '0' && t.name !== '全部文件').map((t) => t.name);
+      const relPathOfCurrent = () => {
+        const parts = trailNames();
+        if (currentName && currentName !== '全部文件') parts.push(currentName);
+        return parts.join('/');
+      };
+      const joinRel = (base, name) => (base ? `${base}/${name}` : name);
+      const displayPath = () => {
+        const parts = trail.map((t) => t.name);
+        if (currentName !== '全部文件' || !parts.length) parts.push(currentName);
+        return parts.join(' / ');
+      };
+      const byId = (id) => selected.find((s) => s.id === String(id));
+      const sortSelected = () => { selected.sort((a, b) => String(a.path || a.name).localeCompare(String(b.path || b.name), 'zh-CN')); };
+      const addPicked = (folder) => {
+        if (!folder || folder.id === '0') { pickError = ROOT_HINT; return; }
+        const path = String(folder.path || folder.name || folder.id);
+        if (byId(folder.id)) {
+          selected = selected.filter((s) => s.id !== String(folder.id));
+          pickError = '';
+          return;
+        }
+        const ancestor = selected.find((s) => s.path && path.startsWith(`${s.path}/`));
+        if (ancestor) {
+          pickError = `上级「${ancestor.path || ancestor.name}」已在已选列表中，子文件夹会自动合并为上级，无需重复选择。`;
+          return;
+        }
+        const descendants = selected.filter((s) => s.path && s.path.startsWith(`${path}/`));
+        if (selected.length - descendants.length >= 30) {
+          pickError = '最多只能选择 30 个文件夹，请先移除部分已选文件夹。';
+          return;
+        }
+        selected = selected.filter((s) => !descendants.includes(s));
+        selected.push({ id: String(folder.id), name: String(folder.name || folder.id), path });
+        sortSelected();
+        pickError = descendants.length ? `已选择上级文件夹，自动移除了其下的 ${descendants.length} 个子文件夹（父子重叠合并为上级）。` : '';
+      };
+      const renderList = () => {
+        const el = box.querySelector('#fsList');
+        if (!el) return;
+        if (loading) { el.innerHTML = '<div class="empty">正在读取目录…</div>'; return; }
+        if (listError) { el.innerHTML = `<div class="empty">读取目录失败：${esc(listError)} <button class="btn small" type="button" data-fs-retry>重试</button></div>`; return; }
+        if (!currentDirs.length) { el.innerHTML = '<div class="empty">这个目录下没有子文件夹。可以点「上一级」返回，或选择当前文件夹。</div>'; return; }
+        const more = currentDirs.length < dirTotal
+          ? `<div class="fs-more-row"><button type="button" class="btn small" data-fs-more ${loadingMore ? 'disabled' : ''}>${loadingMore ? '加载中…' : `加载更多（已显示 ${currentDirs.length} / ${dirTotal}）`}</button></div>`
+          : '';
+        el.innerHTML = currentDirs.map((dir) => `<div class="fs-row"><button type="button" class="fs-enter" data-fs-enter="${esc(dir.id)}"><span class="fs-ico">📁</span><span class="label">${esc(dir.name)}</span><span class="fs-arrow">›</span></button><button type="button" class="btn small ghost fs-row-pick" data-fs-pick="${esc(dir.id)}" title="选择这个子文件夹（不进入）">选择</button></div>`).join('') + more;
+      };
+      const paint = () => {
+        if (!modalAlive()) return;
+        const pickedEl = box.querySelector('#fsPicked');
+        if (pickedEl) {
+          pickedEl.innerHTML = selected.length
+            ? selected.map((f) => `<span class="strm-chip fs-chip" title="${esc(f.path || f.name)}"><span class="strm-chip-ico">📁</span><span class="strm-chip-name">${esc(f.path || f.name)}</span><button type="button" class="strm-chip-x" data-fs-unpick="${esc(f.id)}" title="移除">✕</button></span>`).join('')
+            : '<span class="small muted">还没有选择文件夹</span>';
+        }
+        const pathEl = box.querySelector('#fsPath');
+        if (pathEl) pathEl.textContent = displayPath();
+        const upBtn = box.querySelector('#fsUp');
+        if (upBtn) upBtn.disabled = trail.length === 0;
+        const atRoot = current === '0';
+        const currentPicked = Boolean(byId(current));
+        const pickBtn = box.querySelector('#fsPickCurrent');
+        if (pickBtn) {
+          pickBtn.disabled = atRoot;
+          pickBtn.textContent = atRoot ? '选择当前文件夹' : (currentPicked ? '取消选择当前文件夹' : '选择当前文件夹');
+          pickBtn.title = atRoot ? ROOT_HINT : '选择当前目录（包含其子文件夹）';
+        }
+        const curHint = box.querySelector('#fsCurrentHint');
+        if (curHint) curHint.textContent = atRoot ? ROOT_HINT : `当前文件夹：${relPathOfCurrent()}（含其所有子文件夹）`;
+        const hintEl = box.querySelector('#fsHint');
+        if (hintEl) {
+          hintEl.textContent = pickError || `可多选，已选 ${selected.length}/30 个文件夹；父子文件夹同时选择时会自动合并为上级（保留父级）；选完点「确定」只回填，不会自动保存。`;
+          hintEl.classList.toggle('warn', Boolean(pickError));
+        }
+        const countEl = box.querySelector('#fsCount');
+        if (countEl) countEl.textContent = selected.length ? `已选 ${selected.length} 个文件夹` : '';
+      };
+      const load = async (cid) => {
+        const target = String(cid || '0');
+        current = target;
+        const seq = ++listSeq;
+        loading = true; loadingMore = false; listError = ''; currentDirs = []; dirTotal = 0;
+        renderList(); paint();
+        try {
+          const page = await api(`/api/index/tree?cid=${encodeURIComponent(target)}&limit=500`);
+          if (!modalAlive() || seq !== listSeq || current !== target) return;
+          currentDirs = (Array.isArray(page.files) ? page.files : [])
+            .filter((f) => f && f.isDir && f.id != null)
+            .map((f) => ({ id: String(f.id), name: String(f.name || f.id) }));
+          dirTotal = Math.max(currentDirs.length, Number(page.total) || 0);
+          loading = false;
+          renderList(); paint();
+        } catch (err) {
+          if (!modalAlive() || seq !== listSeq || current !== target) return;
+          loading = false;
+          listError = uiErrorText(err, '读取目录失败，请稍后重试');
+          renderList(); paint();
+        }
+      };
+      const loadMore = async () => {
+        if (loading || loadingMore || currentDirs.length >= dirTotal) return;
+        const target = current;
+        const seq = listSeq;
+        loadingMore = true;
+        pickError = '';
+        renderList(); paint();
+        try {
+          const page = await api(`/api/index/tree?cid=${encodeURIComponent(target)}&offset=${currentDirs.length}&limit=500`);
+          if (!modalAlive() || seq !== listSeq || current !== target) return;
+          const seen = new Set(currentDirs.map((dir) => dir.id));
+          for (const f of (Array.isArray(page.files) ? page.files : [])) {
+            if (!f || !f.isDir || f.id == null) continue;
+            const id = String(f.id);
+            if (seen.has(id)) continue;
+            seen.add(id);
+            currentDirs.push({ id, name: String(f.name || f.id) });
+          }
+          dirTotal = Math.max(currentDirs.length, Number(page.total) || 0);
+          loadingMore = false;
+          renderList(); paint();
+        } catch (err) {
+          if (!modalAlive() || seq !== listSeq || current !== target) return;
+          loadingMore = false;
+          pickError = `加载更多失败：${uiErrorText(err, '请稍后重试')}`;
+          renderList(); paint();
+        }
+      };
+      box.addEventListener('click', (e) => {
+        const t = e.target && typeof e.target.closest === 'function' ? e.target : null;
+        if (!t || !modalAlive()) return;
+        if (t.closest('#fsUp')) {
+          if (!trail.length) return;
+          const parent = trail.pop();
+          currentName = parent.name;
+          pickError = '';
+          load(parent.id);
+          return;
+        }
+        if (t.closest('#fsPickCurrent')) {
+          if (current === '0') { pickError = ROOT_HINT; paint(); return; }
+          addPicked({ id: current, name: currentName, path: relPathOfCurrent() });
+          paint();
+          return;
+        }
+        if (t.closest('#fsOk')) {
+          closeModal({ folders: selected.map((f) => ({ id: f.id, name: f.name, path: f.path })) });
+          return;
+        }
+        if (t.closest('[data-fs-retry]')) { load(current); return; }
+        if (t.closest('[data-fs-more]')) { loadMore(); return; }
+        const unpick = t.closest('[data-fs-unpick]');
+        if (unpick) {
+          selected = selected.filter((s) => s.id !== String(unpick.dataset.fsUnpick));
+          pickError = '';
+          paint();
+          return;
+        }
+        const enter = t.closest('[data-fs-enter]');
+        if (enter) {
+          const dir = currentDirs.find((x) => x.id === String(enter.dataset.fsEnter));
+          if (!dir) return;
+          trail.push({ id: current, name: currentName });
+          currentName = dir.name;
+          pickError = '';
+          load(dir.id);
+          return;
+        }
+        const pickDir = t.closest('[data-fs-pick]');
+        if (pickDir) {
+          const dir = currentDirs.find((x) => x.id === String(pickDir.dataset.fsPick));
+          if (!dir) return;
+          addPicked({ id: dir.id, name: dir.name, path: joinRel(relPathOfCurrent(), dir.name) });
+          paint();
+        }
+      });
+      load('0');
+    });
+  }
+
+  async function pickStrmScopeFolders() {
+    const result = await openStrmScopePicker();
+    if (!result || state.view !== 'playback') return;
+    const d = state.strmScope;
+    if (!d) return;
+    const folders = (Array.isArray(result.folders) ? result.folders : []).map((f) => ({
+      id: String(f.id), name: String(f.name || f.id), path: String(f.path || f.name || f.id),
+    })).slice(0, 30);
+    if (!folders.length && d.scope !== 'folders') return;
+    d.scope = 'folders';
+    d.folders = folders;
+    d.cids = folders.map((f) => f.id);
+    d.error = '';
+    state.strmScopePreview = null;
+    recomputeStrmDirty();
+    paintStrmScope();
+    if (folders.length) toast(`已选择 ${folders.length} 个文件夹（范围尚未保存，点「保存设置」后生效）`, 'ok');
+    else toast('已清空文件夹选择；请至少选择一个文件夹后再保存或生成', 'info');
+  }
+
+  // ---------- 回收站 / STRM 范围的事件委托 ----------
+
+  function toggleRecycleSelectAll(force) {
+    const rb = state.recycle;
+    if (rb.busy || rb.loading || rb.loadingMore) return;
+    const all = filteredRecycleItems();
+    const allSelected = all.length > 0 && all.every((it) => rb.selected.has(recycleItemId(it)));
+    const check = typeof force === 'boolean' ? force : !allSelected;
+    for (const it of all) {
+      if (check) rb.selected.add(recycleItemId(it));
+      else rb.selected.delete(recycleItemId(it));
+    }
+    syncRecycleRowChecks();
+    paintRecycleSelection();
+  }
+
+  function syncRecycleRowChecks() {
+    const rb = state.recycle;
+    $$('#rbListWrap tr[data-rb-id]').forEach((tr) => {
+      const id = tr.dataset.rbId;
+      const on = rb.selected.has(id);
+      tr.classList.toggle('selected', on);
+      const box = $('[data-rb-select]', tr);
+      if (box) box.checked = on;
+    });
+  }
+
+  function onRecycleReturn() {
+    if (document.hidden || !state.loggedIn) return;
+    if (rbKeyCtx) { reloadKeySecurityInModal(); return; }
+    if (state.view === 'recycle') loadRecycleSecurity({ force: true });
+  }
+
+  function bindRecycleStrmEvents() {
+    if (state.recycleBound) return;
+    state.recycleBound = true;
+    document.addEventListener('click', (e) => {
+      const el = e.target && typeof e.target.closest === 'function' ? e.target : null;
+      if (!el) return;
+      if (el.closest('#overviewRetry')) { loadOverview(); return; }
+      // 弹窗里的 data-go（#content 上的委托只覆盖页面内容；弹窗位于 #modalBox）
+      const mgo = el.closest('#modalBox [data-go]');
+      if (mgo) {
+        e.preventDefault();
+        const view = mgo.dataset.go;
+        closeModal(null);
+        gotoView(view);
+        return;
+      }
+      // ---- 回收站 ----
+      if (el.closest('#rbRefresh')) { refreshRecycle(); return; }
+      if (el.closest('#rbSecurityRetry')) { loadRecycleSecurity({ force: true }); return; }
+      if (el.closest('#rbSelectAll')) { toggleRecycleSelectAll(); return; }
+      if (el.closest('#rbClearSel')) {
+        state.recycle.selected.clear();
+        syncRecycleRowChecks();
+        paintRecycleSelection();
+        return;
+      }
+      if (el.closest('#rbRestoreSel')) { restoreRecycleItems(selectedRecycleItems()); return; }
+      if (el.closest('#rbCleanSel')) {
+        const sel = selectedRecycleItems();
+        if (!sel.length) { toast('请先选择要彻底删除的条目', 'error'); return; }
+        openRecycleKeyModal({ kind: 'clean', targets: sel });
+        return;
+      }
+      if (el.closest('#rbEmptyBtn')) { openRecycleKeyModal({ kind: 'empty' }); return; }
+      if (el.closest('#rbRetry')) { loadRecycle({ mode: 'reset' }); return; }
+      if (el.closest('#rbRelogin')) { showLogin(); return; }
+      if (el.closest('#rbRefreshAgain')) { refreshRecycle(); return; }
+      if (el.closest('#rbMore')) { loadRecycle({ mode: 'more' }); return; }
+      if (el.closest('#rbMoreAll')) { loadRecycle({ mode: 'all' }); return; }
+      if (el.closest('#rbMoreRetry')) { loadRecycle({ mode: state.recycle.lastMoreMode === 'all' ? 'all' : 'more' }); return; }
+      if (el.closest('#rbClearFilter')) {
+        state.recycle.query = '';
+        state.recycle.type = 'all';
+        const q = $('#rbSearch');
+        if (q) q.value = '';
+        const ty = $('#rbType');
+        if (ty) ty.value = 'all';
+        paintRecycleList();
+        return;
+      }
+      const inlineRestore = el.closest('[data-rb-restore]');
+      if (inlineRestore) {
+        const id = String(inlineRestore.dataset.rbRestore || '');
+        const it = state.recycle.items.find((x) => recycleItemId(x) === id);
+        if (it) restoreRecycleItems([it], { inline: true });
+        return;
+      }
+      const inlineClean = el.closest('[data-rb-clean]');
+      if (inlineClean) {
+        const id = String(inlineClean.dataset.rbClean || '');
+        const it = state.recycle.items.find((x) => recycleItemId(x) === id);
+        if (it) openRecycleKeyModal({ kind: 'clean', targets: [it] });
+        return;
+      }
+      // ---- 密钥弹窗 ----
+      if (el.closest('#rbKeySubmit')) { submitRecycleKey(); return; }
+      if (el.closest('#rbKeyReload')) { reloadKeySecurityInModal(); return; }
+      if (el.closest('#rbKeyRelogin')) { closeModal(null); showLogin(); return; }
+      // ---- STRM 范围 ----
+      if (el.closest('#strmScopePick')) { pickStrmScopeFolders(); return; }
+      if (el.closest('[data-strm-clear]')) { onStrmScopeClear(); return; }
+      const removeChip = el.closest('[data-strm-remove]');
+      if (removeChip) { onStrmScopeRemoveCid(removeChip.dataset.strmRemove); return; }
+    });
+    document.addEventListener('change', (e) => {
+      const t = e.target;
+      if (!t || !t.matches) return;
+      if (t.id === 'rbType') {
+        state.recycle.type = ['all', 'file', 'folder'].includes(t.value) ? t.value : 'all';
+        pruneRecycleSelection();
+        paintRecycleList();
+        return;
+      }
+      if (t.matches('[data-rb-select]')) {
+        const tr = t.closest('tr[data-rb-id]');
+        if (!tr) return;
+        const id = tr.dataset.rbId;
+        if (t.checked) state.recycle.selected.add(id);
+        else state.recycle.selected.delete(id);
+        tr.classList.toggle('selected', t.checked);
+        paintRecycleSelection();
+        return;
+      }
+      if (t.id === 'rbHeadCheck') { toggleRecycleSelectAll(t.checked); return; }
+      if (t.name === 'strmScopeMode') { onStrmScopeModeChange(t.value); return; }
+    });
+    document.addEventListener('input', (e) => {
+      const t = e.target;
+      if (!t || !t.id) return;
+      if (t.id === 'rbSearch') {
+        state.recycle.query = String(t.value || '');
+        pruneRecycleSelection();
+        paintRecycleList();
+        return;
+      }
+      if (t.id === 'rbKeyPass') {
+        const digits = String(t.value || '').replace(/\D+/g, '').slice(0, 6);
+        if (digits !== t.value) t.value = digits;
+        const errBox = $('#rbKeyError');
+        if (errBox && !errBox.hidden) setKeyError('');
+        paintKeySubmit();
+        return;
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const t = e.target;
+      if (t && t.id === 'rbKeyPass') {
+        e.preventDefault();
+        const btn = $('#rbKeySubmit');
+        if (btn && !btn.disabled) submitRecycleKey();
+      }
+    });
+    // 从 115 设置/重置安全密钥页面切回本页（或弹窗开着）时重新获取状态。
+    window.addEventListener('focus', onRecycleReturn);
+    document.addEventListener('visibilitychange', onRecycleReturn);
+  }
+
   function render() {
     renderCrumbs();
     renderToolbar();
@@ -7715,6 +9662,7 @@ function fmtSize(bytes) {
     else if (state.view === 'downloads') renderDownloads();
     else if (state.view === 'share') renderShare();
     else if (state.view === 'junk') renderJunk();
+    else if (state.view === 'recycle') renderRecycle();
     else if (state.view === 'playback') renderPlayback();
     else if (state.view === 'play302') renderPlay302();
     else if (state.view === 'sync') renderSync();
@@ -8080,6 +10028,7 @@ function fmtSize(bytes) {
     if (state.shellBound) return; // 重新登录会再次 boot()，这里必须幂等
     state.shellBound = true;
     bindOrganizeEvents();
+    bindRecycleStrmEvents();
 
 
     $('#nav').addEventListener('click', (e) => {

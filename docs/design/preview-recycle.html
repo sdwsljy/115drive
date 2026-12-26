@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>回收站 · 方案预览</title>
+  <link rel="stylesheet" href="../../web/style.css" />
+  <link rel="stylesheet" href="preview.css" />
+  <style>
+    body { overflow: hidden; }
+    .content { padding: 0 18px 16px; }
+    .rb-head { padding: 12px 0 8px; display: flex; align-items: flex-start; gap: 14px; }
+    .rb-head h2 { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: .2px; }
+    .rb-head p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; max-width: 900px; }
+    .rb-head .actions { margin-left: auto; display: flex; gap: 8px; flex-shrink: 0; }
+    .btn.danger-outline { color: #b42318; border-color: #f1c7c7; background: #fff; }
+    .btn.danger-outline:hover { background: #fff5f5; }
+    .rb-tip {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 9px 12px; margin-bottom: 12px; border: 1px solid #cfe0ff; border-radius: 9px;
+      background: #f2f7ff; color: #1f4fb8; font-size: 12px;
+    }
+    .rb-tip .sec { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .rb-tip .sec a { color: #1f4fb8; text-decoration: none; border-bottom: 1px dashed #9db9ff; }
+    .rb-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .rb-stat { padding: 11px 13px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+    .rb-stat .k { font-size: 12px; color: var(--muted); }
+    .rb-stat .v { font-size: 22px; font-weight: 650; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+    .rb-stat .s { font-size: 11px; color: var(--muted); }
+    .rb-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    .rb-search { width: 240px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: 12px; }
+    .rb-seg { display: inline-flex; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: #f6f8fb; }
+    .rb-seg button { border: 0; background: transparent; color: #58637a; font-size: 11px; padding: 5px 9px; border-radius: 6px; cursor: default; }
+    .rb-seg button.on { background: #fff; color: var(--primary); box-shadow: 0 1px 2px rgba(20, 40, 80, .08); font-weight: 600; }
+    .rb-toolbar .spacer { flex: 1; }
+    .rb-sel { color: var(--muted); font-size: 12px; }
+    .rb-sel b { color: var(--text); }
+    .rb-table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    .rb-table th { background: #f8fafc; color: var(--muted); font-size: 11px; font-weight: 500; text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+    .rb-table td { padding: 9px 10px; border-bottom: 1px solid #eef0f4; font-size: 12px; vertical-align: middle; }
+    .rb-table tr:last-child td { border-bottom: 0; }
+    .rb-table tr.selected td { background: #f4f8ff; }
+    .rb-table .chk { width: 30px; text-align: center; }
+    .rb-table .nm { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .rb-ico { width: 26px; height: 26px; flex: 0 0 26px; border-radius: 7px; display: grid; place-items: center; font-size: 13px; background: #eef4ff; color: #1f4fb8; }
+    .rb-ico.folder { background: #fff6e5; color: #a15c00; }
+    .rb-nm { min-width: 0; }
+    .rb-nm b { display: block; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 310px; }
+    .rb-sub { display: block; margin-top: 2px; font-size: 10.5px; color: var(--muted); }
+    .rb-table td.size { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .rb-table td.path { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #58637a; }
+    .rb-table td.time { white-space: nowrap; color: #4a5565; }
+    .rb-table td.ops { text-align: right; white-space: nowrap; }
+    .rb-link { border: 0; background: transparent; color: var(--primary); font-size: 12px; cursor: default; padding: 2px 5px; }
+    .rb-link.danger { color: #b42318; }
+    .rb-link[disabled] { color: #aab2bf; }
+    .rb-foot { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 11.5px; }
+    .rb-foot .spacer { flex: 1; }
+    .rb-foot .btn { padding: 6px 10px; }
+    .rb-preview { margin-top: 10px; padding: 7px 10px; border: 1px dashed #d6dde8; border-radius: 8px; font-size: 11px; color: #58637a; display: flex; align-items: center; gap: 8px; }
+    .rb-preview .dot { width: 6px; height: 6px; border-radius: 50%; background: #2f6fed; flex: 0 0 6px; }
+    .rb-preview b { color: #1f4fb8; font-weight: 600; }
+    .note-foot { margin-top: 10px; color: #8a94a6; font-size: 10.5px; text-align: right; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">115</div>
+      <div>
+        <div class="brand-title">115 网盘助手</div>
+        <div class="brand-sub">林小满</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button><span class="ico">🏠</span>首页</button>
+      <button><span class="ico">📁</span>我的文件</button>
+      <button><span class="ico">⬇️</span>离线下载</button>
+      <button><span class="ico">💾</span>下载任务 <span class="badge">3</span></button>
+      <button><span class="ico">🎬</span>STRM 媒体库</button>
+      <button><span class="ico">▶️</span>302 播放</button>
+      <button><span class="ico">🎞️</span>影视整理</button>
+      <button><span class="ico">🔗</span>分享链接</button>
+      <button><span class="ico">🧹</span>垃圾清理</button>
+      <button class="active"><span class="ico">🗑️</span>回收站</button>
+      <button><span class="ico">🔄</span>目录同步</button>
+      <button><span class="ico">⚙️</span>设置</button>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div class="crumbs"><button>回收站</button></div>
+      <div class="spacer"></div>
+      <div class="search"><input type="search" placeholder="搜索文件…" /><button class="btn">搜索</button></div>
+      <button class="btn ghost">⟳</button>
+    </div>
+
+    <div class="content">
+      <div class="rb-head">
+        <div>
+          <h2>回收站</h2>
+          <p>115 网盘回收站：还原误删文件，或彻底删除 / 清空。115 通常保留约 30 天，到期后自动清除，实际以 115 为准。</p>
+        </div>
+        <div class="actions">
+          <button class="btn ghost">⟳ 刷新</button>
+          <button class="btn danger-outline">清空回收站</button>
+        </div>
+      </div>
+
+      <div class="rb-tip">
+        <span>ⓘ 还原不需要安全密钥；彻底删除 / 清空需要 115 安全密钥，密钥只在本次操作中提交，不会保存。</span>
+        <span class="sec">
+          <span class="tag ok">安全密钥 · 已设置</span>
+          <a href="https://115.com/?nav=safe&amp;child=user&amp;mode=my_set&amp;type=superpwd" target="_blank" rel="noreferrer">去 115 安全设置 ↗</a>
+        </span>
+      </div>
+
+      <div class="rb-stats">
+        <div class="rb-stat">
+          <div class="k">回收站条目</div>
+          <div class="v">37</div>
+          <div class="s">已加载 24 / 共 37</div>
+        </div>
+        <div class="rb-stat">
+          <div class="k">文件 / 文件夹</div>
+          <div class="v">21 <span style="font-size:13px;font-weight:500;color:var(--muted)">文件 ·</span> 3 <span style="font-size:13px;font-weight:500;color:var(--muted)">文件夹</span></div>
+          <div class="s">仅统计已加载条目</div>
+        </div>
+        <div class="rb-stat">
+          <div class="k">已加载占用</div>
+          <div class="v">46.8 GB</div>
+          <div class="s">文件夹不返回大小，未计入</div>
+        </div>
+        <div class="rb-stat">
+          <div class="k">最早保留至</div>
+          <div class="v">01-24</div>
+          <div class="s">按删除时间 + 30 天估算</div>
+        </div>
+      </div>
+
+      <div class="rb-toolbar">
+        <input class="rb-search" type="search" placeholder="搜索已加载条目…" />
+        <div class="rb-seg">
+          <button class="on">全部</button>
+          <button>文件</button>
+          <button>文件夹</button>
+        </div>
+        <button class="btn ghost" style="padding:6px 9px">全选已加载</button>
+        <div class="spacer"></div>
+        <span class="rb-sel">已选 <b>2</b> 项 · <b>18.6 GB</b></span>
+        <button class="btn" style="padding:6px 10px">还原选中（2）</button>
+        <button class="btn danger-outline" style="padding:6px 10px">彻底删除选中（2）</button>
+      </div>
+
+      <table class="rb-table">
+        <thead>
+          <tr>
+            <th class="chk"><input type="checkbox" /></th>
+            <th>名称</th>
+            <th>大小</th>
+            <th>删除时间</th>
+            <th>原目录</th>
+            <th>预计保留至</th>
+            <th>状态</th>
+            <th style="text-align:right">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="selected">
+            <td class="chk"><input type="checkbox" checked /></td>
+            <td>
+              <div class="nm">
+                <span class="rb-ico folder">📁</span>
+                <span class="rb-nm"><b title="旧版电影合集">旧版电影合集</b><span class="rb-sub">文件夹</span></span>
+              </div>
+            </td>
+            <td class="size">—</td>
+            <td class="time">12-26 14:20</td>
+            <td class="path" title="/电影/动作">/电影/动作</td>
+            <td class="time">01-25</td>
+            <td><span class="tag ok">正常</span></td>
+            <td class="ops"><button class="rb-link">还原</button><button class="rb-link danger">彻底删除</button></td>
+          </tr>
+          <tr class="selected">
+            <td class="chk"><input type="checkbox" checked /></td>
+            <td>
+              <div class="nm">
+                <span class="rb-ico">🎬</span>
+                <span class="rb-nm"><b title="流浪地球.2019.2160p.mkv">流浪地球.2019.2160p.mkv</b><span class="rb-sub">文件 · 来自 /电影/科幻</span></span>
+              </div>
+            </td>
+            <td class="size">18.6 GB</td>
+            <td class="time">12-26 13:52</td>
+            <td class="path" title="/电影/科幻">/电影/科幻</td>
+            <td class="time">01-25</td>
+            <td><span class="tag ok">正常</span></td>
+            <td class="ops"><button class="rb-link">还原</button><button class="rb-link danger">彻底删除</button></td>
+          </tr>
+          <tr>
+            <td class="chk"><input type="checkbox" /></td>
+            <td>
+              <div class="nm">
+                <span class="rb-ico">🎬</span>
+                <span class="rb-nm"><b title="三体.S01E01.2160p.mkv">三体.S01E01.2160p.mkv</b><span class="rb-sub">文件 · 来自 /电视剧/三体/Season 01</span></span>
+              </div>
+            </td>
+            <td class="size">6.8 GB</td>
+            <td class="time">12-26 11:30</td>
+            <td class="path" title="/电视剧/三体/Season 01">/电视剧/三体/Season 01</td>
+            <td class="time">01-25</td>
+            <td><span class="tag ok">正常</span></td>
+            <td class="ops"><button class="rb-link">还原</button><button class="rb-link danger">彻底删除</button></td>
+          </tr>
+          <tr>
+            <td class="chk"><input type="checkbox" /></td>
+            <td>
+              <div class="nm">
+                <span class="rb-ico">🎬</span>
+                <span class="rb-nm"><b title="sample.mkv">sample.mkv</b><span class="rb-sub">文件 · 来自 /电视剧/三体/Season 01</span></span>
+              </div>
+            </td>
+            <td class="size">12.4 MB</td>
+            <td class="time">12-25 22:10</td>
+            <td class="path" title="/电视剧/三体/Season 01">/电视剧/三体/Season 01</td>
+            <td class="time">01-24</td>
+            <td><span class="tag ok">正常</span></td>
+            <td class="ops"><button class="rb-link">还原</button><button class="rb-link danger">彻底删除</button></td>
+          </tr>
+          <tr>
+            <td class="chk"><input type="checkbox" disabled /></td>
+            <td>
+              <div class="nm">
+                <span class="rb-ico folder">📁</span>
+                <span class="rb-nm"><b title="进击的巨人">进击的巨人</b><span class="rb-sub">文件夹</span></span>
+              </div>
+            </td>
+            <td class="size">—</td>
+            <td class="time">12-25 20:04</td>
+            <td class="path" title="/电视剧/日番">/电视剧/日番</td>
+            <td class="time">01-24</td>
+            <td><span class="tag warn">还原中…</span></td>
+            <td class="ops"><button class="rb-link" disabled>还原</button><button class="rb-link danger" disabled>彻底删除</button></td>
+          </tr>
+          <tr>
+            <td class="chk"><input type="checkbox" /></td>
+            <td>
+              <div class="nm">
+                <span class="rb-ico">🎬</span>
+                <span class="rb-nm"><b title="预告片.mp4">预告片.mp4</b><span class="rb-sub">文件 · 来自 /电影/预告</span></span>
+              </div>
+            </td>
+            <td class="size">88.2 MB</td>
+            <td class="time">12-24 18:41</td>
+            <td class="path" title="/电影/预告">/电影/预告</td>
+            <td class="time">01-23</td>
+            <td><span class="tag ok">正常</span></td>
+            <td class="ops"><button class="rb-link">还原</button><button class="rb-link danger">彻底删除</button></td>
+          </tr>
+          <tr>
+            <td class="chk"><input type="checkbox" /></td>
+            <td>
+              <div class="nm">
+                <span class="rb-ico">📄</span>
+                <span class="rb-nm"><b title="新建文本文档.txt">新建文本文档.txt</b><span class="rb-sub">文件 · 来自 /备份</span></span>
+              </div>
+            </td>
+            <td class="size">1.2 KB</td>
+            <td class="time">12-23 09:12</td>
+            <td class="path" title="/备份">/备份</td>
+            <td class="time">01-22</td>
+            <td><span class="tag ok">正常</span></td>
+            <td class="ops"><button class="rb-link">还原</button><button class="rb-link danger">彻底删除</button></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="rb-foot">
+        <span>已加载 24 / 37 条 · 仅搜索/筛选已加载条目</span>
+        <span class="spacer"></span>
+        <button class="btn ghost">加载更多（+50）</button>
+        <button class="btn ghost">加载全部（最多 2000）</button>
+      </div>
+
+      <div class="rb-preview">
+        <span class="dot"></span>
+        <span>还原后自动刷新原目录索引；彻底删除 / 清空需要安全密钥，只随本次请求提交给 115，不保存。</span>
+      </div>
+
+      <div class="note-foot">方案预览 · 交互与最终样式以开发实现为准 · 目标版本 2.5.0</div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

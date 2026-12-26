@@ -144,6 +144,29 @@ const junkResult = {
   candidates: junkCandidates,
 };
 
+const recycleItems = [
+  { id: 'r1', name: '旧版电影合集', type: 'folder', size: 0, deletedAt: now / 1000 - 24 * 3600, cid: 'f1', parentName: '电影/动作', status: 'normal' },
+  { id: 'r2', name: '流浪地球.2019.2160p.mkv', type: 'file', size: 18.6 * GB, deletedAt: now / 1000 - 26 * 3600, cid: 'f1', parentName: '电影/科幻', status: 'normal' },
+  { id: 'r3', name: '三体.S01E01.2160p.mkv', type: 'file', size: 6.8 * GB, deletedAt: now / 1000 - 29 * 3600, cid: 'f2', parentName: '电视剧/三体/Season 01', status: 'normal' },
+  { id: 'r4', name: 'sample.mkv', type: 'file', size: 12.4 * 1024 * 1024, deletedAt: now / 1000 - 2 * 3600, cid: 'f2', parentName: '电视剧/三体/Season 01', status: 'normal' },
+  { id: 'r5', name: '进击的巨人', type: 'folder', size: 0, deletedAt: now / 1000 - 3 * 3600, cid: 'f2', parentName: '电视剧/日番', status: 'restoring' },
+  { id: 'r6', name: '预告片.mp4', type: 'file', size: 88.2 * 1024 * 1024, deletedAt: now / 1000 - 4 * 3600, cid: 'f1', parentName: '电影/预告', status: 'normal' },
+  { id: 'r7', name: '新建文本文档.txt', type: 'file', size: 1.2 * 1024, deletedAt: now / 1000 - 5 * 3600, cid: 'f1', parentName: '备份', status: 'normal' },
+].map((it) => ({ ...it, expireAt: it.deletedAt + 30 * 24 * 3600 }));
+
+function recycleList(url) {
+  const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+  const limit = Math.max(1, Math.min(115, Number(url.searchParams.get('limit')) || 115));
+  const items = recycleItems.slice(offset, offset + limit);
+  return {
+    items,
+    total: recycleItems.length,
+    offset,
+    limit,
+    hasMore: offset + items.length < recycleItems.length,
+  };
+}
+
 function strmPayload() {
   return {
     settings: {
@@ -152,7 +175,14 @@ function strmPayload() {
       enabled: true, intervalMinutes: 30, fullIntervalHours: 24, hasSecret: true,
       port: 8099, migrationRequired: false,
       probeEnabled: true, probeTimeoutMs: 4000, linkCacheSeconds: 120, allowServerUaFallback: true,
+      scope: 'folders', cids: ['f1', 'f2'],
     },
+    scope: 'folders',
+    cids: ['f1', 'f2'],
+    folders: [
+      { cid: 'f1', name: '电影', path: '电影' },
+      { cid: 'f2', name: '剧集', path: '剧集' },
+    ],
     state: 'idle',
     total: 1286,
     lastRunAt: now - 22 * 60 * 1000,
@@ -594,6 +624,19 @@ function api(url) {
   }
   if (p === '/api/sync') return { tasks: syncTasks, dirs: ['/vol1/1000/影视', '/vol1/1000/照片', '/vol1/1000/文档'] };
   if (p === '/api/strm') return strmPayload();
+  if (p === '/api/recycle/security') {
+    return {
+      state: 'ready',
+      rbPass: 1,
+      isNew: false,
+      isSet: true,
+      links: {
+        setup: 'https://115.com/?nav=safe&child=user&mode=my_set&type=superpwd',
+        reset: 'https://115.com/?nav=safe&mode=my_set&open=forgot_superpwd',
+      },
+    };
+  }
+  if (p === '/api/recycle/list') return recycleList(url);
   if (p === '/api/media-proxy/settings') return mediaProxyPayload();
   if (p === '/api/offline') {
     return { tasks: offlineTasks, total: 18, quotaTotal: 50, quota: 37 };
