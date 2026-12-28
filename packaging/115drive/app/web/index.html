@@ -4,7 +4,11 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>115 网盘助手 · 飞牛</title>
+  <script>
+    try { document.documentElement.dataset.theme = localStorage.getItem('drive_theme') === 'dark' ? 'dark' : 'light'; } catch (e) {}
+  </script>
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="aurora.css" />
   <link rel="icon" href="favicon.svg" type="image/svg+xml" />
 </head>
 <body>
@@ -14,25 +18,41 @@
         <div class="brand-logo">115</div>
         <div>
           <div class="brand-title">115 网盘助手</div>
-          <div class="brand-sub" id="userLabel">未登录</div>
+          <div class="brand-sub">FNOS DRIVE SUITE</div>
         </div>
       </div>
 
       <nav class="nav" id="nav">
-        <button data-view="home" class="active"><span class="ico">🏠</span>首页</button>
-        <button data-view="files"><span class="ico">📁</span>我的文件</button>
-        <button data-view="offline"><span class="ico">⬇️</span>离线下载</button>
-        <button data-view="downloads"><span class="ico">💾</span>下载任务 <span class="badge" id="dlBadge" hidden></span></button>
-        <button data-view="playback"><span class="ico">🎬</span>STRM 媒体库</button>
-        <button data-view="play302"><span class="ico">▶️</span>302 播放</button>
-        <button data-view="organize"><span class="ico">🎞️</span>影视整理</button>
-        <button data-view="share"><span class="ico">🔗</span>分享链接</button>
-<button data-view="junk"><span class="ico">🧹</span>垃圾清理</button>
-<button data-view="recycle"><span class="ico">🗑️</span>回收站</button>
-<button data-view="sync"><span class="ico">🔄</span>目录同步</button>
-        <button data-view="settings"><span class="ico">⚙️</span>设置</button>
+        <div class="nav-label">工作台</div>
+        <button data-view="home" class="active"><svg class="ic"><use href="#i-home"></use></svg>首页</button>
+        <button data-view="files"><svg class="ic"><use href="#i-folder"></use></svg>我的文件</button>
+        <button data-view="downloads"><svg class="ic"><use href="#i-download"></use></svg>下载任务 <span class="badge" id="dlBadge" hidden></span></button>
+        <div class="nav-label">传输与媒体</div>
+        <button data-view="offline"><svg class="ic"><use href="#i-cloud-download"></use></svg>离线下载</button>
+        <button data-view="playback"><svg class="ic"><use href="#i-film"></use></svg>STRM 媒体库</button>
+        <button data-view="play302"><svg class="ic"><use href="#i-play"></use></svg>302 播放</button>
+        <div class="nav-label">整理与工具</div>
+        <button data-view="organize"><svg class="ic"><use href="#i-organize"></use></svg>影视整理</button>
+        <button data-view="share"><svg class="ic"><use href="#i-share"></use></svg>分享链接</button>
+        <button data-view="junk"><svg class="ic"><use href="#i-sparkles"></use></svg>垃圾清理</button>
+        <button data-view="recycle"><svg class="ic"><use href="#i-trash"></use></svg>回收站</button>
+        <div class="nav-label">存储与系统</div>
+        <button data-view="sync"><svg class="ic"><use href="#i-sync"></use></svg>目录同步</button>
+        <button data-view="settings"><svg class="ic"><use href="#i-settings"></use></svg>设置</button>
       </nav>
 
+      <div class="side-storage">
+        <div class="side-storage-head"><span>存储空间</span><span class="mono" id="sideStoragePct">—</span></div>
+        <div class="side-storage-bar"><span id="sideStorageBar" style="width:0%"></span></div>
+        <div class="side-storage-nums"><span id="sideStorageText">— / —</span><span id="sideStorageRemain">—</span></div>
+      </div>
+      <div class="side-user">
+        <div class="side-avatar" id="sideAvatar">11</div>
+        <div class="side-user-text">
+          <div class="side-user-name"><span id="userLabel">未登录</span><span class="side-vip" id="sideVip" hidden>VIP</span></div>
+          <div class="side-user-uid" id="sideUserUid">UID —</div>
+        </div>
+      </div>
     </aside>
 
     <main class="main">
@@ -40,13 +60,18 @@
         <div class="crumbs" id="crumbs"></div>
         <div class="spacer"></div>
         <span class="small muted" id="uploadBadge" hidden></span>
+        <span class="top-ver" id="topVer" title="当前版本">v2.5.3</span>
         <div class="search">
+          <svg class="ic"><use href="#i-search"></use></svg>
           <input id="searchInput" type="search" placeholder="搜索文件…" />
-          <button class="btn" id="searchBtn">搜索</button>
+          <kbd>⌘ K</kbd>
+          <button class="btn ghost search-btn" id="searchBtn" title="搜索" aria-label="搜索"><svg class="ic"><use href="#i-arrow-right"></use></svg></button>
         </div>
-        <button class="btn ghost" id="refreshBtn" title="刷新当前页">⟳</button>
+        <button class="btn ghost icon-btn" id="refreshBtn" title="刷新当前页" aria-label="刷新当前页"><svg class="ic"><use href="#i-refresh"></use></svg></button>
+        <button class="btn ghost icon-btn" id="themeBtn" title="切换浅色 / 深色主题" aria-label="切换主题"><svg class="ic"><use href="#i-moon"></use></svg></button>
       </div>
 
+      <div class="page-head-wrap" id="pageHeadWrap"><div class="page-head" id="pageHead"></div></div>
       <div class="toolbar" id="toolbar"></div>
       <div class="content" id="content"></div>
     </main>
@@ -87,6 +112,7 @@
   <div class="toasts" id="toasts"></div>
   <input type="file" id="filePicker" multiple hidden />
 
+  <script src="icons.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

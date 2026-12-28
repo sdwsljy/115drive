@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora 设计系统 · UI 3.0</title>
+<link rel="stylesheet" href="preview.css">
+</head>
+<body>
+
+<div class="ds-page">
+  <div class="ds-glow a"></div><div class="ds-glow b"></div>
+  <div class="ds-head">
+    <div class="ds-brand"><div class="brand-logo">115</div><div><div class="ds-title">Aurora · 设计系统总览</div><div class="ds-sub">115 网盘助手 3.0 / 全量 UI 重构提案 · 2026-12-26</div></div></div>
+    <div class="ds-ver"><span class="dot green"></span> v3.0.0 Concept · 从 2.5.3 出发 · 保留全部功能与深链</div>
+  </div>
+  <div class="ds-grid">
+    <div class="ds-col">
+      <section class="ds-card">
+        <h3>Brand & Color</h3>
+        <div class="ds-swatches"><div class="ds-swatch" style="background:#3B6CFF"><span>Primary<br>#3B6CFF</span></div><div class="ds-swatch" style="background:#6B5BFF"><span>Violet<br>#6B5BFF</span></div><div class="ds-swatch" style="background:#12B5D6"><span>Cyan<br>#12B5D6</span></div><div class="ds-swatch" style="background:#12B76A"><span>Success<br>#12B76A</span></div><div class="ds-swatch" style="background:#F79009"><span>Warning<br>#F79009</span></div><div class="ds-swatch" style="background:#F04438"><span>Danger<br>#F04438</span></div></div>
+        <div class="ds-tokens"><div class="ds-token"><span>圆角 · Card</span><span class="mono">18px</span></div><div class="ds-token"><span>投影 · Card</span><span class="mono">0 14 36 -18</span></div><div class="ds-token"><span>间距基准</span><span class="mono">8px</span></div><div class="ds-token"><span>主字号 · H2</span><span class="mono">22 / 730</span></div><div class="ds-token"><span>正文</span><span class="mono">12 / 400</span></div><div class="ds-token"><span>数据数字</span><span class="mono">25 / 750</span></div></div>
+      </section>
+      <section class="ds-card">
+        <h3>Typography</h3>
+        <div class="ds-type-row"><span class="sample" style="font-size:29px;font-weight:730;letter-spacing:-.03em">晚上好，胖啥胖</span><span class="meta">29px / 730 · Display</span></div><div class="ds-type-row"><span class="sample" style="font-size:22px;font-weight:730;letter-spacing:-.025em">我的文件</span><span class="meta">22px / 730 · H2</span></div><div class="ds-type-row"><span class="sample" style="font-size:13px;font-weight:700">下载队列</span><span class="meta">13px / 700 · Card</span></div><div class="ds-type-row"><span class="sample" style="font-size:11px;color:#A8B8D2">只对选中的文件夹生成 STRM；范围外旧 STRM 在下一次增量/全量时清理。</span><span class="meta">11px / 400 · Body</span></div><div class="ds-type-row"><span class="sample" style="font-size:10px;color:#7E93B8">范围：电影、剧集 · 只读，不会修改网盘或本地 STRM</span><span class="meta">10px / 500 · Caption</span></div>
+        <div class="ds-note"><b>系统字体栈</b>：Segoe UI Variable / PingFang SC / Microsoft YaHei；不加载外部字体。数字与路径使用 Cascadia Code 等宽回退。</div>
+      </section>
+      <section class="ds-card">
+        <h3>Controls & Feedback</h3>
+        <div class="ds-light">
+          <div class="ds-row"><button class="btn primary"><svg class="ic " aria-hidden="true"><use href="#i-upload"></use></svg>上传文件</button><button class="btn ghost"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button><button class="btn soft"><svg class="ic " aria-hidden="true"><use href="#i-sparkles"></use></svg>AI 整理</button><button class="btn danger-ghost"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div>
+          <div class="ds-row"><span class="pill green"><span class="dot"></span>运行正常</span><span class="pill blue"><span class="dot"></span>已索引</span><span class="pill amber"><span class="dot"></span>待确认</span><span class="pill red"><span class="dot"></span>冲突</span><span class="pill violet">302 直链</span><span class="pill gray">已排除</span></div>
+          <div class="ds-row"><span class="tag blue">4K HDR</span><span class="tag violet">DV</span><span class="tag amber">ZIP</span><span class="tag green">FLAC</span><span class="tag red">PDF</span><span class="tag gray">S01E01</span><span class="check checked"></span><span class="switch on"></span><span class="switch"></span></div>
+          <div class="ds-row"><div class="input-box" style="width:220px"><svg class="ic " aria-hidden="true"><use href="#i-search"></use></svg><span class="path">搜索文件、任务、媒体…</span></div><div class="progress" style="width:160px"><i style="width:64%"></i></div><span class="conf"><svg class="ic xs" aria-hidden="true"><use href="#i-shield"></use></svg>置信度：高</span></div>
+        </div>
+        <div class="ds-note"><b>状态语义</b>：绿色=正常/完成，蓝色=进行中/可操作，琥珀=待确认/需要人工，红色=冲突/危险，灰色=不处理/已排除；所有可点击控件保留 hover 与 focus 样式。</div>
+      </section>
+    </div>
+    <div class="ds-col">
+      <section class="ds-card">
+        <h3>Two Themes · 浅色 / 暗色</h3>
+        <div class="ds-themes">
+          <div class="ds-theme light">
+            <div class="theme-tag">Light · 默认</div>
+            <div class="mini-row"><div><div class="lbl">下载任务</div><div class="val">3 <span style="font-size:10px;font-weight:600;color:var(--muted)">个</span></div></div><span class="stat-ico amber" style="width:30px;height:30px"><svg class="ic sm" aria-hidden="true"><use href="#i-download"></use></svg></span></div>
+            <div class="progress" style="margin-top:8px"><i style="width:52%"></i></div>
+            <div class="mini-row"><span class="lbl">存储 14.68 / 28.01 TB</span><span class="lbl">52%</span></div>
+          </div>
+          <div class="ds-theme">
+            <div class="theme-tag">Dark · 夜间</div>
+            <div class="mini-row"><div><div class="lbl">媒体库</div><div class="val">1,286 <span style="font-size:10px;font-weight:600;color:var(--muted)">个</span></div></div><span class="stat-ico violet" style="width:30px;height:30px"><svg class="ic sm" aria-hidden="true"><use href="#i-film"></use></svg></span></div>
+            <div class="progress" style="margin-top:8px"><i style="width:96%"></i></div>
+            <div class="mini-row"><span class="lbl">302 直链命中率</span><span class="lbl">96%</span></div>
+          </div>
+        </div>
+        <div class="ds-note"><b>主题切换</b>：顶栏按钮切换 light / dark，写入本地偏好；首屏无闪烁；色彩 token 集中在 <span class="mono">:root</span> 与 <span class="mono">[data-theme="dark"]</span>，组件不写死颜色。</div>
+      </section>
+      <section class="ds-card">
+        <h3>Icon System · 线性 24px / 1.8 stroke</h3>
+        <div class="ds-icons"><div class="ds-icon" title="home"><svg class="ic " aria-hidden="true"><use href="#i-home"></use></svg></div><div class="ds-icon" title="folder"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg></div><div class="ds-icon" title="download"><svg class="ic " aria-hidden="true"><use href="#i-download"></use></svg></div><div class="ds-icon" title="cloud-download"><svg class="ic " aria-hidden="true"><use href="#i-cloud-download"></use></svg></div><div class="ds-icon" title="film"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg></div><div class="ds-icon" title="play"><svg class="ic " aria-hidden="true"><use href="#i-play"></use></svg></div><div class="ds-icon" title="organize"><svg class="ic " aria-hidden="true"><use href="#i-organize"></use></svg></div><div class="ds-icon" title="share"><svg class="ic " aria-hidden="true"><use href="#i-share"></use></svg></div><div class="ds-icon" title="trash"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg></div><div class="ds-icon" title="recycle"><svg class="ic " aria-hidden="true"><use href="#i-recycle"></use></svg></div><div class="ds-icon" title="sync"><svg class="ic " aria-hidden="true"><use href="#i-sync"></use></svg></div><div class="ds-icon" title="settings"><svg class="ic " aria-hidden="true"><use href="#i-settings"></use></svg></div><div class="ds-icon" title="search"><svg class="ic " aria-hidden="true"><use href="#i-search"></use></svg></div><div class="ds-icon" title="upload"><svg class="ic " aria-hidden="true"><use href="#i-upload"></use></svg></div><div class="ds-icon" title="plus"><svg class="ic " aria-hidden="true"><use href="#i-plus"></use></svg></div><div class="ds-icon" title="refresh"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg></div><div class="ds-icon" title="sun"><svg class="ic " aria-hidden="true"><use href="#i-sun"></use></svg></div><div class="ds-icon" title="moon"><svg class="ic " aria-hidden="true"><use href="#i-moon"></use></svg></div><div class="ds-icon" title="bell"><svg class="ic " aria-hidden="true"><use href="#i-bell"></use></svg></div><div class="ds-icon" title="shield"><svg class="ic " aria-hidden="true"><use href="#i-shield"></use></svg></div><div class="ds-icon" title="zap"><svg class="ic " aria-hidden="true"><use href="#i-zap"></use></svg></div><div class="ds-icon" title="calendar"><svg class="ic " aria-hidden="true"><use href="#i-calendar"></use></svg></div><div class="ds-icon" title="lock"><svg class="ic " aria-hidden="true"><use href="#i-lock"></use></svg></div><div class="ds-icon" title="hard-drive"><svg class="ic " aria-hidden="true"><use href="#i-hard-drive"></use></svg></div><div class="ds-icon" title="database"><svg class="ic " aria-hidden="true"><use href="#i-database"></use></svg></div><div class="ds-icon" title="grid"><svg class="ic " aria-hidden="true"><use href="#i-grid"></use></svg></div><div class="ds-icon" title="list"><svg class="ic " aria-hidden="true"><use href="#i-list"></use></svg></div><div class="ds-icon" title="filter"><svg class="ic " aria-hidden="true"><use href="#i-filter"></use></svg></div><div class="ds-icon" title="sort"><svg class="ic " aria-hidden="true"><use href="#i-sort"></use></svg></div><div class="ds-icon" title="server"><svg class="ic " aria-hidden="true"><use href="#i-server"></use></svg></div><div class="ds-icon" title="clock"><svg class="ic " aria-hidden="true"><use href="#i-clock"></use></svg></div><div class="ds-icon" title="star"><svg class="ic " aria-hidden="true"><use href="#i-star"></use></svg></div><div class="ds-icon" title="check"><svg class="ic " aria-hidden="true"><use href="#i-check"></use></svg></div><div class="ds-icon" title="alert"><svg class="ic " aria-hidden="true"><use href="#i-alert"></use></svg></div><div class="ds-icon" title="info"><svg class="ic " aria-hidden="true"><use href="#i-info"></use></svg></div><div class="ds-icon" title="external"><svg class="ic " aria-hidden="true"><use href="#i-external"></use></svg></div></div>
+        <div class="ds-note"><b>内联 SVG sprite</b>，无图标库/CDN 依赖；导航、按钮、表格操作与状态保持同一套图标语义，替代现有 emoji 导航。</div>
+      </section>
+      <section class="ds-card">
+        <h3>Design Principles</h3>
+        <div class="ds-principles">
+          <div class="ds-principle"><b>01 · 先内容，后装饰</b><small>主色只用于行动与焦点；大数字、任务状态、媒体封面优先。</small></div>
+          <div class="ds-principle"><b>02 · 一致的操作位置</b><small>主操作在页面右上，批量操作在表格工具条，危险操作红色系。</small></div>
+          <div class="ds-principle"><b>03 · 状态可见</b><small>加载/空态/错误/降级都有明确反馈；概览加载不阻塞文件页。</small></div>
+          <div class="ds-principle"><b>04 · 可访问与可回退</b><small>对比度、键盘焦点、44px 点击区；旧版 2.5.3 可回滚。</small></div>
+        </div>
+        <div class="ds-note"><b>技术约束</b>：3.0.0 只重构表现层——保持后端 API、数据模型、STRM 地址、Emby 反代与 <span class="mono">?view=</span> 深链不变；不引入框架、CDN 或外部字体，原生 JS + CSS tokens，按模块拆分 <span class="mono">web/app.js</span>。</div>
+      </section>
+    </div>
+  </div>
+  <section class="ds-card ds-map">
+    <h3>Page Map · 12 个视图全覆盖 · 保留现有 ?view= 深链</h3>
+    <div class="ds-page-map">
+      <div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-home"></use></svg><div>首页<small>?view=home</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg><div>我的文件<small>?view=files</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-download"></use></svg><div>下载任务<small>?view=downloads</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-cloud-download"></use></svg><div>离线下载<small>?view=offline</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg><div>STRM 媒体库<small>?view=playback</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-play"></use></svg><div>302 播放<small>?view=play302</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-organize"></use></svg><div>影视整理<small>?view=organize</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-share"></use></svg><div>分享链接<small>?view=share</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg><div>垃圾清理<small>?view=junk</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-recycle"></use></svg><div>回收站<small>?view=recycle</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-sync"></use></svg><div>目录同步<small>?view=sync</small></div></div><div class="ds-page-tile"><svg class="ic " aria-hidden="true"><use href="#i-settings"></use></svg><div>设置<small>?view=settings</small></div></div>
+    </div>
+  </section>
+  <div class="ds-footer"><span>115drive · UI 3.0 Aurora concept · 1920 × 1080 · 静态设计稿，不代表已实现</span><span>pages: home · files · media · organize · recycle · dark · system</span></div>
+</div>
+<script src="icons.js"></script>
+</body>
+</html>

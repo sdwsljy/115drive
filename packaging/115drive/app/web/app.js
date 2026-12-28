@@ -14,6 +14,8 @@
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
   const enc = (value) => encodeURIComponent(String(value == null ? '' : value));
+  // Aurora 线性图标：index.html 引入 icons.js 注入 SVG sprite，这里只负责引用。
+  const ico = (name, cls) => `<svg class="ic${cls ? ` ${cls}` : ''}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
 
   const state = {
     loggedIn: false,
@@ -33,6 +35,7 @@
     asc: true,
     loading: false,
     version: '',
+    theme: 'light',
     about: null,
     shellBound: false,
     local: false,
@@ -466,6 +469,57 @@ function fmtSize(bytes) {
     });
   }
 
+  // ----------------------------------------------------------------- theme
+
+  function applyTheme(theme) {
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    try { localStorage.setItem('drive_theme', state.theme); } catch (err) { /* 无痕模式忽略 */ }
+    document.documentElement.dataset.theme = state.theme;
+    updateThemeBtn();
+  }
+
+  function updateThemeBtn() {
+    const btn = $('#themeBtn');
+    if (!btn) return;
+    btn.innerHTML = ico(state.theme === 'dark' ? 'sun' : 'moon');
+    btn.title = state.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题';
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  function updateSidebarChrome() {
+    const user = state.user || {};
+    const space = state.space || null;
+    const name = user.userName || '115 用户';
+    const label = $('#userLabel');
+    if (label) label.textContent = user.userName || (state.loggedIn ? '已登录' : '未登录');
+    const avatar = $('#sideAvatar');
+    if (avatar) avatar.textContent = String(name).trim().slice(0, 1).toUpperCase() || '11';
+    const uid = $('#sideUserUid');
+    if (uid) uid.textContent = user.userId ? `UID ${user.userId}` : 'UID —';
+    const vip = $('#sideVip');
+    if (vip) {
+      const level = Number(user.vip) || 0;
+      vip.hidden = !(level > 0);
+      vip.textContent = level > 1 ? `VIP ${level}` : 'VIP';
+    }
+    const pctEl = $('#sideStoragePct');
+    const barEl = $('#sideStorageBar');
+    const textEl = $('#sideStorageText');
+    const remainEl = $('#sideStorageRemain');
+    if (space) {
+      const pct = space.total ? Math.min(100, Math.round((space.used / space.total) * 100)) : 0;
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (barEl) barEl.style.width = `${pct}%`;
+      if (textEl) textEl.textContent = `${space.usedText || fmtSize(space.used)} / ${space.totalText || fmtSize(space.total)}`;
+      if (remainEl) remainEl.textContent = `剩余 ${space.remainText || fmtSize(space.remain)}`;
+    }
+    const ver = $('#topVer');
+    if (ver && state.version) ver.textContent = `v${state.version}`;
+  }
+
   // ------------------------------------------------------------------- boot
 
   async function boot() {
@@ -482,6 +536,9 @@ function fmtSize(bytes) {
       $('#app').hidden = false;
       $('#loginMask').classList.remove('open');
       $('#userLabel').textContent = status.user && status.user.userName ? status.user.userName : '已登录';
+      updateSidebarChrome();
+      state.theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      updateThemeBtn();
       bindShell();
       // 概览数据依赖 115 接口，可能较慢或被限流；不能阻塞首页/文件页的首屏渲染。
       // 默认进入首页；?view=... 仍作为显式深链保留。
@@ -548,6 +605,7 @@ function fmtSize(bytes) {
     const transfer = data.transfer || null;
     const td = (transfer && transfer.download) || { today: 0, total: 0 };
     const tu = (transfer && transfer.upload) || { today: 0, total: 0 };
+    const strm = state.strm || null;
     let overviewNotice = '';
     if (state.overviewLoading) {
       overviewNotice = '<div class="banner info">正在加载概览数据… 文件浏览与其他页面不受影响。</div>';
@@ -558,113 +616,232 @@ function fmtSize(bytes) {
       overviewNotice = `<div class="banner warn">部分概览数据暂未获取（${esc(data.degraded.map((key) => names[key] || key).join('、'))}），不影响文件浏览，稍后会自动重试。<button class="btn small" id="overviewRetry" type="button" style="margin-left:8px">重试</button></div>`;
     }
 
-    const spacePct = space && space.total ? Math.min(100, Math.round((space.used / space.total) * 100)) : 0;
-    const spaceTone = spacePct >= 95 ? 'danger' : spacePct >= 80 ? 'warn' : '';
+    const used = Number(space && space.used) || 0;
+    const total = Number(space && space.total) || 0;
+    const spacePct = total ? Math.min(100, Math.round((used / total) * 100)) : 0;
     const quotaUsed = offline ? Number(offline.used) || 0 : 0;
     const quotaTotal = offline ? Number(offline.total) || 0 : 0;
     const quotaRemain = offline ? (offline.remain !== undefined ? Number(offline.remain) || 0 : Math.max(0, quotaTotal - quotaUsed)) : 0;
     const quotaPct = quotaTotal ? Math.min(100, Math.round((quotaUsed / quotaTotal) * 100)) : 0;
-
     const vipLevel = Number(user.vip) || 0;
-    const vipChip = vipLevel > 0 ? `<span class="chip ok">${vipLevel === 1 ? 'VIP' : `VIP ${vipLevel}`}</span>` : '';
+    const vipChip = vipLevel > 0 ? `<span class="side-vip">${vipLevel === 1 ? 'VIP' : `VIP ${vipLevel}`}</span>` : '';
+
+    const runningTasks = Number(downloads && downloads.running) || 0;
+    const queuedTasks = Number(downloads && downloads.queued) || 0;
+    const totalTasks = Number(downloads && downloads.total) || 0;
+    const now = new Date();
+    const dateText = `${now.getMonth() + 1}月${now.getDate()}日`;
+    const remainText = (space && (space.remainText || fmtSize(space.remain))) || '—';
+    const usedText = (space && (space.usedText || fmtSize(space.used))) || '—';
+    const totalText = (space && (space.totalText || fmtSize(space.total))) || '—';
+
+    const allTasks = Array.isArray(state.downloads) ? state.downloads : [];
+    const rank = { running: 0, transferring: 1, queued: 2, interrupted: 3, error: 4, cancelled: 5, done: 6 };
+    const queueTasks = [...allTasks]
+      .sort((a, b) => (rank[a.status] === undefined ? 9 : rank[a.status]) - (rank[b.status] === undefined ? 9 : rank[b.status]))
+      .slice(0, 4);
+    const statusText = { running: '下载中', transferring: '转存中', queued: '等待中', done: '已完成', error: '失败', interrupted: '已暂停', cancelled: '已取消' };
+    const queueRows = queueTasks.length
+      ? queueTasks
+          .map((task) => {
+            const status = task.status || '';
+            const pct = status === 'done' ? 100 : Math.max(0, Math.min(100, Math.round(Number(task.percent) || 0)));
+            const name = String(task.name || '未命名任务');
+            const quality = /2160p|4K/i.test(name) ? '4K HDR' : /1080p/i.test(name) ? '1080P' : /720p/i.test(name) ? '720P' : '';
+            const speedText = status === 'running' ? fmtSpeed(task.speed) : '';
+            const metaBits = [`${fmtSize(task.received)} / ${fmtSize(task.total)}`];
+            if (speedText) metaBits.push(speedText);
+            else if (status === 'queued') metaBits.push('排队中');
+            else if (task.error) metaBits.push(String(task.error).slice(0, 40));
+            const sideMain = status === 'running' ? `${pct}%` : status === 'done' ? '100%' : status === 'queued' ? '等待中' : statusText[status] || '—';
+            const sideSub = status === 'running' ? '下载中' : status === 'done' ? '已完成' : status === 'queued' ? '排队' : task.percent ? `${pct}%` : ' ';
+            const iconName = /\.(mp4|mkv|avi|mov|ts|m2ts|rmvb|flv|webm)$/i.test(name) ? 'film' : 'download';
+            const tone = status === 'done' ? ' green' : '';
+            return `<div class="queue-row">
+              <div class="q-ico${tone}">${ico(iconName)}</div>
+              <div class="q-main">
+                <div class="q-name"><span>${esc(name)}</span>${quality ? `<span class="tag">${esc(quality)}</span>` : ''}</div>
+                <div class="q-meta">${esc(metaBits.join(' · '))}</div>
+                <div class="q-progress"><span class="${status === 'done' ? 'ok' : ''}" style="width:${pct}%"></span></div>
+              </div>
+              <div class="q-side"><b>${esc(sideMain)}</b>${esc(sideSub)}</div>
+            </div>`;
+          })
+          .join('')
+      : `<div class="queue-empty">还没有下载任务。进入「我的文件」，点文件行尾的下载按钮就会开始下载到 NAS。</div>`;
+
+    const mediaRows = [
+      {
+        ico: 'film', tone: 'blue', name: 'STRM 媒体库',
+        sub: strm && strm.settings && strm.settings.dir ? strm.settings.dir : '尚未生成 STRM',
+        num: strm ? fmtCount(strm.total) : '—', unit: '个文件',
+      },
+      {
+        ico: 'play-circle', tone: 'green', name: '302 直链',
+        sub: strm && strm.playMode ? `播放模式 ${strm.playMode} · 自动回退` : '302 播放',
+        num: strm && strm.playStats ? fmtCount(strm.playStats.redirect) : '—', unit: '次直达',
+      },
+    ]
+      .map(
+        (m) => `<div class="media-item">
+          <div class="media-ico ${m.tone}">${ico(m.ico)}</div>
+          <div class="media-main"><div class="media-name">${esc(m.name)}</div><div class="media-sub">${esc(m.sub)}</div></div>
+          <div class="media-right"><b>${esc(m.num)}</b><small>${esc(m.unit)}</small></div>
+        </div>`,
+      )
+      .join('');
+
+    const sampleRows = ((strm && strm.samples) || [])
+      .slice(0, 3)
+      .map((item) => {
+        const rel = String(item.relPath || '');
+        const name = rel.split('/').filter(Boolean).pop() || rel;
+        const dir = rel.split('/').slice(0, -1).join(' / ');
+        return `<div class="media-item">
+          <div class="media-ico violet">${ico('film')}</div>
+          <div class="media-main"><div class="media-name">${esc(name)}</div><div class="media-sub">${esc(dir || 'STRM 媒体库')}</div></div>
+          ${item.url ? `<a class="card-link" href="${esc(item.url)}" target="_blank" rel="noopener">打开 ${ico('arrow-right')}</a>` : ''}
+        </div>`;
+      })
+      .join('');
+
+    const svcItems = [
+      ['115 网盘', '已连接', ''],
+      ['本地索引', index.ready ? '已就绪' : '未建立', index.ready ? '' : 'warn'],
+      ['离线下载', offline && offline.unavailable ? '暂不可用' : offline && offline.consistent ? '配额正常' : '可使用', offline && offline.unavailable ? 'warn' : ''],
+      ['STRM 媒体库', strm && strm.total ? '已生成' : '未生成', strm && strm.total ? '' : 'muted'],
+    ]
+      .map(([k, v, tone]) => `<div class="svc-item"><span>${esc(k)}</span><b class="${tone}">${esc(v)}</b></div>`)
+      .join('');
+
+    const quickItems = [
+      ['upload', 'upload', 'blue', '上传文件', '上传到当前目录'],
+      ['newfolder', 'folder-plus', 'violet', '新建文件夹', '在网盘创建目录'],
+      ['offline', 'cloud-download', 'green', '离线下载', '磁力 / ed2k / 链接'],
+      ['share', 'share', 'blue', '分享链接', '保存分享内容'],
+      ['junk', 'sparkles', 'amber', '垃圾清理', '按规则清理垃圾'],
+      ['playback', 'film', 'violet', '媒体库', '扫描生成 STRM'],
+    ]
+      .map(
+        ([action, icon, tone, title, sub]) => `<button class="quick-item" data-home="${action}" type="button">
+          <span class="q-ico ${tone}">${ico(icon)}</span>
+          <span class="quick-text"><span class="quick-name">${esc(title)}</span><span class="quick-sub">${esc(sub)}</span></span>
+        </button>`,
+      )
+      .join('');
 
     $('#content').innerHTML = `
       <div class="home">
         ${overviewNotice}
-        <section class="home-hero">
-          <img class="home-avatar" id="homeAvatar" alt="" src="${avatarFallback(user.userName)}" />
-          <div class="home-hero-text">
-            <div class="home-greet">${esc(greeting())}，${esc(user.userName || '115 用户')}</div>
-            <div class="home-sub">UID ${esc(user.userId || '—')} ${vipChip}</div>
-          </div>
-          <div class="home-hero-actions">
-            <button class="btn primary" data-home="upload">⬆️ 上传文件</button>
-            <button class="btn" data-home="files">📁 我的文件</button>
-          </div>
-        </section>
+        <div class="home-top">
+          <section class="hero">
+            <div class="hero-inner">
+              <span class="hero-tag">${ico('sparkles', 'xs')} ${esc(dateText)} · ${esc(greeting())}</span>
+              <h1>${esc(greeting())}，${esc(user.userName || '115 用户')}</h1>
+              <p>今天有 ${runningTasks} 个任务在下载、${queuedTasks} 个排队；${index.ready ? `本地索引 ${fmtCount(index.total)} 项已就绪` : '本地索引尚未建立'}${strm && strm.total ? `，媒体库已生成 ${fmtCount(strm.total)} 个 STRM` : ''}。</p>
+              <div class="hero-actions">
+                <button class="btn primary" data-home="upload" type="button">${ico('upload', 'sm')} 上传文件</button>
+                <button class="btn hero-ghost" data-home="files" type="button">${ico('folder', 'sm')} 浏览我的文件</button>
+              </div>
+              <div class="hero-chips">
+                <span><i></i>115 网盘 已连接</span>
+                <span><i style="background:${index.ready ? '#E5E5E5' : '#8D8D8D'}"></i>本地索引 ${index.ready ? '已就绪' : '未建立'}</span>
+                <span><i></i>剩余 ${esc(remainText)} 可用</span>
+              </div>
+            </div>
+          </section>
 
-        <div class="home-kpis">
-          <div class="card kpi">
-            <div class="kpi-head"><span>网盘空间</span><span class="small muted">${spacePct}%</span></div>
-            <div class="kpi-value">${esc((space && (space.usedText || fmtSize(space.used))) || '—')}</div>
-            <div class="progress"><span class="${spaceTone}" style="width:${spacePct}%"></span></div>
-            <div class="small muted">共 ${esc((space && (space.totalText || fmtSize(space.total))) || '—')} · 剩余 ${esc((space && (space.remainText || fmtSize(space.remain))) || '—')}</div>
-          </div>
+          <section class="card store-card">
+            <div class="store-head"><b>存储空间</b><button class="card-link" data-home="settings" type="button">管理空间 ${ico('arrow-right')}</button></div>
+            <div class="store-body">
+              <div class="ring" style="--pct:${spacePct}"><div><b>${spacePct}%</b><small>已使用</small></div></div>
+              <div class="store-nums">
+                <div class="num-row"><span>已用</span><b>${esc(usedText)}</b></div>
+                <div class="bar"><span style="width:${spacePct}%"></span></div>
+                <div class="num-row"><span>总容量</span><b>${esc(totalText)}</b></div>
+                <div class="num-row"><span>剩余</span><b>${esc(remainText)}</b></div>
+              </div>
+            </div>
+            <div class="store-foot">${spacePct >= 90 ? '空间已接近上限，建议清理大文件或扩容。' : '空间充足，可继续备份与媒体整理。'}</div>
+          </section>
+        </div>
 
-          <div class="card kpi">
-            <div class="kpi-head"><span>离线下载配额</span><span class="small muted">${offline && offline.consistent ? `已用 ${quotaPct}%` : '可添加任务'}</span></div>
-            <div class="kpi-value">剩余 ${offline && (quotaTotal || quotaRemain) ? quotaRemain : '—'}${offline && offline.consistent && quotaTotal ? ` <span class="kpi-unit">/ ${quotaTotal} 个</span>` : ' <span class="kpi-unit">个</span>'}</div>
-            <div class="progress"><span class="ok" style="width:${offline && offline.consistent ? quotaPct : 0}%"></span></div>
-            <div class="small muted">${offline && offline.consistent
-              ? `本月已用 ${quotaUsed} 个 / 共 ${quotaTotal} 个`
-              : offline && (quotaTotal || quotaRemain)
-                ? `${Number(offline.taskCount) || 0} 个进行中${quotaTotal ? ` · 本月配额 ${quotaTotal}` : ''}`
-                : offline && offline.unavailable ? '配额暂不可用' : '暂未获取到配额'}</div>
+        <div class="home-kpi-row">
+          <div class="kpi-card">
+            <div class="kpi-ico blue">${ico('download')}</div>
+            <div class="kpi-body">
+              <div class="kpi-label"><span>下载任务</span><span class="chip ${runningTasks ? 'primary' : ''}">${runningTasks ? '运行中' : '空闲'}</span></div>
+              <div class="kpi-value">${runningTasks}<small>个下载中</small></div>
+              <div class="kpi-sub">${queuedTasks} 个排队 · 共 ${totalTasks} 个任务</div>
+            </div>
           </div>
-
-          <div class="card kpi">
-            <div class="kpi-head"><span>下载任务</span><span class="small muted">${downloads ? `同时 ${downloads.concurrency || '-'} 个` : ''}</span></div>
-            <div class="kpi-value">${downloads ? `${Number(downloads.running) || 0} <span class="kpi-unit">下载中</span>` : '—'}</div>
-            <div class="small muted">排队 ${downloads ? Number(downloads.queued) || 0 : 0} 个 · 共 ${downloads ? Number(downloads.total) || 0 : 0} 个任务</div>
-            <div class="kpi-foot"><button class="btn small" data-home="downloads">查看下载任务</button></div>
+          <div class="kpi-card">
+            <div class="kpi-ico green">${ico('cloud-download')}</div>
+            <div class="kpi-body">
+              <div class="kpi-label"><span>离线下载</span><span class="chip ok">${offline && offline.consistent ? '配额正常' : offline && offline.unavailable ? '暂不可用' : '可使用'}</span></div>
+              <div class="kpi-value">${offline && (quotaTotal || quotaRemain) ? quotaRemain : '—'}<small>${offline && quotaTotal ? `/ ${quotaTotal} 个` : '个剩余'}</small></div>
+              <div class="kpi-sub">${offline && offline.consistent ? `本月已用 ${quotaUsed} 个 · 共 ${quotaTotal} 个` : offline && offline.unavailable ? '配额暂不可用' : '配额与任务状态'}</div>
+            </div>
           </div>
-
-          <div class="card kpi">
-            <div class="kpi-head"><span>本地索引</span><span class="chip ${index.ready ? 'ok' : ''}">${index.ready ? '已建立' : '未建立'}</span></div>
-            <div class="kpi-value">${index.ready ? fmtCount(index.total) : '—'} <span class="kpi-unit">项</span></div>
-            <div class="small muted">${index.ready
-              ? `上次采集 ${index.scannedAt ? new Date(index.scannedAt).toLocaleString('zh-CN') : '—'}`
-              : '建立索引后浏览与搜索不再每次请求 115'}</div>
-            <div class="kpi-foot"><button class="btn small" data-home="index">${index.ready ? '管理索引' : '建立索引'}</button></div>
+          <div class="kpi-card">
+            <div class="kpi-ico violet">${ico('database')}</div>
+            <div class="kpi-body">
+              <div class="kpi-label"><span>本地索引</span><span class="chip ${index.ready ? 'ok' : ''}">${index.ready ? '已建立' : '未建立'}</span></div>
+              <div class="kpi-value">${index.ready ? fmtCount(index.total) : '—'}<small>项</small></div>
+              <div class="kpi-sub">${index.ready ? `上次采集 ${index.scannedAt ? new Date(index.scannedAt).toLocaleString('zh-CN') : '—'}` : '建立索引后浏览与搜索更省请求'}</div>
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-ico amber">${ico('trend-up')}</div>
+            <div class="kpi-body">
+              <div class="kpi-label"><span>今日流量</span><span class="chip">今日</span></div>
+              <div class="kpi-value">${esc(fmtGB(td.today))}<small>下载</small></div>
+              <div class="kpi-sub">上传 ${esc(fmtGB(tu.today))} · 累计下载 ${esc(fmtGB(td.total))}</div>
+            </div>
           </div>
         </div>
 
-        <div class="home-kpis">
-          <div class="card kpi">
-            <div class="kpi-head"><span>今日下载</span><span class="small muted">${td.today ? '今天' : '暂无'}</span></div>
-            <div class="kpi-value">${esc(fmtGB(td.today))}</div>
-            <div class="small muted">00:00 起实际下载流量（失败重试也算）</div>
-          </div>
-          <div class="card kpi">
-            <div class="kpi-head"><span>累计下载</span><span class="small muted">全部</span></div>
-            <div class="kpi-value">${esc(fmtGB(td.total))}</div>
-            <div class="small muted">历史实际下载流量</div>
-          </div>
-          <div class="card kpi">
-            <div class="kpi-head"><span>今日上传</span><span class="small muted">${tu.today ? '今天' : '暂无'}</span></div>
-            <div class="kpi-value">${esc(fmtGB(tu.today))}</div>
-            <div class="small muted">00:00 起实际上传流量（失败重试也算）</div>
-          </div>
-          <div class="card kpi">
-            <div class="kpi-head"><span>累计上传</span><span class="small muted">全部</span></div>
-            <div class="kpi-value">${esc(fmtGB(tu.total))}</div>
-            <div class="small muted">历史实际上传流量</div>
+        <div class="home-main">
+          <section class="card queue-card">
+            <div class="card-head">
+              <div class="card-title">下载队列 <span class="chip ${runningTasks ? 'primary' : ''}">${runningTasks ? `${runningTasks} 个进行中` : '空闲'}</span></div>
+              <button class="card-link" data-home="downloads" type="button">查看全部 ${ico('arrow-right')}</button>
+            </div>
+            <div class="queue-rows">${queueRows}</div>
+            <div class="queue-foot">
+              <span>并发 ${downloads ? Number(downloads.concurrency) || '-' : '-'} 个 · 115 请求间隔 400ms · 每分钟 60 次 · 全局流控生效中</span>
+              <button class="card-link" data-home="settings" type="button">队列设置 ${ico('arrow-right')}</button>
+            </div>
+          </section>
+
+          <div class="home-side">
+            <section class="card side-card">
+              <div class="card-head">
+                <div class="card-title">最近媒体</div>
+                <button class="card-link" data-go="playback" type="button">管理媒体库 ${ico('arrow-right')}</button>
+              </div>
+              <div class="media-list">${mediaRows}</div>
+            </section>
+            <section class="card side-card">
+              <div class="card-head">
+                <div class="card-title">服务状态</div>
+                <button class="card-link" data-go="settings" type="button">查看全部 ${ico('arrow-right')}</button>
+              </div>
+              <div class="svc-grid">${svcItems}</div>
+            </section>
+            ${sampleRows
+              ? `<section class="card side-card">
+                  <div class="card-head">
+                    <div class="card-title">最近生成</div>
+                    <button class="card-link" data-go="playback" type="button">全部记录 ${ico('arrow-right')}</button>
+                  </div>
+                  <div class="media-list">${sampleRows}</div>
+                </section>`
+              : ''}
           </div>
         </div>
 
-        <div class="cards">
-          <div class="card">
-            <h3>离线下载</h3>
-            <div class="muted small">支持 http / 磁力 / ed2k，添加后由 115 云端离线完成，再下载到 NAS。</div>
-            <div class="kpi-foot"><button class="btn" data-home="offline">添加离线任务</button></div>
-          </div>
-          <div class="card">
-            <h3>下载到 NAS</h3>
-            <div class="muted small">保存目录：<code>${esc((downloads && downloads.dir) || '默认目录')}</code></div>
-            <div class="muted small">缓存目录：<code>${esc((downloads && downloads.cacheDir) || '默认缓存')}</code></div>
-            <div class="kpi-foot"><button class="btn" data-home="settings">修改目录</button></div>
-          </div>
-          <div class="card">
-            <h3>分享链接</h3>
-            <div class="muted small">浏览分享内容；登录后可把单个文件下载到本地。需要提取码时按提示填写。</div>
-            <div class="kpi-foot"><button class="btn" data-home="share">打开分享</button></div>
-          </div>
-          <div class="card">
-            <h3>风控保护</h3>
-            <div class="muted small">默认并发 2、间隔 400ms、每分钟 60 次，索引扫描再套一层更慢的限流。</div>
-            <div class="kpi-foot"><button class="btn" data-home="settings">调整限流</button></div>
-          </div>
-        </div>
+        <div class="quick-row">${quickItems}</div>
       </div>`;
   }
 
@@ -780,6 +957,7 @@ function fmtSize(bytes) {
       state.overviewError = '';
       if (data && data.user) state.user = Object.assign({}, state.user || {}, data.user);
       if (data && data.space) state.space = data.space;
+      updateSidebarChrome();
     } catch (err) {
       if (seq !== state.overviewSeq || (err && err.aborted)) return;
       if (err && err.needLogin) return;
@@ -793,6 +971,8 @@ function fmtSize(bytes) {
         if (state.view === 'home') renderHome();
       }
     }
+    // 首页的下载队列/最近媒体来自独立接口：不阻塞概览，也不阻塞首屏；失败只影响对应卡片。
+    if (state.view === 'home') loadHomeExtras();
   }
 
 
@@ -802,6 +982,13 @@ function fmtSize(bytes) {
       if (document.hidden || !state.loggedIn || state.view !== 'home') return;
       loadOverview();
     }, 60000);
+  }
+
+  function loadHomeExtras() {
+    if (!state.loggedIn) return;
+    // 首页的下载队列/最近媒体来自独立接口：失败不影响首页主体，也不阻塞首屏。
+    loadDownloads();
+    loadStrm();
   }
 
   function stopOverviewTimer() {
@@ -909,7 +1096,10 @@ function fmtSize(bytes) {
   function refreshView() {
     if (!state.loggedIn) return;
     if (state.view === 'files') return refreshCurrent();
-    if (state.view === 'home') return loadOverview();
+    if (state.view === 'home') {
+      loadOverview();
+      return;
+    }
     if (state.view === 'organize') { loadOrganize({ forceStrategy: true }); startOrganizePolling(); return; }
     return gotoView(state.view);
   }
@@ -4269,89 +4459,173 @@ function fmtSize(bytes) {
     return state.searchResults || state.files;
   }
 
+  const VIEW_META = {
+    home: ['工作台', '首页'],
+    files: ['工作台', '我的文件'],
+    downloads: ['工作台', '下载任务'],
+    offline: ['传输与媒体', '离线下载'],
+    playback: ['传输与媒体', 'STRM 媒体库'],
+    play302: ['传输与媒体', '302 播放'],
+    organize: ['整理与工具', '影视整理'],
+    share: ['整理与工具', '分享链接'],
+    junk: ['整理与工具', '垃圾清理'],
+    recycle: ['整理与工具', '回收站'],
+    sync: ['存储与系统', '目录同步'],
+    settings: ['存储与系统', '设置'],
+  };
+  const PAGE_HEAD_DESC = {
+    offline: '添加磁力 / ed2k / http 链接，由 115 云端离线完成，再下载到 NAS。',
+    downloads: '把 115 网盘文件下载到 NAS；支持批量、断点续传、多账号加速与全局流控。',
+    playback: '把 115 网盘里的影视写成 .strm 文件，Emby / Jellyfin / 飞牛影音直接扫描播放。',
+    play302: '设置 STRM 播放地址与严格 302 策略，让播放器直连 115。',
+    share: '浏览分享内容；登录后可将单个文件下载到本地，需要提取码时按提示填写。',
+    junk: '按文件名规则筛选本机索引中的候选文件，确认后移入 115 回收站。',
+    settings: '账号、存储位置、本地索引、下载与播放设置。',
+  };
+
   function renderCrumbs() {
     const el = $('#crumbs');
-    const titles = {
-      home: '首页',
-      files: '我的文件',
-      offline: '离线下载',
-      downloads: '下载任务',
-      share: '分享链接',
-      junk: '垃圾清理',
-      recycle: '回收站',
-      playback: 'STRM 媒体库',
-      play302: '302 播放',
-      organize: '影视整理',
-      sync: '目录同步',
-      settings: '设置',
-    };
-    if (state.view !== 'files') {
-      el.innerHTML = `<span class="small muted">${esc(titles[state.view] || '')}</span>`;
+    if (!el) return;
+    const meta = VIEW_META[state.view] || ['', ''];
+    el.innerHTML = meta[0]
+      ? `<span class="crumb-group">${esc(meta[0])}</span><span class="crumb-sep">/</span><span class="crumb-cur">${esc(meta[1])}</span>`
+      : '';
+  }
+
+  function renderPageHead() {
+    const wrap = $('#pageHeadWrap');
+    const el = $('#pageHead');
+    if (!wrap || !el) return;
+    const hide = ['home', 'organize', 'recycle', 'sync'].includes(state.view);
+    wrap.hidden = hide;
+    wrap.classList.toggle('hidden', hide);
+    if (hide) {
+      el.innerHTML = '';
       return;
     }
-    if (state.search) {
-      el.innerHTML = `<button data-root>全部文件</button><span class="sep">/</span><span class="small muted">搜索：${esc(state.search)}</span>`;
-      return;
+    const meta = VIEW_META[state.view] || ['', ''];
+    let title = meta[1];
+    let desc = PAGE_HEAD_DESC[state.view] || '';
+    let actions = '';
+    if (state.view === 'files') {
+      const total = state.searchResults ? state.searchResults.length : state.total;
+      const inPath = !state.search && state.crumbs && state.crumbs.length
+        ? state.crumbs.map((c) => c.name || c.id).join(' / ')
+        : '全部文件';
+      const where = state.search ? `搜索「${state.search}」` : inPath;
+      desc = `${where} · 共 ${Number(total) || 0} 项 · ${state.local ? '本地索引' : '云端列表'}`;
+      actions = `<button class="btn primary" data-page-action="upload" type="button">${ico('upload', 'sm')} 上传文件</button>
+        <button class="btn" data-page-action="mkdir" type="button">${ico('folder-plus', 'sm')} 新建文件夹</button>
+        <button class="btn" data-page-action="refresh" type="button">${ico('refresh', 'sm')} 刷新</button>`;
     }
-    el.innerHTML = state.crumbs
-      .map((c, i) => {
-        const sep = i ? '<span class="sep">/</span>' : '';
-        return `${sep}<button data-cid="${esc(c.id)}">${esc(c.name || c.id)}</button>`;
-      })
-      .join('');
+    el.innerHTML = `<div class="page-head-main"><h1>${esc(title)}</h1><p>${esc(desc)}</p></div><div class="page-head-actions">${actions}</div>`;
   }
 
   function renderToolbar() {
     const el = $('#toolbar');
+    if (!el) return;
     if (state.view !== 'files') {
       el.innerHTML = '';
       return;
     }
     const hasSelection = state.selection.size > 0;
-    const total = state.searchResults ? state.searchResults.length : state.total;
-    const searching = Boolean(state.search);
-    const fromIndex = searching ? state.searchSource === 'index' : state.local;
-    const sourceChip = searching
-      ? `<span class="chip ${fromIndex ? 'ok' : ''}">${fromIndex ? '本地索引搜索' : '云端搜索'}</span>`
-      : `<span class="chip ${fromIndex ? 'ok' : ''}">${fromIndex ? '本地索引' : '云端列表'}</span>`;
-    const watchChip = !searching && Number(state.indexWatch) > 0
+    if (!hasSelection) {
+      el.innerHTML = '';
+      return;
+    }
+    const files = currentFiles();
+    const picked = files.filter((f) => state.selection.has(f.id));
+    const bytes = picked.reduce((sum, f) => sum + (f.isDir ? 0 : Number(f.size) || 0), 0);
+    const extra = state.selection.size > picked.length
+      ? '含跨页选中'
+      : bytes
+        ? `· ${fmtSize(bytes)}`
+        : '';
+    el.innerHTML = `
+      <div class="bulkbar">
+        <div class="bulk-info">${ico('check', 'sm')} 已选择 ${state.selection.size} 项 <small>${esc(extra)}</small>
+          <button class="bulk-clear" data-action="clear-selection" type="button">取消选择</button>
+        </div>
+        <div class="bulk-actions">
+          <button class="btn" data-action="download" type="button">${ico('download', 'sm')} 下载</button>
+          <button class="btn" data-action="move" type="button">${ico('move', 'sm')} 移动到</button>
+          <button class="btn" data-action="copy" type="button">${ico('copy', 'sm')} 复制</button>
+          <button class="btn" data-action="rename" type="button">${ico('file-text', 'sm')} 重命名</button>
+          <button class="btn" data-action="star" type="button">${ico('star', 'sm')} 星标</button>
+          <button class="btn" data-action="info" type="button">${ico('info', 'sm')} 详情</button>
+          <button class="btn danger" data-action="remove" type="button">${ico('trash', 'sm')} 删除</button>
+        </div>
+      </div>`;
+  }
+
+  function fileVisual(file) {
+    if (file.isDir) return { icon: 'folder', tone: 'blue' };
+    const ext = (String(file.name || '').split('.').pop() || '').toLowerCase();
+    if (['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'ts', 'm2ts', 'rmvb'].includes(ext)) return { icon: 'film', tone: 'violet' };
+    if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic'].includes(ext)) return { icon: 'image', tone: 'green' };
+    if (['mp3', 'flac', 'wav', 'aac', 'm4a', 'ape'].includes(ext)) return { icon: 'music', tone: 'green' };
+    if (['zip', 'rar', '7z', 'tar', 'gz', 'iso'].includes(ext)) return { icon: 'box', tone: 'amber' };
+    if (['txt', 'md', 'pdf', 'doc', 'docx', 'epub', 'xls', 'xlsx'].includes(ext)) return { icon: 'file-text', tone: 'red' };
+    return { icon: 'file-text', tone: 'blue' };
+  }
+
+  function fileTag(file) {
+    if (file.isDir) return '';
+    const name = String(file.name || '');
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    if (['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'ts', 'm2ts', 'rmvb'].includes(ext)) {
+      if (/2160p|4K/i.test(name)) return '4K HDR';
+      if (/1080p/i.test(name)) return '1080P';
+      if (/720p/i.test(name)) return '720P';
+    }
+    return ext ? ext.toUpperCase() : '';
+  }
+
+  function renderFilePathbar(total) {
+    const crumbs = state.crumbs || [];
+    let inner = '';
+    if (state.search) {
+      const fromIndex = state.searchSource === 'index';
+      inner = `<button class="p-root" data-path-root type="button">${ico('folder', 'xs')} 全部文件</button><span class="p-sep">/</span><span class="p-current">搜索：${esc(state.search)}</span>
+        <span class="p-meta"><span class="chip ${fromIndex ? 'ok' : ''}">${fromIndex ? '本地索引搜索' : '云端搜索'}</span><span>共 ${Number(total) || 0} 项</span></span>`;
+      return `<div class="pathbar">${inner}</div>`;
+    }
+    const atRoot = !crumbs.length || (crumbs.length === 1 && String(crumbs[0].id) === '0');
+    if (atRoot) {
+      inner = `<span class="p-current">${ico('folder', 'xs')} 全部文件</span>`;
+    } else {
+      inner = `<button class="p-root" data-path-root type="button">${ico('folder', 'xs')} 全部文件</button>`;
+      const trail = String(crumbs[0] && crumbs[0].id) === '0' ? crumbs.slice(1) : crumbs;
+      for (let i = 0; i < trail.length; i += 1) {
+        const c = trail[i];
+        const last = i === trail.length - 1;
+        inner += `<span class="p-sep">/</span>${last
+          ? `<span class="p-current">${esc(c.name || c.id)}</span>`
+          : `<button class="p-crumb" data-path-cid="${esc(c.id)}" type="button">${esc(c.name || c.id)}</button>`}`;
+      }
+    }
+    const watch = !state.search && Number(state.indexWatch) > 0
       ? `<span class="chip" title="正在看的目录每 ${Number(state.indexWatch)} 秒自动核对一次，没变不刷新；可在 设置 → 本地索引 关闭">自动核对 ${Number(state.indexWatch)}s</span>`
       : '';
-    el.innerHTML = `
-      <button class="btn primary" data-action="upload">⬆️ 上传文件</button>
-      <button class="btn" data-action="mkdir">＋ 新建文件夹</button>
-      <button class="btn" data-action="refresh">⟳ 刷新</button>
-      <button class="btn" data-action="verify" title="只查这个目录：本地索引有几项、云端有几项">对比云端</button>
-      ${sourceChip}
-      ${watchChip}
-      <span class="small muted">共 ${Number(total) || 0} 项</span>
-      <div class="spacer" style="flex:1"></div>
-      ${hasSelection ? `
-        <button class="btn" data-action="download">下载</button>
-        <button class="btn" data-action="rename">重命名</button>
-        <button class="btn" data-action="move">移动</button>
-        <button class="btn" data-action="copy">复制</button>
-        <button class="btn" data-action="star">星标</button>
-        <button class="btn" data-action="info">详情</button>
-        <button class="btn danger" data-action="remove">删除</button>
-        <span class="small muted">已选 ${state.selection.size}</span>` : ''}
-    `;
+    return `<div class="pathbar">${inner}<span class="p-meta"><span class="chip ${state.local ? 'ok' : ''}">${state.local ? '本地索引' : '云端列表'}</span>${watch}<span>共 ${Number(total) || 0} 项</span></span></div>`;
   }
 
   function renderFiles() {
     const el = $('#content');
+    const files = currentFiles();
+    const total = state.searchResults ? state.searchResults.length : state.total;
+    const pathbar = renderFilePathbar(total);
     if (state.loading) {
-      el.innerHTML = '<div class="loading">加载中…</div>';
+      el.innerHTML = `<div class="file-card">${pathbar}<div class="loading">加载中…</div></div>`;
       return;
     }
-    const files = currentFiles();
     if (!files.length) {
-      el.innerHTML = `<div class="empty">${state.search ? '没有找到匹配的文件' : '这个文件夹是空的'}</div>`;
+      el.innerHTML = `<div class="file-card">${pathbar}<div class="empty">${state.search ? '没有找到匹配的文件' : '这个文件夹是空的'}</div></div>`;
       return;
     }
     const rows = files
       .map((file) => {
-        const icon = iconFor(file);
+        const visual = fileVisual(file);
         const selected = state.selection.has(file.id);
         // 有缩略图就用缩略图，加载失败自动回退成图标（remove 后不会留白）。
         const thumb = !file.isDir && file.thumb
@@ -4359,39 +4633,49 @@ function fmtSize(bytes) {
           : '';
         const iconHtml = thumb
           ? `<div class="icon-type thumb">${thumb}</div>`
-          : `<div class="icon-type ${icon.cls}">${icon.glyph}</div>`;
+          : `<div class="icon-type ${visual.tone}">${ico(visual.icon)}</div>`;
+        const tag = fileTag(file);
         return `
           <tr data-id="${esc(file.id)}" class="${selected ? 'selected' : ''}">
-            <td style="width:36px"><input type="checkbox" data-select ${selected ? 'checked' : ''} /></td>
+            <td style="width:38px"><input type="checkbox" data-select ${selected ? 'checked' : ''} /></td>
             <td class="name">
               ${iconHtml}
-              <span class="label" data-open title="${esc(file.name)}">${esc(file.name)}</span>
+              <div class="file-text">
+                <span class="label" data-open title="${esc(file.name)}">${esc(file.name)}</span>
+                <div class="fmeta"><span>${file.isDir ? '文件夹' : '文件'}</span>${tag ? `<span class="tag">${esc(tag)}</span>` : ''}</div>
+              </div>
             </td>
-            <td style="width:110px" class="small muted">${file.isDir ? '文件夹' : fmtSize(file.size)}</td>
-            <td style="width:150px" class="small muted">${fmtTime(file.updatedAt)}</td>
+            <td style="width:100px" class="small muted">${file.isDir ? '—' : fmtSize(file.size)}</td>
+            <td style="width:140px" class="small muted">${fmtTime(file.updatedAt)}</td>
             <td class="actions">
-              ${`<button class="btn ghost" data-nas="${esc(file.id)}" title="${file.isDir ? '下载整个文件夹到 NAS' : '下载到 NAS'}">⬇</button>`}
-            </td>          </tr>`;
+              ${file.isDir
+                ? `<button class="act-btn" data-open title="打开文件夹">${ico('eye')}</button>`
+                : `<button class="act-btn" data-nas="${esc(file.id)}" title="下载到 NAS">${ico('download')}</button>`}
+            </td>
+          </tr>`;
       })
       .join('');
     const more = !state.searchResults && state.hasMore
-      ? `<tr><td colspan="5" style="text-align:center;padding:12px">
-           <button class="btn" data-more>加载更多（已显示 ${files.length} / ${state.total}）</button>
+      ? `<tr class="more-row"><td colspan="5">
+           <button class="btn" data-more type="button">加载更多（已显示 ${files.length} / ${state.total}）</button>
          </td></tr>`
       : '';
     el.innerHTML = `
-      <table class="file-table">
-        <thead>
-          <tr>
-            <th><input type="checkbox" id="selectAll" /></th>
-            <th class="sortable" data-sort="file_name">名称${sortArrow('file_name')}</th>
-            <th class="sortable" data-sort="file_size" style="width:110px">大小${sortArrow('file_size')}</th>
-            <th class="sortable" data-sort="user_ptime" style="width:150px">修改时间${sortArrow('user_ptime')}</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>${rows}${more}</tbody>
-      </table>`;
+      <div class="file-card">
+        ${pathbar}
+        <table class="file-table">
+          <thead>
+            <tr>
+              <th style="width:38px"><input type="checkbox" id="selectAll" /></th>
+              <th class="sortable" data-sort="file_name">名称${sortArrow('file_name')}</th>
+              <th class="sortable" data-sort="file_size" style="width:100px">大小${sortArrow('file_size')}</th>
+              <th class="sortable" data-sort="user_ptime" style="width:140px">修改时间${sortArrow('user_ptime')}</th>
+              <th style="width:52px"></th>
+            </tr>
+          </thead>
+          <tbody>${rows}${more}</tbody>
+        </table>
+      </div>`;
     syncSelectAll();
   }
 
@@ -4404,7 +4688,43 @@ function fmtSize(bytes) {
     box.indeterminate = picked > 0 && picked < files.length;
   }
 
+  const OFFLINE_DIR_KEY = 'drive_offline_dir';
+
+  function offlineDest() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(OFFLINE_DIR_KEY) || 'null');
+      if (saved && /^\d+$/.test(String(saved.cid ?? ''))) {
+        return { cid: String(saved.cid), path: String(saved.path || '全部文件') };
+      }
+    } catch { /* 隐私模式或旧数据：回到根目录 */ }
+    return { cid: '0', path: '全部文件' };
+  }
+
+  function rememberOfflineDest(dest) {
+    try {
+      localStorage.setItem(OFFLINE_DIR_KEY, JSON.stringify({ cid: String(dest.cid), path: String(dest.path || '全部文件') }));
+    } catch { /* ignore */ }
+  }
+
+  async function pickOfflineDir() {
+    const dest = offlineDest();
+    const picked = await pickDestFolder({
+      title: '选择离线下载保存目录',
+      confirmText: '保存到此处',
+      currentCid: dest.cid,
+      allowCurrent: true,
+      verb: '保存',
+    });
+    if (!picked) return;
+    const next = { cid: String(picked.cid), path: String(picked.path || '全部文件') };
+    rememberOfflineDest(next);
+    const label = $('#offlineDirLabel');
+    if (label) label.textContent = next.path;
+    toast(`离线任务将保存到「${next.path}」`, 'ok');
+  }
+
   function renderOffline() {
+    const dest = offlineDest();
     $('#content').innerHTML = `
       <div class="stat-grid">
         <div class="card"><h3>添加离线任务</h3>
@@ -4412,8 +4732,14 @@ function fmtSize(bytes) {
             <label>每行一个链接（http / 磁力 / ed2k）</label>
             <textarea id="offlineUrls" placeholder="magnet:?xt=urn:btih:...&#10;https://example.com/file.iso"></textarea>
           </div>
+          <div class="of-dest">
+            <div class="of-dest-main">
+              <div class="of-dest-label">保存目录</div>
+              <div class="of-dest-path" id="offlineDirLabel" title="${esc(dest.path)}">${esc(dest.path)}</div>
+            </div>
+            <button class="btn small" type="button" id="offlinePickDir">选择目录</button>
+          </div>
           <div class="row" style="margin-top:10px">
-            <input id="offlineDir" class="small" value="0" style="width:120px;padding:7px;border:1px solid var(--border);border-radius:8px" title="保存到文件夹 ID" />
             <button class="btn primary" id="offlineAdd">提交任务</button>
             <button class="btn" id="offlineClear">清空已完成</button>
           </div>
@@ -4423,6 +4749,8 @@ function fmtSize(bytes) {
       <div id="offlineList" class="cards"><div class="loading">加载中…</div></div>`;
     const add = $('#offlineAdd');
     if (add) add.addEventListener('click', addOffline);
+    const pick = $('#offlinePickDir');
+    if (pick) pick.addEventListener('click', pickOfflineDir);
     const clear = $('#offlineClear');
     if (clear) clear.addEventListener('click', clearOfflineTasks);
     loadOffline();
@@ -4473,8 +4801,7 @@ function fmtSize(bytes) {
   async function addOffline() {
     const urls = $('#offlineUrls').value.split('\n').map((s) => s.trim()).filter(Boolean);
     if (!urls.length) return toast('请先粘贴链接', 'error');
-    const dirInput = $('#offlineDir');
-    const dirId = (dirInput ? dirInput.value.trim() : '0') || '0';
+    const dirId = offlineDest().cid;
     try {
       await api('/api/offline', { method: 'POST', body: { urls, dirId } });
       $('#offlineUrls').value = '';
@@ -5595,6 +5922,7 @@ function fmtSize(bytes) {
         badge.textContent = String(running);
       }
       if (state.view === 'downloads') renderDownloads();
+      else if (state.view === 'home') renderHome();
     } catch (err) {
       if (err.needLogin) showLogin();
     }
@@ -6550,7 +6878,11 @@ function fmtSize(bytes) {
       const [strm, mediaProxy] = await Promise.all(tasks);
       state.strm = strm;
       if (state.view === 'play302' && mediaProxy) state.mediaProxy = mediaProxy;
-      syncStrmDraftFromServer(strm);
+      if (state.view === 'playback' || state.view === 'play302') syncStrmDraftFromServer(strm);
+      if (state.view === 'home') {
+        renderHome();
+        return;
+      }
     } catch (err) {
       if (state.view === 'playback' || state.view === 'play302') {
         $('#content').innerHTML = `<div class="card"><div class="empty">${esc(err.message)}</div></div>`;
@@ -6619,7 +6951,7 @@ function fmtSize(bytes) {
             <div class="hint">必须在数据共享盘或已授权的目录里；留空则不生成。</div>
           </div>
 
-          <div class="banner" style="margin-bottom:12px;background:#eef4ff;border:1px solid #dbe7ff">
+          <div class="banner info" style="margin-bottom:12px">
             播放方式已经拆到独立页面：302 直连、严格模式、代理回退都在
             <a class="link" href="?view=play302" data-go="play302">「302 播放」</a> 里配置。这里只负责生成文件。
           </div>
@@ -6699,7 +7031,7 @@ function fmtSize(bytes) {
             <div class="progress" id="strmBarWrap"><span id="strmBar" style="width:${st.progress && st.progress.totalFiles ? Math.min(100, Math.round(((st.progress.done || 0) / st.progress.totalFiles) * 100)) : 0}%"></span></div>
             <div class="hint" id="strmProgress">${esc(strmProgressLine(st))}</div>
           </div>
-          <div class="hint" id="strmError" style="color:#c0392b">${esc(st.error || '')}</div>
+          <div class="hint" id="strmError" style="color:var(--danger)">${esc(st.error || '')}</div>
           ${(st.samples || []).length
             ? `<div class="field" style="margin-top:12px"><label>最近生成（点开用外部播放器播放）</label>
                 <div class="strm-samples">${st.samples
@@ -6803,7 +7135,7 @@ function fmtSize(bytes) {
       <div class="stat"><div class="stat-k">代理</div><div class="stat-v">${fmtCount(ps.proxy || 0)}<span class="stat-s">次 · 自动降级 ${fmtCount(ps.fallback || 0)} 次</span></div></div>
       <div class="stat"><div class="stat-k">重试 / 失败</div><div class="stat-v">${fmtCount(ps.retry || 0)} / ${fmtCount(ps.error || 0)}<span class="stat-s">直链 403 重换 / 播放失败</span></div></div>
       <div class="stat"><div class="stat-k">最近一次</div><div class="stat-v small">${esc(lastMode)}${lastAt ? ' · ' + esc(lastAt) : ''}</div></div>
-      ${lastError ? `<div class="stat"><div class="stat-k">最近错误</div><div class="stat-v small" style="color:#c0392b">${esc(lastError)}</div></div>` : ''}`;
+      ${lastError ? `<div class="stat"><div class="stat-k">最近错误</div><div class="stat-v small" style="color:var(--danger)">${esc(lastError)}</div></div>` : ''}`;
   }
 
   async function refreshPlay302Stats() {
@@ -6969,12 +7301,12 @@ function fmtSize(bytes) {
                 <div class="hint">播放器地址：<code>http://NAS_IP:${mpMainPort}</code>（端口来自安装设置，应用内只读）</div>
                 <div class="hint">2.3.0 起不再监听 8098 等独立端口；以前 Emby 填过独立端口地址的，请改成上面的安装端口。</div>
                 <div class="hint">${row.target.enabled ? `302 ${fmtCount(row.stats.redirect || 0)} 次 · 回退 ${fmtCount(row.stats.fallback || 0)} 次` : '启用后播放器走这个端口，才能拿到播放器 UA。'}</div>
-                ${row.error ? `<div class="hint" style="color:#c0392b">${esc(row.error)}</div>` : ''}
+                ${row.error ? `<div class="hint" style="color:var(--danger)">${esc(row.error)}</div>` : ''}
               </div>`,
             )
             .join('')}
         </div>
-        <div class="banner" style="background:#eef4ff;border:1px solid #dbe7ff;margin:10px 0">
+        <div class="banner" style="background:var(--surface-2);border:1px solid var(--border);margin:10px 0">
           上游填原来的 Emby / Jellyfin 地址；播放器服务器地址改成 <code>http://NAS_IP:${mpMainPort}</code>。
           端口与 STRM 使用同一个安装端口，应用内不提供修改。飞牛影音客户端直接请求 <code>/p/</code> 播放，不需要这一层。
         </div>
@@ -8250,7 +8582,7 @@ function fmtSize(bytes) {
       <tr data-rb-id="${esc(id)}" class="${selected ? 'selected' : ''} ${restoring ? 'rb-restoring' : ''}">
         <td class="rb-col-check"><input type="checkbox" data-rb-select ${selected ? 'checked' : ''} aria-label="选择 ${esc(it.name || id)}" /></td>
         <td class="rb-name"><div class="icon-type ${icon.cls}">${icon.glyph}</div><div class="rb-name-text"><div class="rb-name-title" title="${esc(it.name)}">${esc(it.name || '(未命名)')}</div><div class="small muted mono rb-id">ID ${esc(id)}</div></div></td>
-        <td class="small muted rb-type">${isDir ? '文件夹' : '文件'}</td>
+        <td class="small muted rb-kind">${isDir ? '文件夹' : '文件'}</td>
         <td class="small rb-size">${esc(sizeText)}</td>
         <td class="small muted rb-when">${esc(deleted)}</td>
         <td class="small rb-origin" title="${esc(origin)}">${esc(origin)}</td>
@@ -9655,6 +9987,7 @@ function fmtSize(bytes) {
 
   function render() {
     renderCrumbs();
+    renderPageHead();
     renderToolbar();
     if (state.view === 'home') renderHome();
     else if (state.view === 'files') renderFiles();
@@ -9840,21 +10173,167 @@ function fmtSize(bytes) {
     }
   }
 
+  /**
+   * 通用目标文件夹选择器：使用网盘真实目录树（只列文件夹），不再让用户手填文件夹 ID。
+   * - 从当前所在目录开始；可点面包屑 / 上一级 / 进入子目录 / 刷新。
+   * - 当前所在目录不能作为目标；已选中的文件夹自身及其子目录不能作为目标。
+   */
+  function pickDestFolder({ title = '选择目标文件夹', confirmText = '选择', currentCid = '0', blockedIds = new Set(), verb = '移动', allowCurrent = false } = {}) {
+    return new Promise((resolve) => {
+      const root = { id: '0', name: '全部文件' };
+      const crumbs = Array.isArray(state.crumbs) && state.crumbs.length
+        ? state.crumbs.map((c) => ({ id: String(c.id), name: c.name || '全部文件' }))
+        : [root];
+      let trail = crumbs[crumbs.length - 1] && String(crumbs[crumbs.length - 1].id) === String(currentCid)
+        ? crumbs.slice()
+        : [root];
+      if (trail[0].id !== '0') trail = [root, ...trail];
+      let current = String(trail[trail.length - 1].id);
+      let seq = 0;
+      const box = openModal(`
+        <header><h2>${esc(title)}</h2><button type="button" class="btn ghost" data-close>✕</button></header>
+        <div class="body dest-picker">
+          <div class="dest-bar">
+            <div class="dest-crumbs" id="destCrumbs"></div>
+            <div class="dest-bar-btns">
+              <button type="button" class="btn small" id="destUp">上一级</button>
+              <button type="button" class="btn small ghost" id="destReload">刷新</button>
+            </div>
+          </div>
+          <div class="dest-current" id="destCurrent"></div>
+          <div class="dest-list" id="destList"><div class="dest-state">正在加载文件夹…</div></div>
+          <div class="dest-note" id="destNote"></div>
+        </div>
+        <footer>
+          <button type="button" class="btn" data-close>取消</button>
+          <button type="button" class="btn primary" id="destOk">${esc(confirmText)}</button>
+        </footer>`);
+      modalResolve = resolve;
+
+      const pathText = () => trail.map((t) => t.name || '全部文件').join(' / ');
+      const sameDir = () => !allowCurrent && String(current) === String(currentCid || '0');
+      const blockedNow = () => blockedIds.has(String(current));
+
+      const paintChrome = () => {
+        const crumbsBox = $('#destCrumbs', box);
+        if (crumbsBox) {
+          crumbsBox.innerHTML = trail.map((t, i) => `${i ? '<span class="dest-sep">/</span>' : ''}<button type="button" class="dest-crumb" data-dest-crumb="${i}">${esc(t.name || '全部文件')}</button>`).join('');
+        }
+        const cur = $('#destCurrent', box);
+        if (cur) cur.innerHTML = `当前位置：<b>${esc(pathText())}</b>`;
+        const up = $('#destUp', box);
+        if (up) up.disabled = trail.length <= 1;
+        const ok = $('#destOk', box);
+        if (ok) ok.disabled = sameDir() || blockedNow();
+        const note = $('#destNote', box);
+        if (note) {
+          if (sameDir()) {
+            note.innerHTML = `当前所在文件夹不能作为${esc(verb)}目标，请进入子文件夹或选择其他文件夹。`;
+          } else if (blockedNow()) {
+            note.innerHTML = '不能把文件夹移动到它自己或它的子目录里，请选择其他文件夹。';
+          } else {
+            note.innerHTML = `将${esc(verb)}到：<b>${esc(pathText())}</b>`;
+          }
+        }
+      };
+
+      const paintDirs = (dirs, loading) => {
+        const list = $('#destList', box);
+        if (!list) return;
+        if (loading) {
+          list.innerHTML = '<div class="dest-state">正在加载文件夹…</div>';
+          return;
+        }
+        if (!dirs.length) {
+          list.innerHTML = '<div class="dest-state">这个文件夹下没有子文件夹，可直接点击下方「' + esc(confirmText) + '」选择当前文件夹。</div>';
+          return;
+        }
+        list.innerHTML = dirs.map((d) => {
+          const id = String(d.id);
+          const blocked = blockedIds.has(id);
+          return `<button type="button" class="dest-row" data-dest-enter="${esc(id)}" data-dest-name="${esc(d.name || '')}" ${blocked ? 'disabled title="这是已选中的文件夹，不能移动到自身或其子目录"' : ''}>
+            <span class="dest-row-ic">${ico('folder', 'sm')}</span>
+            <span class="dest-row-name">${esc(d.name || '(未命名)')}</span>
+            <span class="dest-row-go">${blocked ? '不可选择' : '进入 →'}</span>
+          </button>`;
+        }).join('');
+      };
+
+      const load = async (cid) => {
+        const my = ++seq;
+        current = String(cid);
+        paintChrome();
+        paintDirs([], true);
+        try {
+          const data = await api(`/api/organize/dirs?cid=${enc(current)}`);
+          if (!document.body.contains(box) || !$('#destList', box)) return;
+          if (my !== seq) return;
+          const dirs = Array.isArray(data && data.dirs) ? data.dirs.map((d) => ({ id: String(d.id), name: String(d.name || '') })) : [];
+          paintDirs(dirs, false);
+          paintChrome();
+        } catch (err) {
+          if (!document.body.contains(box) || !$('#destList', box)) return;
+          if (my !== seq) return;
+          const list = $('#destList', box);
+          if (list) list.innerHTML = `<div class="dest-state">加载文件夹失败：${esc(err.message || '未知错误')} <button type="button" class="btn small" id="destRetry">重试</button></div>`;
+          paintChrome();
+        }
+      };
+
+      box.addEventListener('click', (event) => {
+        const crumb = event.target.closest('[data-dest-crumb]');
+        if (crumb) {
+          const idx = Number(crumb.dataset.destCrumb);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= trail.length) return;
+          trail = trail.slice(0, idx + 1);
+          load(trail[trail.length - 1].id);
+          return;
+        }
+        const enter = event.target.closest('[data-dest-enter]');
+        if (enter && !enter.disabled) {
+          const id = enter.dataset.destEnter;
+          trail.push({ id, name: enter.dataset.destName || id });
+          load(id);
+          return;
+        }
+        if (event.target.closest('#destUp')) {
+          if (trail.length <= 1) return;
+          trail.pop();
+          load(trail[trail.length - 1].id);
+          return;
+        }
+        if (event.target.closest('#destReload') || event.target.closest('#destRetry')) {
+          load(current);
+          return;
+        }
+        if (event.target.closest('#destOk')) {
+          if (sameDir() || blockedNow()) return;
+          closeModal({ cid: String(current), path: pathText() });
+        }
+      });
+
+      load(current);
+    });
+  }
+
   async function moveSelected(isCopy) {
     const ids = selectedIds();
     if (!ids.length) return;
-    const pid = await askText({
+    const selectedDirs = new Set((state.files || [])
+      .filter((f) => state.selection.has(String(f.id)) && f.isDir)
+      .map((f) => String(f.id)));
+    const dest = await pickDestFolder({
       title: isCopy ? '复制到' : '移动到',
-      label: '目标文件夹 ID（0 = 根目录）',
-      value: '0',
-      confirmText: isCopy ? '复制' : '移动',
+      confirmText: isCopy ? '复制到此处' : '移动到此处',
+      currentCid: String(state.cid || '0'),
+      blockedIds: selectedDirs,
+      verb: isCopy ? '复制' : '移动',
     });
-    if (pid === null) return;
-    const target = pid.trim();
-    if (!/^\d+$/.test(target)) return toast('目标文件夹 ID 必须是数字', 'error');
+    if (!dest) return;
+    const target = String(dest.cid);
     try {
       await api(isCopy ? '/api/copy' : '/api/move', { method: 'POST', body: { ids, pid: target } });
-      toast(isCopy ? '已复制' : '已移动', 'ok');
+      toast(`${isCopy ? '已复制' : '已移动'}到「${dest.path}」`, 'ok');
       if (!isCopy) refreshCurrent();
     } catch (err) {
       handleError(err);
@@ -9905,6 +10384,211 @@ function fmtSize(bytes) {
 
   // ---------------------------------------------------------------- upload
 
+  const nasActive = new Set();
+
+  /**
+   * 上传来源菜单：浏览器本地文件，或飞牛 NAS 上的文件。
+   * 选 NAS 时优先系统文件选择器；独立浏览器 / 宿主不可用时退回内置浏览。
+   */
+  function chooseUploadSource() {
+    return new Promise((resolve) => {
+      const box = openModal(`
+        <header><h2>选择上传来源</h2><button type="button" class="btn ghost" data-close>✕</button></header>
+        <div class="body upload-source">
+          <button type="button" class="upload-source-opt" data-upload-src="local">
+            <span class="upload-source-ic">${ico('upload', 'md')}</span>
+            <span><b>本地文件</b><small>从当前浏览器 / 电脑选择文件上传到「${esc((state.crumbs || []).map((c) => c.name).filter(Boolean).join(' / ') || '全部文件')}」</small></span>
+          </button>
+          <button type="button" class="upload-source-opt" data-upload-src="nas">
+            <span class="upload-source-ic">${ico('folder', 'md')}</span>
+            <span><b>NAS 文件</b><small>直接上传飞牛 NAS 上的文件，不经过浏览器；支持多选</small></span>
+          </button>
+        </div>
+        <footer><button type="button" class="btn" data-close>取消</button></footer>`);
+      modalResolve = resolve;
+      box.addEventListener('click', (event) => {
+        const opt = event.target.closest('[data-upload-src]');
+        if (opt) closeModal(opt.dataset.uploadSrc);
+      });
+    }).then(async (source) => {
+      if (source === 'local') {
+        $('#filePicker').click();
+        return;
+      }
+      if (source !== 'nas') return;
+      const paths = await pickNasUploadFiles();
+      if (paths && paths.length) uploadNasFiles(paths);
+    });
+  }
+
+  async function pickNasUploadFiles() {
+    const sdk = await loadHostSdk();
+    if (sdk) {
+      try {
+        const result = await sdk.pickUserFile({
+          directory: false,
+          multiple: true,
+          title: '选择 NAS 文件',
+          okText: '上传所选文件',
+        });
+        const parsed = normalizePickerResult(result);
+        if (!result || parsed.code === -1 || /cancel|取消/i.test(parsed.msg)) return null;
+        if (parsed.code === 0 && parsed.data.length) {
+          // 系统选择器可能选到尚未授权的目录：逐个尝试授权；失败不阻塞，上传接口会再次校验白名单。
+          const parents = [...new Set(parsed.data.map((p) => String(p).replace(/[\\/][^\\/]+$/, '')).filter(Boolean))];
+          for (const parent of parents) {
+            try { await api('/api/nas/grant', { method: 'POST', body: { path: parent } }); } catch { /* 白名单由上传接口兜底 */ }
+          }
+          return parsed.data.map((p) => String(p)).filter(Boolean);
+        }
+      } catch (err) {
+        if (/cancel|取消/i.test(String((err && err.message) || err))) return null;
+        console.warn('[picker] nas upload picker failed', err);
+      }
+    }
+    return pickNasFilesLocal();
+  }
+
+  /** 内置 NAS 文件浏览：系统选择器不可用时的兜底。 */
+  function pickNasFilesLocal() {
+    return new Promise((resolve) => {
+      let seq = 0;
+      let data = { path: '', parent: null, dirs: [], files: [] };
+      const picked = new Map();
+      const box = openModal(`
+        <header><h2>选择 NAS 文件</h2><button type="button" class="btn ghost" data-close>✕</button></header>
+        <div class="body dest-picker nas-picker">
+          <div class="dest-bar">
+            <div class="dest-crumbs" id="nasPath"></div>
+            <div class="dest-bar-btns">
+              <button type="button" class="btn small" id="nasUp">上一级</button>
+              <button type="button" class="btn small ghost" id="nasReload">刷新</button>
+            </div>
+          </div>
+          <div class="dest-list" id="nasList"><div class="dest-state">正在加载 NAS 文件…</div></div>
+          <div class="dest-note" id="nasNote">只能上传应用已授权的 NAS 目录；不支持上传文件夹。</div>
+        </div>
+        <footer>
+          <button type="button" class="btn" data-close>取消</button>
+          <button type="button" class="btn primary" id="nasOk" disabled>上传所选（0）</button>
+        </footer>`);
+      modalResolve = resolve;
+      const paint = () => {
+        const pathEl = $('#nasPath', box);
+        if (pathEl) pathEl.textContent = data.path || 'NAS';
+        const up = $('#nasUp', box);
+        if (up) up.disabled = !data.parent;
+        const ok = $('#nasOk', box);
+        if (ok) { ok.disabled = !picked.size; ok.textContent = `上传所选（${picked.size}）`; }
+        const list = $('#nasList', box);
+        if (!list) return;
+        const rows = [];
+        for (const d of data.dirs || []) {
+          rows.push(`<button type="button" class="dest-row" data-nas-enter="${esc(d.path)}"><span class="dest-row-ic">${ico('folder', 'sm')}</span><span class="dest-row-name">${esc(d.name)}</span><span class="dest-row-go">进入 →</span></button>`);
+        }
+        for (const f of data.files || []) {
+          const on = picked.has(f.path);
+          rows.push(`<label class="dest-row nas-file-row"><input type="checkbox" data-nas-file="${esc(f.path)}" ${on ? 'checked' : ''} /><span class="dest-row-name">${esc(f.name)}</span><span class="dest-row-go">${fmtSize(f.size)}</span></label>`);
+        }
+        list.innerHTML = rows.length ? rows.join('') : '<div class="dest-state">这个目录下没有可上传的文件</div>';
+      };
+      const load = async (target = '') => {
+        const my = ++seq;
+        const list = $('#nasList', box);
+        if (list) list.innerHTML = '<div class="dest-state">正在加载 NAS 目录…</div>';
+        try {
+          const result = await api(`/api/nas/files${target ? `?path=${enc(target)}` : ''}`);
+          if (!document.body.contains(box) || my !== seq) return;
+          data = result || { path: '', parent: null, dirs: [], files: [] };
+          paint();
+        } catch (err) {
+          if (!document.body.contains(box) || my !== seq) return;
+          const el = $('#nasList', box);
+          if (el) el.innerHTML = `<div class="dest-state">读取 NAS 目录失败：${esc(err.message || '未知错误')} <button type="button" class="btn small" id="nasRetry">重试</button></div>`;
+        }
+      };
+      box.addEventListener('click', (event) => {
+        const enter = event.target.closest('[data-nas-enter]');
+        if (enter) { load(enter.dataset.nasEnter); return; }
+        if (event.target.closest('#nasUp')) { if (data.parent) load(data.parent); return; }
+        if (event.target.closest('#nasReload') || event.target.closest('#nasRetry')) { load(data.path); return; }
+        if (event.target.closest('#nasOk')) { closeModal([...picked.keys()]); return; }
+      });
+      box.addEventListener('change', (event) => {
+        const cb = event.target.closest('[data-nas-file]');
+        if (!cb) return;
+        if (cb.checked) picked.set(cb.dataset.nasFile, true);
+        else picked.delete(cb.dataset.nasFile);
+        paint();
+      });
+      load('');
+    });
+  }
+
+  function uploadNasFiles(paths) {
+    const list = Array.from(paths || []).filter(Boolean);
+    if (!list.length) return;
+    const dirId = state.cid;
+    toast(`已提交 ${list.length} 个 NAS 文件，正在上传`);
+    api('/api/upload/nas', { method: 'POST', body: { paths: list, dirId } })
+      .then((res) => {
+        for (const job of (res && res.jobs) || []) trackNasJob(job);
+      })
+      .catch(handleError);
+  }
+
+  function trackNasJob(job) {
+    if (!job || !job.id) return;
+    nasActive.add(job.id);
+    const item = document.createElement('div');
+    item.className = 'upload-item';
+    item.dataset.nasJob = job.id;
+    item.innerHTML = `
+      <div class="row"><span class="name">${esc(job.name || 'NAS 文件')}</span><span class="pct">0%</span></div>
+      <div class="progress"><span style="width:0%"></span></div>`;
+    $('#uploads').appendChild(item);
+    const bar = $('.progress span', item);
+    const pct = $('.pct', item);
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      nasActive.delete(job.id);
+      updateUploadBadge();
+      setTimeout(() => item.remove(), ok ? 600 : 1500);
+    };
+    const tick = async () => {
+      if (settled) return;
+      try {
+        const cur = await api(`/api/upload/nas/${enc(job.id)}`);
+        const p = Math.max(0, Math.min(100, Math.round(Number(cur.progress) || 0)));
+        if (bar) bar.style.width = `${p}%`;
+        if (cur.status === 'done') {
+          if (bar) bar.style.width = '100%';
+          if (pct) pct.textContent = cur.rapid ? '秒传' : '完成';
+          toast(`${cur.name} 上传完成${cur.rapid ? '（秒传）' : ''}`, 'ok');
+          scheduleUploadRefresh();
+          finish(true);
+          return;
+        }
+        if (cur.status === 'failed') {
+          if (pct) pct.textContent = '失败';
+          toast(`${cur.name} 上传失败：${cur.error || '未知错误'}`, 'error');
+          finish(false);
+          return;
+        }
+        if (pct) pct.textContent = `${p}%`;
+        setTimeout(tick, 500);
+      } catch (err) {
+        if (pct) pct.textContent = '失败';
+        toast(`${job.name || 'NAS 文件'} 上传状态获取失败：${(err && err.message) || '网络错误'}`, 'error');
+        finish(false);
+      }
+    };
+    updateUploadBadge();
+    tick();
+  }
+
   const UPLOAD_CONCURRENCY = 2;
   const uploadQueue = [];
   let uploadRunning = 0;
@@ -9931,10 +10615,10 @@ function fmtSize(bytes) {
   }
 
   function updateUploadBadge() {
-    const waiting = uploadQueue.length + uploadRunning;
+    const waiting = uploadQueue.length + uploadRunning + nasActive.size;
     const el = $('#uploadBadge');
     if (!el) return;
-    el.textContent = waiting ? `上传中 ${uploadRunning} · 排队 ${uploadQueue.length}` : '';
+    el.textContent = waiting ? `上传中 ${uploadRunning + nasActive.size} · 排队 ${uploadQueue.length}` : '';
     el.hidden = waiting === 0;
   }
 
@@ -10030,6 +10714,20 @@ function fmtSize(bytes) {
     bindOrganizeEvents();
     bindRecycleStrmEvents();
 
+    const themeBtn = $('#themeBtn');
+    if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
+
+    const pageHead = $('#pageHead');
+    if (pageHead) {
+      pageHead.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-page-action]');
+        if (!btn) return;
+        const action = btn.dataset.pageAction;
+        if (action === 'upload') chooseUploadSource();
+        else if (action === 'mkdir') mkdir();
+        else if (action === 'refresh') refreshCurrent();
+      });
+    }
 
     $('#nav').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-view]');
@@ -10052,7 +10750,12 @@ function fmtSize(bytes) {
       const action = btn.dataset.home;
       if (action === 'upload') {
         gotoView('files');
-        setTimeout(() => $('#filePicker').click(), 60);
+        setTimeout(() => chooseUploadSource(), 60);
+        return;
+      }
+      if (action === 'newfolder') {
+        gotoView('files');
+        setTimeout(() => mkdir(), 80);
         return;
       }
       if (action === 'index') {
@@ -10076,9 +10779,14 @@ function fmtSize(bytes) {
       const action = e.target.closest('[data-action]');
       if (!action) return;
       const name = action.dataset.action;
-      if (name === 'upload') $('#filePicker').click();
+      if (name === 'upload') chooseUploadSource();
       else if (name === 'mkdir') mkdir();
       else if (name === 'refresh') refreshCurrent();
+      else if (name === 'clear-selection') {
+        state.selection.clear();
+        renderFiles();
+        renderToolbar();
+      }
       else if (name === 'verify') verifyDir();
       else if (name === 'remove') removeSelected();
       else if (name === 'rename') renameSelected();
@@ -10099,6 +10807,15 @@ function fmtSize(bytes) {
     });
 
     $('#content').addEventListener('click', (e) => {
+      if (e.target.closest('[data-path-root]')) {
+        loadFiles('0');
+        return;
+      }
+      const pathCrumb = e.target.closest('[data-path-cid]');
+      if (pathCrumb) {
+        loadFiles(pathCrumb.dataset.pathCid);
+        return;
+      }
       const sortCell = e.target.closest('th[data-sort]');
       if (sortCell) {
         const key = sortCell.dataset.sort;
@@ -10137,7 +10854,7 @@ function fmtSize(bytes) {
         renderToolbar();
         return;
       }
-      if (e.target.matches('[data-open]') && row) {
+      if (e.target.closest('[data-open]') && row) {
         const file = currentFiles().find((f) => f.id === row.dataset.id);
         if (file && file.isDir) loadFiles(file.id);
         return;
@@ -10148,7 +10865,7 @@ function fmtSize(bytes) {
         if (file && file.isDir) loadFiles(file.id);
         return;
       }
-      if (e.target.matches('[data-nas]')) {
+      if (e.target.closest('[data-nas]') && row) {
         const file = currentFiles().find((f) => f.id === row.dataset.id);
         nasDownload(file);
         return;

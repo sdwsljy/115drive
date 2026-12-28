@@ -1,5 +1,5 @@
 appname                = 115drive
-version                = 2.5.3
+version                = 3.1.1
 display_name           = 115 网盘助手
 desc                   = <p>115 网盘助手（非官方第三方客户端）把 115 网盘接入飞牛 fnOS，文件、下载、媒体与影视整理都在飞牛桌面里完成。</p><ul><li><b>文件与传输</b>：本地索引秒开目录，上传、下载到 NAS、离线下载、分享、多账号加速、目录同步、垃圾清理与回收站</li><li><b>媒体中心</b>：STRM 媒体库（可限定文件夹范围）、302 直链播放、Emby / Jellyfin 媒体反代</li><li><b>影视整理</b>：TMDB 识别、二级分类策略与命名模板，先预览修正，再整理电影 / 剧集</li><li><b>安装与访问</b>：管理界面走飞牛统一网关，服务端口安装时选择；STRM 与媒体反代固定使用安装端口</li></ul>
 source                 = thirdparty
@@ -16,4 +16,4 @@ ctl_stop               = true
 micro_app              = true
 desktop_uidir          = ui
 desktop_applaunchname  = 115drive.main
-changelog              = 2.5.3 修复审查发现的安全与稳定性问题；STRM 范围外旧 .strm 执行时清理；首页概览、回收站、安全密钥、多文件夹与指定文件夹 STRM 回归修复；详细更新见应用内说明
+changelog              = 3.1.1 单文件上传上限提升到 115GB（本地与 NAS 统一，与 115 单文件上限一致）；3.1.0 新增 NAS 文件上传与离线下载保存目录选择；3.0.1 移动/复制目标文件夹选择器；3.0.0 单色 Aurora UI、浅/暗主题、首页工作台、回收站、12 页统一界面；既有功能保持不变。

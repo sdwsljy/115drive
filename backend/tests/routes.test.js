@@ -6,6 +6,8 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const http = require('node:http');
 const path = require('node:path');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
 
 const { makeRouter, createHandler } = require('../lib/routes');
 const { sign, sigExpiry } = require('../lib/strm');
@@ -90,6 +92,11 @@ function fakeCtx(options = {}) {
     },
     async getOfflineQuota() {
       return { total: 15, used: 4, remain: 11, packages: [] };
+    },
+    async addOfflineUrls(urls, dirId) {
+      state.offlineCalls = state.offlineCalls || [];
+      state.offlineCalls.push({ urls, dirId: String(dirId) });
+      return [];
     },
     async listDir(cid, opts = {}) {
       state.listDirs.push(String(cid));
@@ -253,7 +260,8 @@ function fakeCtx(options = {}) {
       save: async () => {},
     },
     getApi: () => api,
-    getUploader: () => null,
+    getUploader: () => options.uploader || null,
+    nasRoots: () => (typeof options.nasRoots === 'function' ? options.nasRoots() : (options.nasRoots || [])),
     saveCookie: async () => {},
     clearCookie: async () => {},
     applyLimits: async (patch) => ({ ...ctx.config.limits, ...patch }),
@@ -1819,4 +1827,49 @@ test('目录同步：任务级预览返回动作与统计', async () => {
     assert.equal(body.actions[0].type, 'upload');
     assert.equal(body.stats.uploads, 1);
   });
+});
+
+test('离线下载：目标目录只接受数字 cid 且透传给 115', async () => {
+  await withServer(async (base, state) => {
+    const bad = await postJson(base, '/api/offline', { urls: ['magnet:?xt=urn:btih:abc'], dirId: '../x' });
+    assert.equal(bad.status, 400);
+    assert.match(bad.body, /目标文件夹不合法/);
+    assert.equal(state.offlineCalls, undefined, '非法目录不应调用 115');
+
+    const ok = await postJson(base, '/api/offline', { urls: ['magnet:?xt=urn:btih:abc'], dirId: '1' });
+    assert.equal(ok.status, 200);
+    assert.equal(state.offlineCalls.length, 1);
+    assert.equal(state.offlineCalls[0].dirId, '1');
+  });
+});
+
+test('NAS 上传：浏览授权目录并把任务交给共享上传器，可轮询到完成', async (t) => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'nas-route-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }).catch(() => {}));
+  await fsp.writeFile(path.join(root, 'a.mkv'), Buffer.alloc(1024, 2));
+  const uploaded = [];
+  const uploader = {
+    async uploadFile({ path: filePath, dirId, name }) {
+      uploaded.push({ path: filePath, dirId, name });
+      return { fileId: 'nas-file-1', rapid: false };
+    },
+  };
+  await withServer(async (base, state) => {
+    const listing = await get(base, '/api/nas/files?path=' + encodeURIComponent(root));
+    assert.equal(listing.status, 200);
+    const data = JSON.parse(listing.body);
+    assert.equal(data.path, root);
+    assert.deepEqual(data.files.map((f) => f.name), ['a.mkv']);
+
+    const res = await postJson(base, '/api/upload/nas', { paths: [path.join(root, 'a.mkv')], dirId: '0' });
+    assert.equal(res.status, 200);
+    const jobs = JSON.parse(res.body).jobs;
+    assert.equal(jobs.length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const job = JSON.parse((await get(base, '/api/upload/nas/' + jobs[0].id)).body);
+    assert.equal(job.status, 'done');
+    assert.equal(job.fileId, 'nas-file-1');
+    assert.equal(uploaded[0].name, 'a.mkv');
+    assert.equal(state.refreshDirs.includes('0'), true);
+  }, { nasRoots: () => [root], uploader });
 });

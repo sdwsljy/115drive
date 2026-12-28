@@ -10,7 +10,7 @@
 - 后端：Node.js，零第三方依赖（只用标准库），跑在飞牛的 `nodejs_v22` 运行时上
 - 前端：原生 JS + 静态资源，不打包、不依赖 npm，通过飞牛统一网关（unix socket）访问
 - 打包：`dist/115drive_<version>_all.fpk`，在「应用中心 → 手动安装」里安装
-- 当前版本：**2.5.3** —— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
+- 当前版本：**3.1.1**（单文件上传上限 115GB；NAS 文件上传 + 离线下载保存目录选择 + 单色 Aurora UI 正式版）—— 更新说明见 [Releases](https://github.com/sdwsljy/115drive/releases) 或应用内「设置 → 关于」
 
 > 非官方客户端。115 的接口和风控策略随时可能变化，请自行评估账号风险。
 
@@ -55,13 +55,15 @@
 
 ## 界面
 
-| 首页 | 文件浏览 |
+3.1.1 单文件上传上限提升到 115GB：本地文件上传与 NAS 文件上传统一为 115GB（与 115 单文件上限一致），仍可通过 `DRIVE_MAX_UPLOAD_BYTES` 调低。3.1.0 新增 NAS 文件上传与离线下载目录选择：点「上传文件」可选「本地文件」或「NAS 文件」，优先调用飞牛宿主机系统文件选择器，不支持时在应用内浏览已授权 NAS 目录（逐级进入、多选、上一级/刷新）；NAS 文件复用 115 上传通道，异步显示进度与结果，单文件最大 115GB、单次最多 50 个、沿用 2 路并发与全局流控。离线下载可逐级选择网盘保存目录，默认「全部文件」、记住上次选择，也可直接保存到当前目录，不再手填文件夹 ID。3.0.1 修复「移动到 / 复制到」只能手填目标文件夹 ID 的问题：改为可视化目标文件夹选择器（逐级进入、面包屑、上一级/刷新、当前位置与目标路径，当前文件夹与已选文件夹自身/子目录不可选）。3.0.0 起采用 **单色 Aurora** 视觉：去掉蓝紫等彩色，改为黑白灰单色体系；侧栏、顶栏、内容区统一同一底色，保留浅色 / 深色双主题（默认浅色，顶栏一键切换并本地记忆）；侧栏按「工作台 / 传输与媒体 / 整理与工具 / 存储与系统」分组；首页改为工作台（下载任务归入工作台，回收站归入整理与工具，目录同步与设置归入存储与系统），12 个页面全部接入新界面。首页保留石墨黑 Hero 作为主视觉，卡片、状态、标签、进度条与图标全部为灰阶。
+
+| 首页工作台 | 我的文件 |
 | --- | --- |
-| ![首页](docs/screenshots/home.png) | ![文件](docs/screenshots/files.png) |
-| **下载到 NAS** | **STRM 媒体库** |
-| ![下载](docs/screenshots/downloads.png) | ![STRM](docs/screenshots/strm.png) |
-| **垃圾清理** | **设置** |
-| ![垃圾清理](docs/screenshots/junk.png) | ![设置](docs/screenshots/settings.png) |
+| ![首页](docs/screenshots/3.0.0/home.png) | ![文件](docs/screenshots/3.0.0/files.png) |
+| **STRM 媒体库** | **影视整理** |
+| ![媒体库](docs/screenshots/3.0.0/playback.png) | ![影视整理](docs/screenshots/3.0.0/organize.png) |
+| **回收站** | **深色主题** |
+| ![回收站](docs/screenshots/3.0.0/recycle.png) | ![深色首页](docs/screenshots/3.0.0/dark-home.png) |
 
 ## 功能
 
@@ -71,11 +73,11 @@
 | 首页 | 账号、网盘空间、离线配额、下载任务、本地索引一屏可见，带常用入口和 4 张传输量卡片 |
 | 文件浏览 | 目录列表、面包屑、排序（名称 / 大小 / 修改时间）、缩略图、新建文件夹、重命名、移动、复制、删除、星标、批量下载到 NAS；自己的上传/删除/改名会实时反映，别人改了正在看的目录也会自动核对刷新 |
 | 本地索引 | 把网盘目录树建成本机 JSON 索引，浏览与搜索默认读本地；支持索引深度、并发扫描、定时增量更新、扫描独立限流、「自动核对」间隔（默认 15 秒，可关） |
-| 上传 | 单文件直传（秒传 / OSS 由 115 接口决定），队列 2 路并发，带进度 |
+| 上传 | 本地文件直传（秒传 / OSS 由 115 接口决定），也可从 NAS 选择文件上传；优先系统文件选择器、内置浏览兜底；队列 2 路并发，带进度 |
 | 下载到 NAS | 服务端把文件写进 NAS：任务队列、断点续传、百分比与实时速度、缓存目录、取消 / 重试 / 删除；保存目录用飞牛自带的目录选择器授权 |
 | 多账号 | 主账号被限速时，用**秒传**把文件搬到辅助账号再下（镜像原路径、不建分享、不下数据）；也可以让两个账号并行下同一个文件 |
 | 目录同步 | 本地目录 ↔ 网盘目录双向 / 单向增量同步，多任务、定时检测、暂停续跑、删除策略 |
-| 离线下载 | 提交磁力 / HTTP / ed2k 链接，查看任务、删除、清空已完成 |
+| 离线下载 | 提交磁力 / HTTP / ed2k 链接并选择网盘保存目录（默认全部文件、记住上次）；查看任务、删除、清空已完成 |
 | 分享浏览 | 用分享码 + 提取码浏览分享内容，文件可直接下载（NAS 代理）；暂不支持转存到自己网盘 |
 | 垃圾清理 | 按文件名规则筛选索引里的候选文件，确认后移入 115 回收站；规则可新建 / 编辑 / 删除 |
 | 回收站 | 查看 115 回收站、还原、彻底删除、清空；安全密钥只随当次请求提交、不保存；支持分批加载与本地搜索筛选 |
@@ -196,6 +198,7 @@ location /115drive/ {
 
 - 目录列表、面包屑、排序（名称 / 大小 / 修改时间）、缩略图、新建文件夹、重命名、移动、复制、删除、星标；
 - 单文件点行尾 ⬇ 下载到 NAS，多选后可以批量下载、删除、移动；
+- 上传（3.1.0）：点「上传文件」可选「本地文件」或「NAS 文件」；NAS 文件优先调用飞牛宿主机的系统文件选择器，不支持时在应用内浏览已授权 NAS 目录（逐级进入、多选、上一级/刷新）；单文件 ≤ 115GB、单次 ≤ 50 个，复用 115 上传通道与 2 路并发，进度显示在右上角上传队列；
 - **实时列表**（1.6.0）：自己的上传 / 删除 / 改名 / 移动 / 复制完成后，服务端通过 SSE 推一条「索引已更新」，所有打开着的文件列表 **1 秒内**自动反映；只读本地索引，不额外请求 115；
 - **自动核对**（1.6.0）：别人（手机端、网页端）改了**正在看的那个目录**时，默认 **15 秒**发现并自动刷新；只查当前目录、每次 **1 个请求**，没变就结束。同一目录 5 秒内复用上一次结果（多标签页不重复请求），可在「设置 → 本地索引」改为 30 / 60 秒或关闭。
 
@@ -409,7 +412,7 @@ token 的时间戳：115 目前认**秒级**（`t = 秒`），早期实现用的
 
 ### 离线下载与分享浏览
 
-- **离线下载**：提交磁力 / HTTP / ed2k 链接，填保存目录 id（默认根目录），可以查看任务、删除、清空已完成。配额以 115 返回的为准，首页会显示剩余数量。
+- **离线下载**：提交磁力 / HTTP / ed2k 链接，点「选择目录」逐级选择网盘保存目录（默认全部文件、记住上次选择，也可直接保存到当前目录；3.1.0 起不再手填目录 id），可以查看任务、删除、清空已完成。配额以 115 返回的为准，首页会显示剩余数量。
 - **分享浏览**：粘贴分享码 + 提取码，浏览分享里的文件，单文件可直接下载（走 NAS 代理，不暴露直链）；文件夹需要到 115 官方客户端里转存后再浏览。暂不支持把分享内容转存到自己网盘。
 
 ### 垃圾清理
@@ -689,17 +692,17 @@ node backend\server.js
 
 ```bash
 cd backend
-node --test        # 551 项（含 unit.test.js 的 20 项，全量跑）
+node --test        # 563 项（含 unit.test.js 的 20 项，全量跑）
 ```
 
-合计 **551** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试；2.0.0 补了符号链接逃逸（`safepath.test.js`）、播放路径放行和 token 退避用例；2.0.1/2.0.2 补了网关改写 Host、应用内自定义头识别 CSRF 的回归测试；2.0.4 补了目录选择器参数与辅助账号按钮的静态回归测试（`web-picker.test.js`）；2.0.5 补了直链 403 重试、换链失败短缓存、按 UA 隔离播放链接的回归测试；2.0.6 补了严格 302 失败直接 502、自动模式仍回退代理、无播放器 UA 严格 502、302 页只保存播放字段、设置页 auto 回显不被归一成 proxy 的回归测试；2.1.0 补了媒体反代（`mediaproxy.test.js`：Emby 302/无 UA 回退、飞牛 PlaybackInfo 缓存）、8099 转发与 `/p/` 不转发的端口测试、HEAD 换链失败空 200 的回归测试；2.1.1 补了 Emby PlaybackInfo 改写后客户端走回反代、再用播放器 UA 302 的回归测试；2.1.2 补了 header token、stream 丢 token/UA 仍靠 PlaybackInfo 缓存 302 的回归测试，并断言不再改写 `Path`；2.2.0 补了 Emby/飞牛影音双目标按端口隔离、独立端口监听、目标统计隔离的回归测试；2.2.1 补了只保留 Emby 目标时旧飞牛配置启动自动关闭、单目标独立端口监听的回归测试；2.2.2 补了顶部刷新按钮必须刷新当前页、不能跳回文件页的静态回归测试（`web-refresh.test.js`）；2.3.0 补了安装端口 8100 时 `normalizeBase`/STRM 必须显式写出 `:8100`、旧 URL 端口路径丢弃、manifest `${wizard_port}`/向导端口规则、媒体反代单 Emby 且强制复用安装端口的回归测试；`server-tcp.test.js` 还验证真实进程监听 `TRIM_SERVICE_PORT` 指定的安装端口，而不是回退 8099；2.4.0 补了影视整理的模板/识别（`organize-template.test.js`、`organize-recognize.test.js`）、MoviePilot 风格二级分类策略（`organize-category-strategy.test.js`）、TMDB 识别与代理（`organize-tmdb.test.js`）、设置校验与 API（`organize-settings.test.js`、`organize-routes.test.js`）、Manager 集成（`organize-manager.test.js`：扫描分类、执行移动/复制、同名冲突默认跳过、覆盖需二次确认并在确认后替换旧文件、媒体反代缓存清理）、媒体反代缓存清理（`mediaproxy-cache.test.js`）和整理页刷新导航的静态回归；2.4.1 补了整理目标根目录（默认网盘根目录、可选文件夹、目标与来源重叠校验）、TMDB 代理明文与 Key 脱敏、目标选择器/修正目录的回归测试；2.5.0 补了回收站（`recycle.test.js`：安全密钥状态、列表分页、还原/彻底删除/清空的批量与错误映射、20 项一批与流控、索引刷新）和 STRM 生成范围（`routes.test.js`：范围回显、保存 cids、无效/为空/超过 30 个拒绝、切回全部清空；原有 `strm.test.js` 全部通过），`web-refresh.test.js` 继续覆盖刷新/导航静态回归；2.5.1 修正安全密钥状态判定测试：`rb_pass=0` 且 `is_new=1` 判 ready、旧密钥判 needs_reset、仅三者均为 0 才 not_required，并覆盖 clean 未带密码刷新状态、E2E 状态接口调用；同时补了多文件夹 `collectFiles` 回归（`index.test.js`：两个根目录都收集、父子去重、无效 cids 返回空不回退全量）与清空回收站不再要求确认文字的静态/路由回归；2.5.2 补了默认首页与启动不再等概览的静态回归（`web-startup.test.js`），以及 `/api/overview` 单项超时、全部超时、降级字段与耗时上限的回归（`routes.test.js`）。2.5.3 补了 STRM 范围守卫/归一化/选择器（`strm-scope-guard.test.js`、`web-strm-scope.test.js`）、回收站错误分类/防重入/部分成功/CSRF/限流（`recycle.test.js`、`routes.test.js`）、概览并发取消（`abort.test.js`）等回归；全量 551 项通过。
+合计 **563** 项，全部通过。1.6.3 起不需要 `--test-force-exit`：测试里没关的 mock CDN 和同步收尾的 15 分钟兜底定时器都修掉了，Node 能自己退出。1.6.4 加了真实起服务的端口模式鉴权测试（`server-tcp.test.js`）和同步目录 fail-closed 测试；2.0.0 补了符号链接逃逸（`safepath.test.js`）、播放路径放行和 token 退避用例；2.0.1/2.0.2 补了网关改写 Host、应用内自定义头识别 CSRF 的回归测试；2.0.4 补了目录选择器参数与辅助账号按钮的静态回归测试（`web-picker.test.js`）；2.0.5 补了直链 403 重试、换链失败短缓存、按 UA 隔离播放链接的回归测试；2.0.6 补了严格 302 失败直接 502、自动模式仍回退代理、无播放器 UA 严格 502、302 页只保存播放字段、设置页 auto 回显不被归一成 proxy 的回归测试；2.1.0 补了媒体反代（`mediaproxy.test.js`：Emby 302/无 UA 回退、飞牛 PlaybackInfo 缓存）、8099 转发与 `/p/` 不转发的端口测试、HEAD 换链失败空 200 的回归测试；2.1.1 补了 Emby PlaybackInfo 改写后客户端走回反代、再用播放器 UA 302 的回归测试；2.1.2 补了 header token、stream 丢 token/UA 仍靠 PlaybackInfo 缓存 302 的回归测试，并断言不再改写 `Path`；2.2.0 补了 Emby/飞牛影音双目标按端口隔离、独立端口监听、目标统计隔离的回归测试；2.2.1 补了只保留 Emby 目标时旧飞牛配置启动自动关闭、单目标独立端口监听的回归测试；2.2.2 补了顶部刷新按钮必须刷新当前页、不能跳回文件页的静态回归测试（`web-refresh.test.js`）；2.3.0 补了安装端口 8100 时 `normalizeBase`/STRM 必须显式写出 `:8100`、旧 URL 端口路径丢弃、manifest `${wizard_port}`/向导端口规则、媒体反代单 Emby 且强制复用安装端口的回归测试；`server-tcp.test.js` 还验证真实进程监听 `TRIM_SERVICE_PORT` 指定的安装端口，而不是回退 8099；2.4.0 补了影视整理的模板/识别（`organize-template.test.js`、`organize-recognize.test.js`）、MoviePilot 风格二级分类策略（`organize-category-strategy.test.js`）、TMDB 识别与代理（`organize-tmdb.test.js`）、设置校验与 API（`organize-settings.test.js`、`organize-routes.test.js`）、Manager 集成（`organize-manager.test.js`：扫描分类、执行移动/复制、同名冲突默认跳过、覆盖需二次确认并在确认后替换旧文件、媒体反代缓存清理）、媒体反代缓存清理（`mediaproxy-cache.test.js`）和整理页刷新导航的静态回归；2.4.1 补了整理目标根目录（默认网盘根目录、可选文件夹、目标与来源重叠校验）、TMDB 代理明文与 Key 脱敏、目标选择器/修正目录的回归测试；2.5.0 补了回收站（`recycle.test.js`：安全密钥状态、列表分页、还原/彻底删除/清空的批量与错误映射、20 项一批与流控、索引刷新）和 STRM 生成范围（`routes.test.js`：范围回显、保存 cids、无效/为空/超过 30 个拒绝、切回全部清空；原有 `strm.test.js` 全部通过），`web-refresh.test.js` 继续覆盖刷新/导航静态回归；2.5.1 修正安全密钥状态判定测试：`rb_pass=0` 且 `is_new=1` 判 ready、旧密钥判 needs_reset、仅三者均为 0 才 not_required，并覆盖 clean 未带密码刷新状态、E2E 状态接口调用；同时补了多文件夹 `collectFiles` 回归（`index.test.js`：两个根目录都收集、父子去重、无效 cids 返回空不回退全量）与清空回收站不再要求确认文字的静态/路由回归；2.5.2 补了默认首页与启动不再等概览的静态回归（`web-startup.test.js`），以及 `/api/overview` 单项超时、全部超时、降级字段与耗时上限的回归（`routes.test.js`）。2.5.3 补了 STRM 范围守卫/归一化/选择器（`strm-scope-guard.test.js`、`web-strm-scope.test.js`）、回收站错误分类/防重入/部分成功/CSRF/限流（`recycle.test.js`、`routes.test.js`）、概览并发取消（`abort.test.js`）等回归。3.0.0 补了 Aurora 壳层/12 页导航/主题/自绘勾选控件/新首页与文件页/截图选择器的静态回归（`web-ui3.test.js`）；3.0.0 正式版改为单色 Aurora（灰阶令牌、侧栏/顶栏/内容区同底色、清除旧蓝色内联色），`web-ui3.test.js` 增加对应静态断言；3.1.0 补了 NAS 文件浏览/路径校验/任务上传与索引刷新（`nasupload.test.js`）、离线目录与 NAS 上传路由（`routes.test.js`）和上传来源 / 离线目录选择器的静态回归；3.1.1 把本地与 NAS 单文件上传默认上限统一提升到 115GB，新增 `upload-limits.test.js` 断言；全量 563 项通过。
 
 ### 打包
 
 ```bash
 node scripts/build-fpk.js      # 拷 backend/web 到 packaging，再打成 dist/115drive_<version>_all.fpk
 node scripts/verify-fpk.js     # 解包 → 校验 checksum → 用包内代码起服务做冒烟（9 项断言）
-node scripts/bump.js 2.5.3 "改动说明"   # 同步 package.json ×2 / server.js / manifest
+node scripts/bump.js 3.1.1 "改动说明"   # 同步 package.json ×2 / server.js / manifest
 ```
 
 `fnpack` 1.3.3 在 Windows 上对输出文件 fsync 会报 `Access is denied`（连官方模板也失败），所以这里的 fpk 由 `scripts/make-fpk.js` 直接按 fnOS 的格式写 tar+gzip，产物与 fnpack 一致。
@@ -758,7 +761,7 @@ node scripts/bump.js 2.5.3 "改动说明"   # 同步 package.json ×2 / server.j
 - 网关会注入 `X-Trim-Userid`，应用会按它校验文件访问范围：下载目录必须在白名单（数据共享盘 / 下载目录 / 系统授权目录）之内；目录同步只接受已授权的共享目录，拒绝 `/vol*` 通配、`..`、反斜杠和编码变体。
 - 路径校验会解析符号链接：授权目录里如果有指向目录外的链接（或悬空链接），下载、同步、STRM 写盘都会拒绝，不能借链接逃出授权根。
 - 端口模式响应带 `Referrer-Policy: no-referrer` 和 `X-Content-Type-Options: nosniff`；`full` 模式的访问令牌连续失败 10 次后按 IP 退避 10 分钟（429），成功验证立即清零。
-- 上传单文件默认上限 10 GB（`DRIVE_MAX_UPLOAD_BYTES` 可调），超限返回 413；写请求会校验 Origin/`Sec-Fetch-Site`，跨站表单不能直接改设置。
+- 上传单文件默认上限 115 GB（`DRIVE_MAX_UPLOAD_BYTES` 可调），超限返回 413；写请求会校验 Origin/`Sec-Fetch-Site`，跨站表单不能直接改设置。
 - 这是非官方客户端，使用第三方接口，115 可能随时调整或封禁；账号风险（包括风控、限速、封号）由使用者自行承担。
 - 请勿用于传播侵权内容或绕过 115 的付费限制。
 

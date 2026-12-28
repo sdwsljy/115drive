@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STRM 媒体库 · UI 3.0</title>
+<link rel="stylesheet" href="preview.css">
+</head>
+<body>
+
+<div class="app">
+  
+<aside class="sidebar">
+  <div class="brand">
+    <div class="brand-logo">115</div>
+    <div><div class="brand-name">115 网盘助手</div><div class="brand-sub">FNOS DRIVE SUITE</div></div>
+    <span class="collapse"><svg class="ic " aria-hidden="true"><use href="#i-panel-left"></use></svg></span>
+  </div>
+  <div class="nav-wrap">
+    <div class="nav-label">工作台</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-home"></use></svg><span>首页</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg><span>我的文件</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-download"></use></svg><span>下载任务</span><span class="badge">3</span></a><div class="nav-label">传输与媒体</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-cloud-download"></use></svg><span>离线下载</span></a><a class="nav-item active" href="#"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg><span>STRM 媒体库</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-play"></use></svg><span>302 播放</span></a><div class="nav-label">整理与工具</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-organize"></use></svg><span>影视整理</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-share"></use></svg><span>分享链接</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg><span>垃圾清理</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-recycle"></use></svg><span>回收站</span></a><div class="nav-label">存储与系统</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-sync"></use></svg><span>目录同步</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-settings"></use></svg><span>设置</span></a>
+  </div>
+  <div class="side-foot">
+    <div class="side-storage">
+      <div class="row1"><span>存储空间</span><b>14.68 / 28.01 TB</b></div>
+      <div class="bar"><i></i></div>
+      <div class="row2"><span>已用 52%</span><span>剩余 13.33 TB</span></div>
+    </div>
+    <div class="side-user">
+      <div class="avatar">胖</div>
+      <div><div class="u-name">胖啥胖 <span class="vip">VIP</span></div><div class="u-sub">UID 343920771</div></div>
+      <span class="more"><svg class="ic " aria-hidden="true"><use href="#i-more"></use></svg></span>
+    </div>
+  </div>
+</aside>
+  <div class="main">
+    
+<header class="topbar">
+  <div class="page-title"><div class="crumb">媒体中心 / STRM 媒体库</div><h1>STRM 媒体库</h1></div>
+  <div class="top-actions">
+    <div class="global-search"><svg class="ic " aria-hidden="true"><use href="#i-search"></use></svg><span>搜索文件、任务、媒体…</span><kbd>⌘ K</kbd></div>
+    <button class="icon-btn plain"><svg class="ic " aria-hidden="true"><use href="#i-bell"></use></svg></button>
+    <button class="icon-btn"><svg class="ic " aria-hidden="true"><use href="#i-moon"></use></svg></button>
+  </div>
+</header>
+    <div class="content">
+<div class="media-page">
+  <div class="page-head">
+    <div><h2>STRM 媒体库</h2><p>让 115 网盘里的影视，直接出现在 Emby / Jellyfin / 飞牛影音里。</p></div>
+    <div class="page-actions"><button class="btn ghost"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>重新生成</button><button class="btn primary"><svg class="ic " aria-hidden="true"><use href="#i-check"></use></svg>保存设置</button><button class="icon-btn"><svg class="ic " aria-hidden="true"><use href="#i-more"></use></svg></button></div>
+  </div>
+  <div class="kpi-row">
+    <div class="kpi card"><div class="kpi-ico" style="background:var(--primary-soft);color:var(--primary)"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg></div><div><div class="kpi-label">已生成 STRM</div><div class="kpi-value">1,286<small>个文件</small></div><div class="kpi-sub">目录 /vol1/1000/影视/STRM</div></div></div>
+    <div class="kpi card"><div class="kpi-ico" style="background:var(--success-soft);color:var(--success)"><svg class="ic " aria-hidden="true"><use href="#i-zap"></use></svg></div><div><div class="kpi-label">播放方式</div><div class="kpi-value">302<small>直链 · 96%</small></div><div class="kpi-sub">严格 302 优先 · 失败自动回退代理</div></div></div>
+    <div class="kpi card"><div class="kpi-ico" style="background:var(--violet-soft);color:var(--violet)"><svg class="ic " aria-hidden="true"><use href="#i-clock"></use></svg></div><div><div class="kpi-label">最近生成</div><div class="kpi-value" style="font-size:18px">12-26 15:31<small>成功 12 项</small></div><div class="kpi-sub">增量更新 · 下次 16:31</div></div></div>
+  </div>
+  <div class="media-grid">
+    <div class="media-left">
+      <section class="card range-card">
+        <div class="range-head">
+          <div><div class="card-title">生成范围 <span class="pill green"><span class="dot"></span>已保存</span></div><div class="card-sub">只对选中的文件夹生成 STRM；范围外旧 STRM 在下一次增量/全量时清理。</div></div>
+          <div class="seg"><button class="on">指定文件夹</button><button>全部已索引视频</button></div>
+        </div>
+        <div class="range-row">
+          <span class="folder-chip"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg>电影 <span class="x"><svg class="ic xs" aria-hidden="true"><use href="#i-x"></use></svg></span></span>
+          <span class="folder-chip"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg>剧集 <span class="x"><svg class="ic xs" aria-hidden="true"><use href="#i-x"></use></svg></span></span>
+          <span class="add-chip"><svg class="ic xs" aria-hidden="true"><use href="#i-plus"></use></svg>选择文件夹</span>
+          <span class="range-count">已选 2 / 30 · 父文件夹同时选择时只保留父级</span>
+        </div>
+        <div class="field-grid">
+          <div class="field"><label>输出目录</label><div class="input-box"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg><span class="path">/vol1/1000/影视/STRM</span><span class="pick">选择目录</span></div></div>
+          <div class="field"><label>播放地址（安装端口，只读）</label><div class="input-box"><svg class="ic " aria-hidden="true"><use href="#i-lock"></use></svg><span class="path">http://192.168.31.205:8099</span><span class="pick">来自安装</span></div></div>
+        </div>
+        <div class="range-row" style="margin-top:10px">
+          <span class="switch on"></span><span style="font-size:10.5px;color:var(--text-2);font-weight:600">自动同步</span><span style="font-size:9.5px;color:var(--faint)">增量每 30 分钟 · 全量每 24 小时</span><span class="link" style="margin-left:auto">更多设置 <svg class="ic " aria-hidden="true"><use href="#i-chevron-right"></use></svg></span>
+        </div>
+      </section>
+      <section class="card preview-card">
+        <div class="preview-head">
+          <div class="card-head"><div><div class="card-title">本次预览</div><div class="card-sub">范围：电影、剧集 · 只读，不会修改网盘或本地 STRM</div></div><button class="btn ghost sm"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>刷新预览</button></div>
+          <div class="preview-chips">
+            <span class="cp green">新增 <b>134</b></span><span class="cp blue">更新 <b>3</b></span><span class="cp gray">不变 <b>1,085</b></span><span class="cp red">移除 <b>14</b></span><span class="cp amber">范围外清理 <b>214</b></span>
+            <span style="font-size:9.5px;color:var(--faint);margin-left:4px">范围外旧 STRM 将在执行时按新范围清理</span>
+          </div>
+        </div>
+        <div class="preview-body">
+          <table class="mini-table">
+            <colgroup><col style="width:70px"><col style="width:41%"><col style="width:33%"><col></colgroup>
+            <thead><tr><th>动作</th><th>目标 STRM</th><th>来源视频</th><th>说明</th></tr></thead>
+            <tbody>
+  <tr>
+    <td><span class="op" style="color:var(--success)"><i class="dot" style="background:currentColor"></i>新增</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">电影/流浪地球 (2027)/流浪地球 (2027).strm</td>
+    <td class="muted" style="font-size:9.8px">下载/电影/流浪地球 (2027).2160p.HDR.mkv</td>
+    <td class="muted" style="font-size:9.5px">范围内 · 新增</td>
+  </tr>
+  <tr>
+    <td><span class="op" style="color:var(--success)"><i class="dot" style="background:currentColor"></i>新增</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">电影/沙丘 2 (2024)/沙丘 2 (2024).strm</td>
+    <td class="muted" style="font-size:9.8px">下载/电影/沙丘 2 (2024).2160p.DV.mkv</td>
+    <td class="muted" style="font-size:9.5px">范围内 · 新增</td>
+  </tr>
+  <tr>
+    <td><span class="op" style="color:var(--success)"><i class="dot" style="background:currentColor"></i>新增</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">剧集/蓝色星球 (2006)/Season 01/蓝色星球 - S01E01.strm</td>
+    <td class="muted" style="font-size:9.8px">下载/剧集/蓝色星球.S01E01.1080p.mkv</td>
+    <td class="muted" style="font-size:9.5px">范围内 · 新增</td>
+  </tr>
+  <tr>
+    <td><span class="op" style="color:var(--primary)"><i class="dot" style="background:currentColor"></i>更新</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">剧集/三体 (2023)/Season 01/三体 - S01E01.strm</td>
+    <td class="muted" style="font-size:9.8px">下载/剧集/三体.S01E01.2160p.mkv</td>
+    <td class="muted" style="font-size:9.5px">范围内 · 地址已更新</td>
+  </tr>
+  <tr>
+    <td><span class="op" style="color:var(--primary)"><i class="dot" style="background:currentColor"></i>更新</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">剧集/三体 (2023)/Season 01/三体 - S01E02.strm</td>
+    <td class="muted" style="font-size:9.8px">下载/剧集/三体.S01E02.2160p.mkv</td>
+    <td class="muted" style="font-size:9.5px">范围内 · 地址已更新</td>
+  </tr>
+  <tr>
+    <td><span class="op" style="color:var(--danger)"><i class="dot" style="background:currentColor"></i>移除</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">电影/旧版/旧片.strm</td>
+    <td class="muted" style="font-size:9.8px">—</td>
+    <td class="muted" style="font-size:9.5px">范围内 · 源视频已不存在</td>
+  </tr>
+  <tr>
+    <td><span class="op" style="color:var(--danger)"><i class="dot" style="background:currentColor"></i>移除</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">电影/动画/进击的巨人.strm</td>
+    <td class="muted" style="font-size:9.8px">—</td>
+    <td class="muted" style="font-size:9.5px">范围外 · 待清理</td>
+  </tr>
+  <tr>
+    <td><span class="op" style="color:var(--success)"><i class="dot" style="background:currentColor"></i>新增</span></td>
+    <td class="mono" style="font-size:9.8px;color:var(--text-2)">剧集/蓝色星球 (2006)/Season 01/蓝色星球 - S01E02.strm</td>
+    <td class="muted" style="font-size:9.8px">下载/剧集/蓝色星球.S01E02.1080p.mkv</td>
+    <td class="muted" style="font-size:9.5px">范围内 · 新增</td>
+  </tr></tbody>
+          </table>
+        </div>
+        <div class="preview-foot"><span>上次生成 12-26 14:02 · 成功 12 · 更新 3 · 失败 0</span><span class="link">查看生成日志 <svg class="ic " aria-hidden="true"><use href="#i-arrow-right"></use></svg></span></div>
+      </section>
+    </div>
+    <div class="media-right">
+      <section class="card run-card">
+        <div class="card-head"><div><div class="card-title">上次运行 <span class="pill green"><span class="dot"></span>成功</span></div><div class="card-sub">增量生成 · 12-26 14:02 – 14:04</div></div><button class="btn ghost sm"><svg class="ic " aria-hidden="true"><use href="#i-play"></use></svg>立即生成</button></div>
+        <div class="run-stats"><div class="run-stat"><small>新增</small><b class="green">12</b></div><div class="run-stat"><small>更新</small><b>3</b></div><div class="run-stat"><small>失败</small><b>0</b></div></div>
+        <div class="progress" style="margin-top:11px"><i style="width:100%"></i></div>
+        <div class="run-meta"><span>100% · 1,286 / 1,286 个文件</span><span>耗时 2 分 14 秒</span></div>
+        <div class="run-next"><span>下次增量 <b>12-26 16:31</b></span><span>下次全量 <b>12-27 15:31</b></span></div>
+      </section>
+      <section class="card service-card">
+        <div class="card-head"><div class="card-title">服务状态</div><span class="link">去 302 播放 <svg class="ic " aria-hidden="true"><use href="#i-arrow-right"></use></svg></span></div>
+        <div class="svc-row"><span class="k">服务状态</span><span class="v" style="color:var(--success)">● 运行中</span></div>
+        <div class="svc-row"><span class="k">监听端口</span><span class="v mono">8099 · 来自安装设置</span></div>
+        <div class="svc-row"><span class="k">上游 Emby</span><span class="v mono">http://192.168.31.205:8096</span></div>
+        <div class="svc-row"><span class="k">媒体反代</span><span class="v"><span class="pill green"><span class="dot"></span>已启用</span> <span style="font-weight:500;color:var(--muted);font-size:9.5px">302 126 · 回退 3</span></span></div>
+        <div class="svc-row"><span class="k">安全密钥</span><span class="v"><span class="pill green"><span class="dot"></span>保护中</span> <span style="font-weight:500;color:var(--muted);font-size:9.5px">回收站已受保护</span></span></div>
+      </section>
+      <section class="card service-card">
+        <div class="card-head"><div class="card-title">最近生成</div><span class="link">全部记录 <svg class="ic " aria-hidden="true"><use href="#i-arrow-right"></use></svg></span></div>
+        <div class="svc-row"><span class="k"><svg class="ic xs" aria-hidden="true"><use href="#i-film"></use></svg> 电影 / 流浪地球 (2027)</span><span class="v mono" style="font-size:9.5px">14:03 <span style="color:var(--primary);font-family:inherit">打开</span></span></div>
+        <div class="svc-row"><span class="k"><svg class="ic xs" aria-hidden="true"><use href="#i-film"></use></svg> 剧集 / 三体 / S01E01</span><span class="v mono" style="font-size:9.5px">14:03 <span style="color:var(--primary);font-family:inherit">打开</span></span></div>
+        <div class="svc-row"><span class="k"><svg class="ic xs" aria-hidden="true"><use href="#i-film"></use></svg> 剧集 / 蓝色星球 / S01E02</span><span class="v mono" style="font-size:9.5px">14:02 <span style="color:var(--primary);font-family:inherit">打开</span></span></div>
+      </section>
+      <section class="card note-card">
+        <div class="ico"><svg class="ic " aria-hidden="true"><use href="#i-info"></use></svg></div>
+        <p><b>STRM 地址固定</b>为 <code>http://&lt;本机IP&gt;:&lt;安装端口&gt;/p/&lt;fileId&gt;?sig=…</code>，端口来自安装设置，应用内不可修改。播放器直读 <code>.strm</code>，由本应用 302 到 115 直链。</p>
+      </section>
+    </div>
+  </div>
+</div></div>
+  </div>
+</div>
+<script src="icons.js"></script>
+</body>
+</html>

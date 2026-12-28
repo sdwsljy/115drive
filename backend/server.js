@@ -46,7 +46,7 @@ const DEFAULT_LIMITS = Object.freeze({
 });
 
 const config = {
-  version: '2.5.3',
+  version: '3.1.1',
   prefix: (process.env.GATEWAY_PREFIX || '').replace(/\/+$/, ''),
   dataDir,
   webDir: process.env.WEB_DIR || path.join(__dirname, '..', 'web'),
@@ -1067,6 +1067,8 @@ const ctx = {
   applyStrmSettings,
   applyMediaProxySettings,
   allowedSyncDirs: () => allowedSyncRoots(''),
+  // 3.1.0：NAS 上传可读取的目录，与「下载到 NAS」共用同一份授权白名单。
+  nasRoots: () => allowedDownloadRoots(downloads.dir),
   addGrantedDownloadDir,
   grantedDownloadDirs,
   fnos,

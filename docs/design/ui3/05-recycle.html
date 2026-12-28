@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>回收站 · UI 3.0</title>
+<link rel="stylesheet" href="preview.css">
+</head>
+<body>
+
+<div class="app">
+  
+<aside class="sidebar">
+  <div class="brand">
+    <div class="brand-logo">115</div>
+    <div><div class="brand-name">115 网盘助手</div><div class="brand-sub">FNOS DRIVE SUITE</div></div>
+    <span class="collapse"><svg class="ic " aria-hidden="true"><use href="#i-panel-left"></use></svg></span>
+  </div>
+  <div class="nav-wrap">
+    <div class="nav-label">工作台</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-home"></use></svg><span>首页</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg><span>我的文件</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-download"></use></svg><span>下载任务</span><span class="badge">3</span></a><div class="nav-label">传输与媒体</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-cloud-download"></use></svg><span>离线下载</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg><span>STRM 媒体库</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-play"></use></svg><span>302 播放</span></a><div class="nav-label">整理与工具</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-organize"></use></svg><span>影视整理</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-share"></use></svg><span>分享链接</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg><span>垃圾清理</span></a><a class="nav-item active" href="#"><svg class="ic " aria-hidden="true"><use href="#i-recycle"></use></svg><span>回收站</span></a><div class="nav-label">存储与系统</div><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-sync"></use></svg><span>目录同步</span></a><a class="nav-item" href="#"><svg class="ic " aria-hidden="true"><use href="#i-settings"></use></svg><span>设置</span></a>
+  </div>
+  <div class="side-foot">
+    <div class="side-storage">
+      <div class="row1"><span>存储空间</span><b>14.68 / 28.01 TB</b></div>
+      <div class="bar"><i></i></div>
+      <div class="row2"><span>已用 52%</span><span>剩余 13.33 TB</span></div>
+    </div>
+    <div class="side-user">
+      <div class="avatar">胖</div>
+      <div><div class="u-name">胖啥胖 <span class="vip">VIP</span></div><div class="u-sub">UID 343920771</div></div>
+      <span class="more"><svg class="ic " aria-hidden="true"><use href="#i-more"></use></svg></span>
+    </div>
+  </div>
+</aside>
+  <div class="main">
+    
+<header class="topbar">
+  <div class="page-title"><div class="crumb">存储与工具 / 回收站</div><h1>回收站</h1></div>
+  <div class="top-actions">
+    <div class="global-search"><svg class="ic " aria-hidden="true"><use href="#i-search"></use></svg><span>搜索文件、任务、媒体…</span><kbd>⌘ K</kbd></div>
+    <button class="icon-btn plain"><svg class="ic " aria-hidden="true"><use href="#i-bell"></use></svg></button>
+    <button class="icon-btn"><svg class="ic " aria-hidden="true"><use href="#i-moon"></use></svg></button>
+  </div>
+</header>
+    <div class="content">
+<div class="recycle-page">
+  <div class="page-head">
+    <div><h2>回收站</h2><p>查看 115 网盘回收站中的已删除文件与文件夹，可还原到原目录或彻底删除。彻底删除后不可恢复，请谨慎操作；115 通常保留约 30 天（以 115 实际为准）。</p></div>
+    <div class="page-actions"><button class="btn ghost"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>刷新</button></div>
+  </div>
+  <div class="card sec-card">
+    <div class="sec-ico"><svg class="ic " aria-hidden="true"><use href="#i-shield"></use></svg></div>
+    <div class="sec-main"><div class="sec-title">已设置安全密钥 <span class="pill green"><span class="dot"></span>保护中</span></div><div class="sec-sub">彻底删除 / 清空回收站时需要输入 6 位密钥确认；密钥只在本次请求中使用，不会被保存或写入日志。</div></div>
+    <a class="link" href="#">去 115 设置 <svg class="ic " aria-hidden="true"><use href="#i-external"></use></svg></a>
+    <a class="link" href="#">忘记密钥？去重置</a>
+    <button class="btn ghost sm"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>重新检测</button>
+  </div>
+  <div class="recycle-stats">
+    <div class="rstat card"><div class="stat-ico blue"><svg class="ic " aria-hidden="true"><use href="#i-archive"></use></svg></div><div><div class="rstat-label">回收站条目</div><div class="rstat-value">7<small>条</small></div><div class="rstat-sub">115 回收站中的条目总数</div></div></div>
+    <div class="rstat card"><div class="stat-ico violet"><svg class="ic " aria-hidden="true"><use href="#i-box"></use></svg></div><div><div class="rstat-label">文件 / 文件夹</div><div class="rstat-value">5 <small>/</small> 2</div><div class="rstat-sub">基于已加载的 7 条</div></div></div>
+    <div class="rstat card"><div class="stat-ico teal"><svg class="ic " aria-hidden="true"><use href="#i-hard-drive"></use></svg></div><div><div class="rstat-label">已加载占用</div><div class="rstat-value">25.50<small>GB</small></div><div class="rstat-sub">仅统计已加载文件 · 文件夹不计</div></div></div>
+    <div class="rstat card"><div class="stat-ico amber"><svg class="ic " aria-hidden="true"><use href="#i-clock"></use></svg></div><div><div class="rstat-label">最早保留至</div><div class="rstat-value" style="font-size:16.5px;letter-spacing:0">2027-01-24</div><div class="rstat-sub">按已加载条目中最早到期时间估算</div></div></div>
+  </div>
+  <section class="card recycle-card">
+    <div class="rb-toolbar">
+      <div class="rb-search"><svg class="ic " aria-hidden="true"><use href="#i-search"></use></svg><span>搜索已加载条目：名称 / 原目录 / ID</span></div>
+      <div class="seg"><button class="on">全部</button><button>文件</button><button>文件夹</button></div>
+      <button class="btn sm ghost">全选已加载</button>
+      <button class="btn sm ghost">清空选择</button>
+      <span class="rb-count">已选 <b style="color:var(--text)">2</b> 项 · 18.6 GB</span>
+      <button class="btn sm ghost"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原选中（2）</button>
+      <button class="btn sm danger"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除选中（2）</button>
+      <button class="btn sm danger-ghost"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>清空回收站</button>
+    </div>
+    <div class="rb-hint">搜索与类型筛选只作用于已加载条目；选中、全选与批量操作只针对当前已加载结果（跨页加载后已选条目按 ID 去重保留）。</div>
+    <div class="table-scroll">
+      <table class="ui-table">
+        <colgroup><col style="width:38px"><col><col style="width:74px"><col style="width:96px"><col style="width:140px"><col style="width:170px"><col style="width:110px"><col style="width:78px"><col style="width:146px"></colgroup>
+        <thead><tr><th></th><th>名称</th><th>类型</th><th>大小</th><th>删除时间</th><th>原目录</th><th>预计保留至</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+        <tbody>
+  <tr class="">
+    <td><span class="check"></span></td>
+    <td><div class="src-file"><div class="ftile folder"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg></div><div class="src-main"><div class="rb-name">旧版电影合集</div><div class="rb-id">ID r1</div></div></div></td>
+    <td>文件夹</td>
+    <td>—</td>
+    <td class="muted">2026-12-25 16:13</td>
+    <td><div class="rb-path">电影/动作</div></td>
+    <td class="muted">2027-01-24</td>
+    <td><span class="pill green"><span class="dot"></span>正常</span></td>
+    <td><div class="rb-ops"><button class="rb-op" ><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原</button><button class="rb-op danger" ><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div></td>
+  </tr>
+  <tr class="selected">
+    <td><span class="check checked"></span></td>
+    <td><div class="src-file"><div class="ftile video"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg></div><div class="src-main"><div class="rb-name">流浪地球.2019.2160p.mkv</div><div class="rb-id">ID r2</div></div></div></td>
+    <td>文件</td>
+    <td>18.60 GB</td>
+    <td class="muted">2026-12-25 14:13</td>
+    <td><div class="rb-path">电影/科幻</div></td>
+    <td class="muted">2027-01-24</td>
+    <td><span class="pill green"><span class="dot"></span>正常</span></td>
+    <td><div class="rb-ops"><button class="rb-op" ><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原</button><button class="rb-op danger" ><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div></td>
+  </tr>
+  <tr class="selected">
+    <td><span class="check checked"></span></td>
+    <td><div class="src-file"><div class="ftile video"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg></div><div class="src-main"><div class="rb-name">三体.S01E01.2160p.mkv</div><div class="rb-id">ID r3</div></div></div></td>
+    <td>文件</td>
+    <td>6.80 GB</td>
+    <td class="muted">2026-12-25 11:13</td>
+    <td><div class="rb-path">电视剧/三体/Season 01</div></td>
+    <td class="muted">2027-01-24</td>
+    <td><span class="pill green"><span class="dot"></span>正常</span></td>
+    <td><div class="rb-ops"><button class="rb-op" ><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原</button><button class="rb-op danger" ><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div></td>
+  </tr>
+  <tr class="">
+    <td><span class="check"></span></td>
+    <td><div class="src-file"><div class="ftile video"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg></div><div class="src-main"><div class="rb-name">sample.mkv</div><div class="rb-id">ID r4</div></div></div></td>
+    <td>文件</td>
+    <td>12.40 MB</td>
+    <td class="muted">2026-12-26 14:13</td>
+    <td><div class="rb-path">电视剧/三体/Season 01</div></td>
+    <td class="muted">2027-01-25</td>
+    <td><span class="pill green"><span class="dot"></span>正常</span></td>
+    <td><div class="rb-ops"><button class="rb-op" ><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原</button><button class="rb-op danger" ><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div></td>
+  </tr>
+  <tr class="">
+    <td><span class="check"></span></td>
+    <td><div class="src-file"><div class="ftile folder"><svg class="ic " aria-hidden="true"><use href="#i-folder"></use></svg></div><div class="src-main"><div class="rb-name">进击的巨人</div><div class="rb-id">ID r5</div></div></div></td>
+    <td>文件夹</td>
+    <td>—</td>
+    <td class="muted">2026-12-26 13:13</td>
+    <td><div class="rb-path">电视剧/日番</div></td>
+    <td class="muted">2027-01-25</td>
+    <td><span class="pill amber"><span class="dot"></span>还原中</span></td>
+    <td><div class="rb-ops"><button class="rb-op" style="opacity:.4"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原</button><button class="rb-op danger" style="opacity:.4"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div></td>
+  </tr>
+  <tr class="">
+    <td><span class="check"></span></td>
+    <td><div class="src-file"><div class="ftile video"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg></div><div class="src-main"><div class="rb-name">预告片.mp4</div><div class="rb-id">ID r6</div></div></div></td>
+    <td>文件</td>
+    <td>88.20 MB</td>
+    <td class="muted">2026-12-26 12:13</td>
+    <td><div class="rb-path">电影/预告</div></td>
+    <td class="muted">2027-01-25</td>
+    <td><span class="pill green"><span class="dot"></span>正常</span></td>
+    <td><div class="rb-ops"><button class="rb-op" ><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原</button><button class="rb-op danger" ><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div></td>
+  </tr>
+  <tr class="">
+    <td><span class="check"></span></td>
+    <td><div class="src-file"><div class="ftile video"><svg class="ic " aria-hidden="true"><use href="#i-film"></use></svg></div><div class="src-main"><div class="rb-name">新建文本文档.txt</div><div class="rb-id">ID r7</div></div></div></td>
+    <td>文件</td>
+    <td>1.20 KB</td>
+    <td class="muted">2026-12-26 11:13</td>
+    <td><div class="rb-path">备份</div></td>
+    <td class="muted">2027-01-25</td>
+    <td><span class="pill green"><span class="dot"></span>正常</span></td>
+    <td><div class="rb-ops"><button class="rb-op" ><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg>还原</button><button class="rb-op danger" ><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg>彻底删除</button></div></td>
+  </tr></tbody>
+      </table>
+    </div>
+    <div class="rb-foot"><span>已加载全部 7 条 · 已选 <b style="color:var(--text)">2</b> 项</span><span>还原后恢复原目录；彻底删除 / 清空需安全密钥，成功后刷新列表</span></div>
+  </section>
+  <div class="rb-help">
+    <div class="rb-help-item"><svg class="ic " aria-hidden="true"><use href="#i-refresh"></use></svg><div><b>还原到原目录</b>恢复成功后自动刷新列表，原目录不存在时以 115 结果为准</div></div>
+    <div class="rb-help-item"><svg class="ic " aria-hidden="true"><use href="#i-trash"></use></svg><div><b>彻底删除不可恢复</b>仅对选中的回收站条目生效，不会删除未选中的内容</div></div>
+    <div class="rb-help-item"><svg class="ic " aria-hidden="true"><use href="#i-lock"></use></svg><div><b>密钥只用于本次请求</b>不保存、不写入日志；输入错误会提示重新输入</div></div>
+  </div>
+</div></div>
+  </div>
+</div>
+<script src="icons.js"></script>
+</body>
+</html>

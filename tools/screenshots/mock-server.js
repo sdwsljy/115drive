@@ -579,6 +579,17 @@ function api(url) {
   const p = url.pathname;
   if (p === '/api/organize') return organizePayload();
   if (p === '/api/organize/dirs') return organizeDirs(url.searchParams.get('cid') || '0');
+  if (p === '/api/nas/files') {
+    return {
+      path: '/vol1/1000/下载', parent: null,
+      dirs: [{ name: '电影', path: '/vol1/1000/下载/电影' }, { name: '剧集', path: '/vol1/1000/下载/剧集' }],
+      files: [{ name: '山海之间.2026.2160p.HDR.mkv', path: '/vol1/1000/下载/山海之间.2026.2160p.HDR.mkv', size: 18.6 * GB }],
+      roots: ['/vol1/1000/下载'],
+    };
+  }
+  if (p === '/api/upload/nas/nu-demo') {
+    return { id: 'nu-demo', name: '山海之间.2026.2160p.HDR.mkv', status: 'done', progress: 100, rapid: false, fileId: 'nf1', dirId: '0' };
+  }
   if (p === '/api/organize/history') return organizeHistory();
   if (p.startsWith('/api/organize/history/')) {
     const id = decodeURIComponent(p.slice('/api/organize/history/'.length));
@@ -696,8 +707,9 @@ function api(url) {
   }
   if (p === '/api/about') {
     return {
-      version: '2.0.3', repo: 'github.com/sdwsljy/115drive',
+      version: '3.0.0', repo: 'github.com/sdwsljy/115drive',
       changelog: [
+        { version: '3.0.0', date: '2026-12-26', items: ['单色 Aurora 全量 UI 重构', '侧栏 / 顶栏 / 内容区统一底色，浅 / 暗双主题'] },
         { version: '2.0.3', date: '2026-12-05', items: ['应用更名为「115 网盘助手」', '应用介绍与截图更新'] },
         { version: '2.0.2', date: '2026-12-05', items: ['修复网关环境下预览/重建被误判跨站的问题'] },
         { version: '2.0.0', date: '2026-12-05', items: ['符号链接逃逸修复', '端口响应头与令牌失败退避'] },
@@ -733,6 +745,7 @@ function organizePost(url, body) {
     return [200, { plan: orgPreviewPlan() }];
   }
   if (p === '/api/organize/settings') return [200, { settings: orgSettingsPayload(), strategy: orgStrategyPayload() }];
+  if (p === '/api/upload/nas') return [200, { ok: true, jobs: [{ id: 'nu-demo', name: '山海之间.2026.2160p.HDR.mkv', status: 'uploading', progress: 10, rapid: false, dirId: '0' }] }];
   if (p === '/api/organize/category-strategy/validate') return [200, { ok: true, errors: [], warnings: [] }];
   if (p === '/api/organize/category-strategy/reset') return [200, orgStrategyPayload()];
   if (p === '/api/organize/category-strategy') return [200, orgStrategyPayload()];
@@ -777,6 +790,8 @@ const server = http.createServer((req, res) => {
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
         if (url.pathname === '/api/junk/scan') sendJson(res, 200, junkResult);
+        else if (url.pathname === '/api/upload/nas') sendJson(res, 200, { ok: true, jobs: [{ id: 'nu-demo', name: '山海之间.2026.2160p.HDR.mkv', status: 'uploading', progress: 10, rapid: false, dirId: '0' }] });
+        else if (url.pathname === '/api/offline') sendJson(res, 200, { ok: true });
         else if (url.pathname.startsWith('/api/organize/')) {
           const handled = organizePost(url, body);
           if (handled) sendJson(res, handled[0], handled[1]);

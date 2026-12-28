@@ -22,6 +22,7 @@ const { verify, normalizeBase, currentPlayPort } = require('./strm');
 const { fingerprintFiles } = require('./index');
 const { registerOrganizeRoutes } = require('./organize/routes');
 const { registerRecycleRoutes } = require('./recycle');
+const { createNasUploadManager } = require('./nasupload');
 
 const MAX_JSON_BODY = 2 * 1024 * 1024;
 // 代理播放的上游超时：磁盘慢/大文件首包慢时可调大，默认 60 秒。
@@ -29,10 +30,10 @@ const PROXY_TIMEOUT_MS = Math.min(
   300000,
   Math.max(5000, Number(process.env.DRIVE_PLAY_PROXY_TIMEOUT_MS) || 60000),
 );
-// 单文件上传上限：默认 10GB；防止端口一旦可达就把数据盘打满。
+// 单文件上传上限：默认 115GB（与 115 单文件上传上限一致）；仍可用 DRIVE_MAX_UPLOAD_BYTES 调低。
 const MAX_UPLOAD_BYTES = Math.max(
   1024 * 1024,
-  Number(process.env.DRIVE_MAX_UPLOAD_BYTES) || 10 * 1024 * 1024 * 1024,
+  Number(process.env.DRIVE_MAX_UPLOAD_BYTES) || 115 * 1024 * 1024 * 1024,
 );
 
 const MIME = {
@@ -304,9 +305,36 @@ function makeRouter(ctx) {
   // 缩略图与上传各自限并发：缩略图走 CDN 但一次一屏可能有几十张，上传初始化接口更敏感
   const thumbSlots = new Semaphore(4);
   const uploadSlots = new Semaphore(2);
+  // 3.1.0：NAS 本机文件上传。复用浏览器上传的并发槽，避免两条上传通道叠加压垮 115。
+  const nasUpload = createNasUploadManager({
+    getRoots: () => (typeof ctx.nasRoots === 'function' ? ctx.nasRoots() : []),
+    getUploader: () => getUploader(),
+    getIndex: () => index,
+    getSlots: () => uploadSlots,
+    onUploaded: ({ dirId, fileId }) => {
+      try {
+        broadcastFiles({ action: 'upload', cids: [dirId], ids: [fileId].filter(Boolean) });
+      } catch { /* ignore */ }
+    },
+  });
 
   const routes = [];
   const add = (method, pattern, handler) => routes.push({ method, pattern, handler });
+
+  /** 校验上传/离线下载的目标文件夹：只接受数字 cid；索引里找不到的非 0 目录直接拒绝。 */
+  function validateTargetDir(dirId) {
+    const id = String(dirId ?? '0').trim() || '0';
+    if (!/^\d+$/.test(id)) {
+      throw Object.assign(new Error('目标文件夹不合法'), { status: 400, code: 'TARGET_DIR_INVALID' });
+    }
+    if (id !== '0' && index && typeof index.node === 'function' && index.ready) {
+      const node = index.node(id);
+      if (!node || !node.isDir) {
+        throw Object.assign(new Error('目标文件夹不存在，请重新选择'), { status: 400, code: 'TARGET_DIR_NOT_FOUND' });
+      }
+    }
+    return id;
+  }
 
   // ------------------------------------------------------------ 实时文件列表
   // 自己的上传/删除/改名/移动/复制完成后，通过 SSE 通知所有已打开页面刷新当前目录。
@@ -1489,6 +1517,27 @@ function makeRouter(ctx) {
     sendJson(res, 200, { ok: true, ...created });
   });
 
+  // ------------------------------------------------------------ NAS 本机上传
+  // 浏览授权目录内的 NAS 文件（内置选择器与系统选择器失败时的兜底）。
+  add('GET', /^\/api\/nas\/files$/, async (req, res, url) => {
+    const target = url.searchParams.get('path') || '';
+    sendJson(res, 200, await nasUpload.browse(target));
+  });
+
+  // 选择 NAS 文件上传到指定网盘目录：立即返回任务，前端轮询进度。
+  add('POST', /^\/api\/upload\/nas$/, async (req, res) => {
+    const body = await readJson(req);
+    const dirId = validateTargetDir(body.dirId);
+    const jobs = await nasUpload.createJobs({ paths: body.paths, dirId });
+    sendJson(res, 200, { ok: true, jobs });
+  });
+
+  add('GET', /^\/api\/upload\/nas\/([^/]+)$/, async (req, res, url, m) => {
+    const job = nasUpload.getJob(m[1]);
+    if (!job) throw Object.assign(new Error('上传任务不存在'), { status: 404, code: 'UPLOAD_JOB_NOT_FOUND' });
+    sendJson(res, 200, job);
+  });
+
   add('POST', /^\/api\/nas\/downloads\/clear$/, async (req, res) => {
     const removed = downloads.clearFinished();
     sendJson(res, 200, { ok: true, removed, status: downloads.status() });
@@ -1541,11 +1590,12 @@ function makeRouter(ctx) {
 
   add('POST', /^\/api\/offline$/, async (req, res) => {
     const { urls, dirId = '0' } = await readJson(req);
+    const targetDir = validateTargetDir(dirId);
     const list = (Array.isArray(urls) ? urls : String(urls || '').split('\n'))
       .map((u) => String(u).trim())
       .filter(Boolean);
     if (!list.length) throw Object.assign(new Error('没有有效的链接'), { status: 400 });
-    sendJson(res, 200, { tasks: await getApi().addOfflineUrls(list, String(dirId)) });
+    sendJson(res, 200, { tasks: await getApi().addOfflineUrls(list, targetDir) });
   });
 
   add('POST', /^\/api\/offline\/delete$/, async (req, res) => {
@@ -2595,4 +2645,4 @@ async function serveStatic(req, res, pathname, webDir) {
   }
 }
 
-module.exports = { makeRouter, createHandler, sendJson, sendError, readJson };
+module.exports = { makeRouter, createHandler, sendJson, sendError, readJson, MAX_UPLOAD_BYTES };

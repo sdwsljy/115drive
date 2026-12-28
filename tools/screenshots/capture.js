@@ -152,7 +152,7 @@ async function main() {
     };
 
     const shots = [
-      ['01-home.png', '?view=home', 'document.querySelector(".home-hero")'],
+    ['01-home.png', '?view=home', 'document.querySelector(".hero")'],
       ['02-files.png', '?view=files', 'document.querySelectorAll(".file-table tbody tr").length > 8'],
       ['03-downloads.png', '?view=downloads', 'document.querySelectorAll(".file-table tbody tr").length >= 5'],
       ['04-sync.png', '?view=sync', 'document.querySelectorAll(".sync-table tbody tr").length >= 3'],
